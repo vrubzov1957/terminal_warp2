@@ -37,9 +37,15 @@ macOS remains the fully verified host.
    its portable unit tests natively on Ubuntu and Windows. The PTY e2e test is Unix-gated because
    the Windows named-pipe transport is still `Unsupported`. Evidence:
    `.github/workflows/ci.yml`, `crates/nexus-cli/tests/cli_daemon.rs`.
-7. **Docs and contract guards — done.** ADR-0049, CHANGELOG, this report, updated working document
-   and `iteration_156a_contracts()` in the static validator. Evidence:
-   `docs/adr/0049-nexus-cli-thin-client.md`, `scripts/static-validate.py`.
+7. **Workspace session identity — done.** The GUI already owns `SessionRecord`; it now mirrors the
+   session id/label into `PaneMeta` on the topology clock and publishes pane metadata off the UI
+   thread. `nexus ls`, `whoami` and `-s` report the real session instead of one pseudo-session per
+   process; `whoami` keeps the process session in a separate field, and legacy panes group by tab.
+   Evidence: `crates/nexus-ui/src/pane.rs`, `crates/nexus-ui/src/workspace.rs`,
+   `crates/nexus-client/src/lib.rs`, `crates/nexus-cli/src/commands/whoami.rs`.
+8. **Docs and contract guards — done.** ADR-0049, ADR-0050 (layout ownership), CHANGELOG, this
+   report, updated working document and `iteration_156a_contracts()` in the static validator.
+   Evidence: `docs/adr/`, `scripts/static-validate.py`.
 
 ## Changed and new files
 
@@ -50,7 +56,9 @@ macOS remains the fully verified host.
 | `crates/nexus-cli/**` | new | Thin CLI: clap surface, target resolver, output/exit-code layer, capture rendering, keymap and e2e test. |
 | `crates/nexus-ipc/src/lib.rs` | modified | Protocol 2; `PaneCapture`, subscribe/capture/wait requests and responses. |
 | `crates/nexus-client/src/lib.rs` | modified | Explicit-endpoint connect, event drain, subscribe, capture, wait, raw write and submit. |
-| `crates/nexus-daemon/src/main.rs` | modified | Request handlers, `last_exit`, PATH/environment injection, watch bookkeeping, readable session labels. |
+| `crates/nexus-daemon/src/main.rs` | modified | Request handlers, `last_exit`, PATH/environment injection, watch bookkeeping, tab-grouped session fallback. |
+| `crates/nexus-ui/src/pane.rs` | modified | Stores and publishes the owning workspace session in `PaneMeta`; re-publishes after attach. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Publishes session id/label changes on a session-only signature; keeps layout ownership in the GUI. |
 | `crates/nexus-app/src/main.rs` | modified | Starts the PATH publisher at GUI startup. |
 | `crates/nexus-app/src/cli_path.rs` | new | Background `~/.local/bin/nexus` installer with symlink-only replacement and tests. |
 | `crates/nexus-app/Cargo.toml` | modified | `tempfile` dev-dependency for installer tests. |
@@ -58,6 +66,7 @@ macOS remains the fully verified host.
 | `.github/workflows/ci.yml` | modified | Native Ubuntu/Windows `nexus-cli` check and portable unit tests. |
 | `scripts/static-validate.py` | modified | `iteration_156a_contracts()` guards lifecycle, thin-client, packaging, CI and Unix-gated e2e. |
 | `docs/adr/0049-nexus-cli-thin-client.md` | new | Decision: CLI is a thin, read-only-by-default daemon client. |
+| `docs/adr/0050-layout-ownership-before-cli-mutation.md` | new | Decision: defer `new/run/split` until layout authority moves to the daemon. |
 | `docs/working/nexus-terminal-iteration-156A-working.md` | modified | Final status, implementation record, acceptance, evidence, portability and limits. |
 | `CHANGELOG.md` | modified | 156A section with commands, contract, portability and deferred work. |
 
@@ -73,17 +82,20 @@ macOS remains the fully verified host.
   debug builds never touch the user's PATH — ADR-0049.
 - Portability is enforced by native Linux/Windows CI for the thin client, while macOS remains the
   first verified packaging host — ADR-0049.
+- The GUI mirrors its existing workspace-session identity into `PaneMeta` but keeps layout
+  authority; layout mutation waits for a daemon-owned layout model — ADR-0050:
+  `docs/adr/0050-layout-ownership-before-cli-mutation.md`.
 
 ## Verification
 
 | Command | Result | Reason or details |
 |---|---|---|
 | `cargo fmt --all` | passed | Pinned toolchain 1.99.1 through `scripts/cargo-nexus.sh`. |
-| `cargo clippy --workspace --all-targets -- -D warnings` | passed | `/tmp/nexus-clippy-156a.log`. |
-| `cargo test --workspace` | passed | 845 passed, 0 failed, 75 suites (`/tmp/nexus-test-156a.log`). |
+| `cargo clippy --workspace --all-targets -- -D warnings` | passed | `/tmp/nexus-clippy-156a-final.log`. |
+| `cargo test --workspace` | passed | 845 passed, 0 failed, 75 suites (`/tmp/nexus-test-156a-final.log`). |
 | `cargo test -p nexus-cli` | passed | 11 binary unit tests + 3 daemon e2e tests. |
 | `cargo test -p nexus-app` | passed | Includes 2 `cli_path` installer tests. |
-| `python3 scripts/static-validate.py` | passed | 171,191 files; workspace manifest `e615e736cada`. |
+| `python3 scripts/static-validate.py` | passed | 172,598 files; workspace manifest `e615e736cada`. |
 | `bash -n scripts/package-macos.sh` | passed | Packaging script syntax. |
 | `scripts/package-macos.sh` | passed | Release bundle with `nexus` next to the GUI and in `Nexus Server.app`. |
 | `cargo check -p nexus-cli --target x86_64-pc-windows-msvc` | not run | Cross-host C build of bundled SQLite needs the Windows SDK; native Windows CI covers it. |
@@ -100,6 +112,8 @@ macOS remains the fully verified host.
 - E2E wait used `exit 7`; changed to `exit 2` so the child-code contract is proven even when it
   collides with the CLI's usage exit code.
 - `panic!`-only clippy lint in the e2e test replaced with a formatted `assert!`.
+- Clippy `assigning_clones` in the new session-meta setter replaced the string assignment with
+  `clone_into`; no behaviour change.
 
 ## Commands
 
@@ -132,7 +146,11 @@ nexus wait --pane pane-xxx --for 60s
    `nexus capture --format text`; the text and the `html`/`vt` renderers all showed the output.
 4. From inside the daemon-owned pane, `command -v nexus` resolved to `~/.local/bin/nexus` and
    `nexus version` printed `nexus 0.3.0` / `protocol: 2`, proving the GUI/daemon/PATH contract.
-5. Checked error paths live: a missing target exited `3` with an actionable message, and an unknown
+5. After the topology clock published the workspace identity, `nexus ls` reported the real session
+   (`Main`, `00000000-0000-0000-0000-000000000001`), `nexus ls --panes` carried the same
+   `session_id`, `nexus inspect -s`/`nexus capture -s` selected it, and in-pane `nexus whoami`
+   printed `session: 00000000-…-0001` with a separate `process session:` line.
+6. Checked error paths live: a missing target exited `3` with an actionable message, and an unknown
    subcommand exited `2`.
 
 ## Not done and limitations
@@ -148,19 +166,19 @@ Known follow-ups and boundaries:
 
 | Item | Why it is outside 156A | Evidence |
 |---|---|---|
-| Layout mutation (`new`, `run`, `split`, kill/rename) | The GUI still owns layout; daemon-created panes need GUI adoption rules. | Working doc §3, ADR-0049. |
+| Layout mutation (`new`, `run`, `split`, kill/rename) | The GUI owns `SplitTree`/`SessionTopologyStore`; daemon-owned layout, persistence and GUI adoption are a separate migration. | ADR-0050, working doc §3. |
 | `nexus api` / `nexus skill` | Untyped RPC and agent integration need their own schema/versioning decision. | Working doc §9. |
-| Workspace session selection (`-s`) | The GUI does not publish `workspace_session_id` in `PaneMeta` yet; `ls` falls back to the tab label. | `crates/nexus-daemon/src/main.rs`. |
 | Windows named-pipe daemon transport | Compile-gated `Unsupported`; CLI source and unit tests build on Windows. | `crates/nexus-ipc/src/platform.rs`, CI `cli-portable`. |
 | Linux/Windows installers and PATH publication | Only the macOS `.app` publishes `~/.local/bin/nexus` in 156A. | `crates/nexus-app/src/cli_path.rs`. |
 | `wait --for` timeout code | Currently exits `1` (command error); a distinct timeout code is a follow-up. | `crates/nexus-cli/src/commands/wait.rs`. |
 
 Recommendations:
 
-- Publish `workspace_session_id`/label in `PaneMeta` so `nexus ls` and `-s` stop relying on the tab
-  label, then add session-scoped targeting tests.
-- The daemon needs a layout/adoption contract before `nexus new|run|split` can exist; do not let the
-  CLI create panes the GUI cannot adopt.
+- Keep the `PaneMeta` session mirror fresh on every topology change (session rename and tab
+  adoption are covered by the signature test) and add session-scoped targeting tests as the CLI
+  grows.
+- Move layout authority to the daemon per ADR-0050 before adding `nexus new|run|split`; do not let
+  the CLI create panes the GUI cannot adopt or persist.
 - Keep `nexus-cli` free of GPUI/UI/PTY dependencies; the new `cli-portable` CI job is the guard.
 - The Windows named-pipe transport is the main blocker for real Windows operation; the CLI contract
   itself is already platform-neutral.

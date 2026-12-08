@@ -481,6 +481,22 @@ impl DaemonClient {
         self.inner.events.lock().take()
     }
 
+    /// Update the presentation metadata the daemon keeps for CLI listing. Advisory only: it never
+    /// touches the pane process, geometry or focus.
+    pub fn set_pane_meta(&self, pane_key: &str, meta: PaneMeta) -> Result<(), DaemonError> {
+        match self.request(
+            Request::SetPaneMeta {
+                pane_key: pane_key.to_owned(),
+                meta,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
     /// Read-only subscription to lifecycle events (and optionally viewport frames). Never attaches
     /// a pane, never changes focus or resize ownership.
     pub fn subscribe(

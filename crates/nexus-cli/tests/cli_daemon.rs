@@ -170,6 +170,16 @@ fn cli_reads_types_and_waits_without_a_gui() {
     assert!(panes.status.success());
     let panes: serde_json::Value = serde_json::from_slice(&panes.stdout).expect("panes JSON");
     assert_eq!(panes["panes"][0]["pane_key"], PANE_KEY);
+    assert_eq!(panes["panes"][0]["session_id"], "sess-e2e");
+    assert_eq!(panes["panes"][0]["tab_id"], "tab-e2e");
+
+    let sessions = nexus(&endpoint, &["ls", "--json"]);
+    assert!(sessions.status.success());
+    let sessions: serde_json::Value =
+        serde_json::from_slice(&sessions.stdout).expect("sessions JSON");
+    assert_eq!(sessions["sessions"][0]["session_id"], "sess-e2e");
+    assert_eq!(sessions["sessions"][0]["label"], "E2E");
+    assert_eq!(sessions["sessions"][0]["panes"], 1);
 
     let sent = nexus(
         &endpoint,
@@ -198,9 +208,10 @@ fn cli_reads_types_and_waits_without_a_gui() {
     assert!(whoami.status.success());
     let saw_pane = wait_for_text(&endpoint, "pane: pane-cli-e2e");
     let saw_tab = wait_for_text(&endpoint, "tab: tab-e2e");
+    let saw_session = wait_for_text(&endpoint, "session: sess-e2e");
     assert!(
-        saw_pane && saw_tab,
-        "the daemon shell did not receive NEXUS_PANE_KEY/NEXUS_TAB_ID or could not find nexus in PATH:\n{}",
+        saw_pane && saw_tab && saw_session,
+        "the daemon shell did not report NEXUS_PANE_KEY/NEXUS_TAB_ID or the workspace session:\n{}",
         capture_text(&endpoint)
     );
 

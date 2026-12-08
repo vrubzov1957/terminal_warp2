@@ -66,6 +66,8 @@ file at that path is never overwritten. Debug and unpacked bundles do not touch 
   app and packaging remain the first verified host; `~/.local/bin` publication and the Windows
   daemon transport are separate follow-ups.
 - Deferred: layout mutation (`new`/`run`/`split`), rename/kill, remote servers, and `api` remain
-  out of 156A because the daemon still keeps layout in the GUI.
-- The GUI does not yet publish a workspace-session id in `PaneMeta`; `-s` falls back to the process
-  session id and `ls` uses the tab label for readability until that metadata lands.
+  out of 156A because the daemon still keeps layout in the GUI. The layout-ownership migration is
+  specified in ADR-0050; it is not a thin command addition.
+- The GUI mirrors its existing workspace session into `PaneMeta` on the topology clock, so `ls`,
+  `whoami` and `-s` report the real session while the GUI keeps layout authority. Legacy panes
+  without that metadata fall back to tab grouping, never to one group per process session.

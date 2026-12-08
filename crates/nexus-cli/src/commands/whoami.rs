@@ -26,18 +26,20 @@ pub fn run(context: &Context) -> Result<i32> {
     let protocol = status
         .as_ref()
         .map_or(nexus_ipc::PROTOCOL_VERSION, |status| status.protocol);
-    let session_id = env_session
+    // The daemon metadata is the workspace session (the grouping `ls`/`-s` use). The environment
+    // value is the process session owned by the shell runtime and would otherwise shadow it.
+    let process_session_id = env_session
         .clone()
         .filter(|value| !value.is_empty())
         .or_else(|| {
-            pane.as_ref().map(|pane| {
-                if pane.meta.workspace_session_id.is_empty() {
-                    pane.process_session_id.to_string()
-                } else {
-                    pane.meta.workspace_session_id.clone()
-                }
-            })
+            pane.as_ref()
+                .map(|pane| pane.process_session_id.to_string())
         });
+    let session_id = pane
+        .as_ref()
+        .map(|pane| pane.meta.workspace_session_id.clone())
+        .filter(|value| !value.is_empty())
+        .or_else(|| process_session_id.clone());
     let tab_id = env_tab
         .clone()
         .filter(|value| !value.is_empty())
@@ -60,13 +62,14 @@ pub fn run(context: &Context) -> Result<i32> {
             "protocol": protocol,
             "pane_key": env_pane,
             "session_id": session_id,
+            "process_session_id": process_session_id,
             "tab_id": tab_id,
             "server": env_server,
             "bin_dir": bin_dir,
         }))?;
     } else {
         let text = format!(
-            "endpoint: {}\ndaemon: {}\nversion: {}\npane: {}\nsession: {}\ntab: {}\nserver: {}\nbin dir: {}\n",
+            "endpoint: {}\ndaemon: {}\nversion: {}\npane: {}\nsession: {}\nprocess session: {}\ntab: {}\nserver: {}\nbin dir: {}\n",
             context.endpoint,
             if status.is_some() {
                 "running"
@@ -76,6 +79,7 @@ pub fn run(context: &Context) -> Result<i32> {
             version,
             env_pane.as_deref().unwrap_or("-"),
             session_id.as_deref().unwrap_or("-"),
+            process_session_id.as_deref().unwrap_or("-"),
             tab_id.as_deref().unwrap_or("-"),
             env_server.as_deref().unwrap_or("-"),
             bin_dir.as_deref().unwrap_or("-"),

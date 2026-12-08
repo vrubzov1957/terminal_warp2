@@ -150,6 +150,7 @@ impl Catalog {
             .iter()
             .filter(|pane| {
                 pane.meta.workspace_session_id == session_id
+                    || pane.meta.tab_id == session_id
                     || pane.process_session_id.to_string() == session_id
             })
             .cloned()

@@ -4901,6 +4901,10 @@ pub struct PaneView {
     snapshot: ProjectionSnapshot,
     session_id: SessionId,
     tab_lineage_id: TabLineageId,
+    /// Presentation identity published to the daemon so `nexus ls`/`whoami` can group panes by
+    /// the workspace session that owns them. `session_id` above remains the process/session-runtime
+    /// id; this is the UI session (`SessionRecord`) identity.
+    workspace_meta: PaneMeta,
     session_start_cwd: PathBuf,
     session: Option<SessionHandle>,
     /// Shell identity resolved once by `nexus-session` and carried on the attached `SessionIo`.
@@ -5632,6 +5636,7 @@ impl PaneView {
             snapshot: initial_snapshot,
             session_id: initial_session,
             tab_lineage_id: tab_lineage_id.unwrap_or_default(),
+            workspace_meta: PaneMeta::default(),
             session_start_cwd,
             config: config.clone(),
             services,
@@ -5844,12 +5849,10 @@ impl PaneView {
                 .restored_context
                 .as_ref()
                 .map_or_else(String::new, |context| context.title.clone());
-            let spawn_meta = PaneMeta {
-                tab_id: view.tab_lineage_id.to_string(),
-                tab_label: restored_title.clone(),
-                pane_label: restored_title,
-                ..PaneMeta::default()
-            };
+            view.workspace_meta.tab_id = view.tab_lineage_id.to_string();
+            view.workspace_meta.tab_label.clone_from(&restored_title);
+            view.workspace_meta.pane_label = restored_title;
+            let spawn_meta = view.workspace_meta.clone();
             let spawn_thread = std::thread::Builder::new()
                 .name("nexus-session-bootstrap".to_owned())
                 .spawn(move || {
@@ -6400,6 +6403,9 @@ impl PaneView {
             self.snapshot.cwd = Some(self.session_start_cwd.clone());
         }
         self.session = Some(handle.clone());
+        // The workspace may know the session identity before or after this attach completes. Both
+        // paths publish; a no-op here simply means the workspace has not assigned one yet.
+        self.publish_meta_async();
         self.terminal_surface = Some(terminal.clone());
         self.terminal_surface_frame = Some(terminal.frame_for_viewport());
         self.pending_terminal_wakeup = None;
@@ -7122,6 +7128,46 @@ impl PaneView {
     #[must_use]
     pub fn pane_key(&self) -> &str {
         &self.pane_key
+    }
+
+    /// Attach this pane to its workspace session and publish the presentation metadata to the
+    /// daemon. Returns `true` when the identity actually changed, so callers can avoid redundant
+    /// updates. Nothing is sent for in-process panes.
+    pub fn set_workspace_session(&mut self, session_id: SessionId, label: &str) -> bool {
+        let session_id = session_id.to_string();
+        if self.workspace_meta.workspace_session_id == session_id
+            && self.workspace_meta.workspace_session_label == label
+        {
+            return false;
+        }
+        self.workspace_meta.workspace_session_id = session_id;
+        label.clone_into(&mut self.workspace_meta.workspace_session_label);
+        self.publish_meta_async();
+        true
+    }
+
+    /// Send the current presentation metadata off the UI thread. `SetPaneMeta` is advisory: a daemon
+    /// that has not attached this pane yet (or an in-process backend) must not affect the UI.
+    fn publish_meta_async(&self) {
+        if self.workspace_meta.workspace_session_id.is_empty() {
+            return;
+        }
+        let Some(client) = self.services.daemon_client() else {
+            return;
+        };
+        let pane_key = self.pane_key.clone();
+        let meta = self.workspace_meta.clone();
+        let _ = std::thread::Builder::new()
+            .name("nexus-pane-meta".to_owned())
+            .spawn(move || {
+                if let Err(error) = client.set_pane_meta(&pane_key, meta) {
+                    tracing::debug!(
+                        pane_key = %pane_key,
+                        %error,
+                        "cannot publish pane metadata"
+                    );
+                }
+            });
     }
 
     #[must_use]

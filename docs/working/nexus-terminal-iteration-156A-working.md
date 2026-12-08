@@ -86,6 +86,8 @@ nexus hosts / -S ssh:// / nexus cp / nexus forward
 Reason: `new`/`run`/`split` mutate layout, and 156 keeps layout in the GUI. 156A can create a
 daemon-owned pane only if the GUI is prepared to adopt it; that adoption is safer after the CLI
 contract exists. 156A lists, targets, types and captures what the GUI or daemon already owns.
+Moving layout authority is a separate migration, specified in ADR-0050; a CLI-to-GUI action bridge
+was rejected because it would fail with the GUI closed and lose persistence.
 
 ## 4. Architecture
 
@@ -163,6 +165,8 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 - [x] `nexus version --json` and `nexus status --json` work with no GUI running — the CLI talks to
       the daemon endpoint; `crates/nexus-cli/tests/cli_daemon.rs` runs a headless daemon.
 - [x] `nexus ls --json` returns full immutable IDs and labels; `--panes` lists pane keys.
+- [x] `nexus ls`/`-s` group by the GUI's workspace session id/label, mirrored into `PaneMeta`; the
+      e2e test asserts one session (`sess-e2e`/`E2E`) for the pane and `ls --panes` reports it.
 - [x] A pane created by the daemon is visible to the CLI and GUI through the same `ListPanes`;
       the e2e test spawns the pane in the daemon and observes it from the CLI.
 - [x] `nexus send --submit` writes one semantic `PaneCommand::Submit` block and returns before the
@@ -199,8 +203,10 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
   overwrites a real file or touches the PATH from a debug/unpacked build.
 - **Packaging.** `scripts/package-macos.sh` builds `nexus`, copies it next to the GUI and inside
   `Nexus Server.app`, and signs both copies with the same identity.
-- **Listing readability.** Until the GUI publishes `workspace_session_label`, `nexus ls` falls back
-  to the tab label; full ids remain in JSON.
+- **Session identity is mirrored, not re-owned.** The GUI already has `SessionRecord` ids/labels;
+  it now publishes them into `PaneMeta` on the topology clock. `nexus ls`, `whoami` and `-s` use the
+  real workspace session. Publication is advisory and off the UI thread; the GUI keeps layout
+  authority. Legacy panes with empty metadata group by tab, never by per-pane process session.
 - **Portable by construction.** `nexus-cli` has no GPUI, no `nexus-ui` and no PTY ownership; the
   daemon transport is the only platform-specific layer. CI now checks and unit-tests the CLI
   natively on `ubuntu-latest` and `windows-latest`, so a Linux/Windows-only break is caught even
@@ -214,12 +220,13 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 | CLI unit tests (`target`, `capture`, `keymap`) | 11 passed | `cargo test -p nexus-cli` |
 | CLI + daemon e2e (read, send, capture, wait, events, exit 4, whoami/PATH) | 3 passed | `crates/nexus-cli/tests/cli_daemon.rs` |
 | PATH installer unit tests | 2 passed | `crates/nexus-app/src/cli_path.rs` |
-| Workspace tests | 845 passed, 0 failed, 75 suites | `/tmp/nexus-test-156a.log` |
-| `cargo clippy --workspace --all-targets -- -D warnings` | passed | `/tmp/nexus-clippy-156a.log` |
+| Workspace tests | 845 passed, 0 failed, 75 suites | `/tmp/nexus-test-156a-final.log` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | passed | `/tmp/nexus-clippy-156a-final.log` |
 | `cargo fmt --all` | clean | project toolchain 1.99.1 |
-| `python3 scripts/static-validate.py` | passed (171,191 files) | `iteration_156a_contracts()` |
+| `python3 scripts/static-validate.py` | passed (172,598 files) | `iteration_156a_contracts()` |
 | `scripts/package-macos.sh` | passed | Release bundle and zip in `dist/`. |
 | Live installed app | passed | `~/.local/bin/nexus` created in 2 s; CLI `status`/`ls`/`inspect`/`send`/`capture` against protocol-2 GUI daemon. |
+| Live session identity | passed | `nexus ls` → `Main`/`00000000-…-0001`; `ls --panes` carries the same `session_id`; `inspect` and `capture -s` select that session; in-pane `whoami` reports it plus the separate process session. |
 | Live shell PATH | passed | `command -v nexus` → `/Users/user/.local/bin/nexus`; `nexus version` → `nexus 0.3.0`, protocol 2. |
 
 ## 9. Deviations and limitations
@@ -230,10 +237,13 @@ Full IDs are never shortened in JSON. Human tables may shorten them.
 - **No `api` escape hatch and no `nexus skill`.** The typed commands are the contract now; an
   untyped JSON-RPC surface needs its own schema/versioning decision. `nexus skill` belongs to the
   agent-integration follow-up.
-- **Layout mutation (`new`, `run`, `split`, kill/rename) is deferred.** The GUI still owns layout,
-  so a daemon-created pane would need GUI adoption rules first.
-- **`-s` falls back to the process session id.** `PaneMeta.workspace_session_id` is still empty
-  from the GUI, so `ls` uses the tab label and `-s` cannot yet select by workspace session.
+- **Layout mutation (`new`, `run`, `split`, kill/rename) is deferred.** The GUI still owns
+  `SplitTree` and `SessionTopologyStore`, so a daemon-created pane would need a second layout owner
+  or GUI adoption/persistence rules. Moving that authority is a separate migration, planned in
+  ADR-0050; a connected-GUI action bridge would break the "CLI works with the GUI closed" contract.
+- **`-s` only falls back for legacy panes.** Current GUI panes publish `workspace_session_id` and
+  `workspace_session_label`, so `-s`/`ls` select the real session. Panes attached by an older
+  client group by tab id until they are recreated or their metadata is updated.
 - **Windows named-pipe transport remains `Unsupported`.** CLI code is portable, but the daemon
   transport is compile-gated; Linux/Windows lifecycle was verified structurally only.
 - **`wait --for` timeout exits `1`.** It is a command error rather than a child code; a distinct

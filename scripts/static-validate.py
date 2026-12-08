@@ -727,6 +727,7 @@ def iteration_156a_contracts() -> None:
         "pub fn wait_pane",
         "pub fn submit",
         "pub fn write_raw",
+        "pub fn set_pane_meta",
     ):
         if marker not in client:
             fail(f"iteration-156A contract: client marker lost ({marker!r})")
@@ -753,11 +754,40 @@ def iteration_156a_contracts() -> None:
         if marker not in packaging:
             fail(f"iteration-156A contract: CLI packaging marker lost ({marker!r})")
 
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "workspace_meta: PaneMeta",
+        "pub fn set_workspace_session",
+        "publish_meta_async",
+    ):
+        if marker not in pane:
+            fail(
+                f"iteration-156A contract: pane session metadata marker lost ({marker!r})"
+            )
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("session_meta_signature", "publish_session_metadata"):
+        if marker not in workspace:
+            fail(
+                f"iteration-156A contract: workspace session publication marker lost ({marker!r})"
+            )
+
     app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
         encoding="utf-8", errors="replace"
     )
     if "cli_path::spawn_install" not in app:
         fail("iteration-156A contract: app no longer publishes the CLI in PATH")
+
+    for adr in (
+        "docs/adr/0049-nexus-cli-thin-client.md",
+        "docs/adr/0050-layout-ownership-before-cli-mutation.md",
+    ):
+        if not (ROOT / adr).is_file():
+            fail(f"iteration-156A contract: missing decision record {adr}")
 
     cli_path = (ROOT / "crates/nexus-app/src/cli_path.rs").read_text(
         encoding="utf-8", errors="replace"

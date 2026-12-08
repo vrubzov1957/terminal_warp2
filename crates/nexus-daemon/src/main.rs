@@ -268,10 +268,15 @@ impl DaemonState {
         let mut grouped: HashMap<String, SessionInfo> = HashMap::new();
         for pane in self.panes.read().values() {
             let meta = pane.meta.read();
-            let session_id = if meta.workspace_session_id.is_empty() {
-                pane.session_id.to_string()
-            } else {
+            let session_id = if !meta.workspace_session_id.is_empty() {
                 meta.workspace_session_id.clone()
+            } else if !meta.tab_id.is_empty() {
+                // Legacy panes predate workspace-session publication. Group by tab rather than by
+                // process session: every split pane has its own process session, which would list
+                // one "session" per pane.
+                meta.tab_id.clone()
+            } else {
+                pane.session_id.to_string()
             };
             let label = if !meta.workspace_session_label.is_empty() {
                 meta.workspace_session_label.clone()

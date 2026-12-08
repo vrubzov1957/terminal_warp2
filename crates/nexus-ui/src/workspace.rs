@@ -1182,6 +1182,9 @@ pub struct WorkspaceView {
     pending_persisted_activation: Option<PendingPersistedActivation>,
     topology_clock_running: bool,
     last_topology_signature: u64,
+    /// Session/tab membership signature. Kept separate from the persistence signature so ordinary
+    /// output generations do not republish pane metadata to the daemon.
+    last_session_meta_signature: u64,
     last_draft_signature: u64,
     last_draft_save_at: Option<Instant>,
     last_pressure_level: nexus_platform_memory::MemoryPressureLevel,
@@ -2359,6 +2362,7 @@ impl WorkspaceView {
             pending_persisted_activation: None,
             topology_clock_running: false,
             last_topology_signature: 0,
+            last_session_meta_signature: 0,
             last_draft_signature: 0,
             last_draft_save_at: None,
             last_pressure_level: nexus_platform_memory::MemoryPressureLevel::Normal,
@@ -2960,8 +2964,13 @@ impl WorkspaceView {
                 let next_interval = this.update_in(cx, |this, _, cx| {
                     let started = Instant::now();
                     let signature = this.topology_signature(cx);
+                    let session_meta_signature = this.session_meta_signature(cx);
                     let draft_signature = this.draft_signature(cx);
                     let topology_changed = signature != this.last_topology_signature;
+                    if session_meta_signature != this.last_session_meta_signature {
+                        this.last_session_meta_signature = session_meta_signature;
+                        this.publish_session_metadata(cx);
+                    }
                     // Draft-only changes are saved on a slow debounce: the draft belongs in the
                     // archive, but not at the 500 ms topology cadence.
                     let draft_due = draft_signature != this.last_draft_signature
@@ -3022,6 +3031,44 @@ impl WorkspaceView {
             }
         });
         self.tasks.push(task);
+    }
+
+    /// Hash only the workspace-session → tab → pane identity. Unlike `topology_signature` this is
+    /// stable while commands produce output, so the daemon metadata is not rewritten every tick.
+    fn session_meta_signature(&self, cx: &gpui::App) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for session in &self.sessions {
+            session.id.to_string().hash(&mut hasher);
+            session.label.hash(&mut hasher);
+        }
+        for tab in &self.tabs {
+            tab.id.to_string().hash(&mut hasher);
+            tab.session_id.to_string().hash(&mut hasher);
+            for (_, pane) in tab.panes() {
+                pane.read(cx).pane_key().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Publish the owning workspace session to every pane's daemon record. The GUI keeps layout
+    /// ownership; this only mirrors the identity the CLI needs for `ls`, `whoami` and `-s`.
+    fn publish_session_metadata(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let Some(session) = self
+                .sessions
+                .iter()
+                .find(|session| session.id == tab.session_id)
+            else {
+                continue;
+            };
+            let label = Self::session_label(session);
+            for (_, pane) in tab.panes() {
+                pane.update(cx, |pane, _| {
+                    pane.set_workspace_session(tab.session_id, &label);
+                });
+            }
+        }
     }
 
     fn topology_signature(&self, cx: &gpui::App) -> u64 {

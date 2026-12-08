@@ -20,6 +20,7 @@ pub fn run(context: &Context, target: Option<&str>, selection: &Selection) -> Re
                 .iter()
                 .find(|session| {
                     session.workspace_session_id == panes[0].meta.workspace_session_id
+                        || session.workspace_session_id == panes[0].meta.tab_id
                         || session.label.eq_ignore_ascii_case(session_name)
                         || session.workspace_session_id.ends_with(session_name)
                 })
