@@ -91,17 +91,24 @@ fn main() -> anyhow::Result<()> {
         register_terminal_fallback_pack(cx);
         nexus_ui::init(cx);
         configure_native_application(cx);
-        // Closing the last window must terminate the process so a developer shell that
-        // launched the binary (just dev / run-dev.sh) regains its prompt instead of
-        // silently keeping a windowless app alive.
+        // A packaged macOS app behaves like Rex: the red traffic light only closes the window,
+        // the icon stays in the Dock and clicking it reopens the window attached to the same
+        // daemon sessions. A dev binary still terminates so the shell that launched it (just dev /
+        // run-dev.sh) regains its prompt instead of silently keeping a windowless app alive.
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
-                tracing::info!("last window closed; detaching from background sessions");
-                // Close the client so the daemon detaches immediately. Panes keep running.
-                if let Some(client) = nexus_client::global() {
-                    client.close();
+                if keeps_running_without_windows() {
+                    tracing::info!(
+                        "last window closed; staying resident with background sessions attached"
+                    );
+                } else {
+                    tracing::info!("last window closed; detaching from background sessions");
+                    // Close the client so the daemon detaches immediately. Panes keep running.
+                    if let Some(client) = nexus_client::global() {
+                        client.close();
+                    }
+                    cx.quit();
                 }
-                cx.quit();
             }
         })
         .detach();
@@ -113,6 +120,29 @@ fn main() -> anyhow::Result<()> {
     // buffer so a command that finished just before the user closed the window is not lost.
     nexus_output_store::flush_global();
     Ok(())
+}
+
+/// Whether closing the last window should leave the process running in the Dock.
+///
+/// Packaged macOS apps stay resident: the window is only a view over long-lived daemon sessions,
+/// so closing it must not end the application. The Dock icon then reopens the window through
+/// `application.on_reopen`, which attaches to the same panes. Development binaries keep the old
+/// "close = exit" behavior so a shell that ran `just dev` gets its prompt back.
+fn keeps_running_without_windows() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .is_ok_and(|executable| keeps_running_for_executable(Some(&executable)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keeps_running_for_executable(executable: Option<&std::path::Path>) -> bool {
+    executable.is_some_and(|path| path.to_string_lossy().contains(".app/Contents/MacOS/"))
 }
 
 /// Ctrl+C / SIGTERM / SIGHUP sent to the launching terminal must always terminate the
@@ -525,6 +555,8 @@ fn open_main_window(
         },
     )?;
     #[cfg(feature = "visual-test-capture")]
+    spawn_visual_test_close_window(handle, cx);
+    #[cfg(feature = "visual-test-capture")]
     install_visual_test_capture(handle, cx);
     #[cfg(feature = "visual-test-capture")]
     install_visual_test_resize(handle, cx);
@@ -933,6 +965,30 @@ fn spawn_visual_test_quit(cx: &mut App) {
     .detach();
 }
 
+/// Ask the GUI to close its window through the same path as the red traffic light. Used only by
+/// the visual harness to prove that a packaged app stays in the Dock after the last window closes.
+#[cfg(feature = "visual-test-capture")]
+fn spawn_visual_test_close_window(handle: WindowHandle<Root>, cx: &mut App) {
+    use std::time::Duration;
+
+    let Some(milliseconds) = std::env::var("NEXUS_VISUAL_TEST_CLOSE_WINDOW_AFTER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+    else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(milliseconds))
+            .await;
+        if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
+            tracing::debug!(%error, "visual-test close-window hook: window already gone");
+        }
+    })
+    .detach();
+}
+
 fn configure_theme(config: &AppConfig, cx: &mut App) {
     let installed_families = normalized_font_family_names(cx.text_system().all_font_names());
     let requested_family = config.terminal.resolved_font_family();
@@ -1067,6 +1123,18 @@ fn init_tracing(config: &AppConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packaged_app_stays_resident_after_the_last_window_closes() {
+        assert!(keeps_running_for_executable(Some(std::path::Path::new(
+            "/Applications/Nexus Terminal.app/Contents/MacOS/nexus-terminal"
+        ))));
+        assert!(!keeps_running_for_executable(Some(std::path::Path::new(
+            "/Users/user/Dev/terminal_warp2/target/debug/nexus-terminal"
+        ))));
+        assert!(!keeps_running_for_executable(None));
+    }
 
     #[test]
     fn shell_highlight_theme_distinguishes_tokens_from_editor_foreground() {

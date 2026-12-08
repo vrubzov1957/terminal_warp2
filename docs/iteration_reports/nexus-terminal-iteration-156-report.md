@@ -128,6 +128,12 @@ last client disconnected, so the PTY died and the next launch fell back to the a
 5. **Idle semantics stay conservative.** A daemon exits only after 15 seconds with no clients and
    no live pane; a detached shell or a running command keeps it alive. A clean idle exit is not
    restarted by launchd. An empty daemon therefore does not linger forever.
+6. **The red traffic light closes the window, not the app.** In the packaged macOS app the last
+   window close leaves the process alive with its daemon client still connected, so the icon stays
+   in the Dock like Rex. Clicking the icon delivers `application.on_reopen`, which opens a new
+   window and attaches the same live panes — no reconnect handshake and no new PTY. A development
+   binary (outside `.app/Contents/MacOS`) still exits on the last window close so a shell that ran
+   `just dev` regains its prompt.
 
 ## Key decisions
 
@@ -158,7 +164,7 @@ last client disconnected, so the PTY died and the next launch fell back to the a
 | Command | Result |
 |---|---|
 | `scripts/cargo-nexus.sh fmt --all -- --check` | pass |
-| `scripts/cargo-nexus.sh test --workspace` | 828 passed / 0 failed (73 suites) |
+| `scripts/cargo-nexus.sh test --workspace` | 829 passed / 0 failed (73 suites) |
 | `scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings` | pass |
 | `python3 scripts/static-validate.py` | pass (`iteration_156_contracts()`) |
 | `cargo test -p nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
@@ -200,6 +206,14 @@ Two harness runs share the same isolated `HOME` and `NEXUS_SESSION_BACKEND=daemo
   hint remains. Exit 0.
 - `/tmp/nexus-visual-156-final3` is the earlier quit proof (same behavior, daemon PID `81561`); it
   used the disclaimed direct spawn and is retained as the regression baseline.
+
+- **Window close vs app quit.** In the same debug bundle, `NEXUS_VISUAL_TEST_CLOSE_WINDOW_AFTER_MS`
+  removed the window through the close path while the app stayed resident. The log recorded
+  `last window closed; staying resident with background sessions attached`; the GUI (`16562`) and
+  daemon (`16405`) kept running, and CGWindowList showed no on-screen app window. `open -a` then
+  reopened a 960×601 window on the same GUI process; the pane log shows the same
+  `session_id=181b0890-…` attached before and after, so the reopened window reused the live pane
+  instead of spawning one.
 
 The packaged build was then installed and checked end to end: `scripts/package-macos.sh` produced
 `/Applications/Nexus Terminal.app` with the nested `Nexus Server.app` and

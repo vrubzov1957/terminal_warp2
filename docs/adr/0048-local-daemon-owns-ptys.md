@@ -83,7 +83,9 @@ same screen" work without a separate reconnect protocol.
 
 | Event | Behaviour |
 |---|---|
-| Window close, `Cmd+Q`, Dock → Quit, last window closed | close the client socket; daemon detaches but keeps PTYs |
+| Red traffic light / last window closed in the packaged macOS app | close the window, stay resident in the Dock, keep the client and PTYs attached |
+| Dock icon click with no window | open a new window and attach to the live panes |
+| `Cmd+Q`, Dock → Quit, Quit menu | close the client socket; daemon detaches but keeps PTYs |
 | Close a tab/pane/session (daemon-backed) | detach that pane; the PTY and scrollback stay in the daemon |
 | Reopen a closed daemon tab | reattach by the captured `pane_key` |
 | Close a tab/pane/session (in-process) | keep the destructive confirmation, then terminate the PTY |
@@ -92,6 +94,11 @@ same screen" work without a separate reconnect protocol.
 | Last client disconnects, live panes | daemon stays alive |
 | Daemon unavailable / protocol mismatch | log, keep the old daemon untouched, fall back to inproc |
 | Two clients attach | last attach owns resize; stale resizes are ignored |
+
+Window close is deliberately not application quit: like Rex, the packaged app keeps its Dock icon
+after the red traffic light, and clicking the icon reopens the window through `on_reopen` attached
+to the same daemon panes. A development binary (not inside `.app/Contents/MacOS`) still exits on the
+last window close so the shell that launched it gets its prompt back.
 
 Autostart is deliberately **"start when the application opens"**, not a login item or always-on
 service. `nexus-app` calls `initialize_global()` once before the first window, which connects to an

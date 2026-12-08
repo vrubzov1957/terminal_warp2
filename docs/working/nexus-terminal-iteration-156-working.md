@@ -372,6 +372,9 @@ disconnected. The fix is architectural, not a signal ignore:
   GUI skips archived-block seeding.
 - Close = detach for daemon-backed panes (tab/pane/session/window), no destructive popup; a closed
   tab records `pane_key` and reopens by reattaching. In-process panes keep the popup.
+- The packaged macOS app treats the red traffic light as window close, not app quit: the process and
+  its daemon client stay alive with no window, the Dock icon remains, and clicking it reopens the
+  window attached to the same panes. Dev binaries still exit on the last window close.
 - The yellow "application closed before this command completed" diagnostic was removed; the block
   service band reports `interrupted` only after a force-killed daemon.
 
@@ -387,7 +390,7 @@ is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | workspace clippy `-D warnings` | pass |
-| `cargo test --workspace` | 828 passed / 0 failed (73 suites) |
+| `cargo test --workspace` | 829 passed / 0 failed (73 suites) |
 | `nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
 | `nexus-ipc` | 5 passed (round-trip, truncation, version, theme frame, `sockaddr_un` length) |
 | `static-validate.py` | pass (`iteration_156_contracts()`) |
@@ -395,6 +398,7 @@ is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.
 | app-quit proof `/tmp/nexus-visual-156-final3` | exit 0; Dock-style quit (`NEXUS_VISUAL_TEST_QUIT_AFTER_MS`); same daemon PID; live ping block |
 | helper-app proof `/tmp/nexus-visual-156-helper2` | exit 0; plist `ProgramArguments` points at `Nexus Server.app/Contents/MacOS/nexus-daemon`; app log `queued daemon bootstrap app`; same daemon PID `11005` after AppKit quit; `matches_run1: true`; `differences: []`; `ping` reached `icmp_seq=19` in `restored.png` |
 | installed release `/Applications/Nexus Terminal.app` | package/codesign pass; daemon `13974` launched from nested `Nexus Server.app`; quit left daemon+job alive; relaunch kept `13974` and attached client id 2 to session `664d98a2-…` |
+| window-close proof `/tmp/nexus-close-test3` | red-light-equivalent close logged `staying resident`; GUI `16562` and daemon `16405` alive with no on-screen window; Dock reopen kept both and attached the same `session_id=181b0890-…` |
 
 The visual proof's run 1 and run 2 both show the live `Running` block for
 `printf 'ATTACH-156-LIVE\n'; sleep 60`. Run 2 renders the daemon's record rather than the archive's
