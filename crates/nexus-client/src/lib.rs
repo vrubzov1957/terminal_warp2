@@ -1,0 +1,945 @@
+//! Client side of the local daemon: autostart, handshake and pane attachment.
+//!
+//! The GUI (and, in 156A, the CLI) speak `nexus-ipc` through this module. It deliberately does
+//! not depend on `nexus-ui` or GPUI: a headless test or a future remote transport can use the same
+//! client.
+
+use flume::{Receiver, Sender};
+use nexus_domain::{BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
+use nexus_ipc::{
+    ClientInfo, ClientMessage, ErrorCode, PaneAttached, PaneCommand, PaneCommandResult, PaneInfo,
+    PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent, ServerMessage, ServerStatus,
+    SessionInfo, TerminalLaunchSettings, Welcome, paths::DaemonPaths, paths::DaemonRecord,
+    platform, read_server_message, write_client_message,
+};
+use nexus_session::{
+    PaneSurface, RemoteResizeOps, RemoteSessionOps, RemoteSurfaceHandle, ResizeHandle,
+    SessionBackendKind, SessionChannelGauge, SessionEvent, SessionHandle, SessionIo,
+    TerminalWakeup, TerminalWakeupReason,
+};
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tracing::{debug, info, warn};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(6);
+const SPAWN_POLL: Duration = Duration::from_millis(50);
+const MAX_DAEMON_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+static GLOBAL: OnceLock<Mutex<Option<DaemonClient>>> = OnceLock::new();
+
+fn global_slot() -> &'static Mutex<Option<DaemonClient>> {
+    GLOBAL.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendMode {
+    InProc,
+    /// Attach only if a daemon is already listening; never spawn one.
+    Auto,
+    /// Attach or spawn the background daemon.
+    Daemon,
+}
+
+#[must_use]
+pub fn backend_mode() -> BackendMode {
+    match env::var("NEXUS_SESSION_BACKEND").as_deref() {
+        Ok("daemon") => BackendMode::Daemon,
+        Ok("auto") => BackendMode::Auto,
+        Ok("inproc") => BackendMode::InProc,
+        _ => {
+            if cfg!(debug_assertions) {
+                BackendMode::InProc
+            } else {
+                BackendMode::Daemon
+            }
+        }
+    }
+}
+
+/// Connect once per process. A failed daemon start is remembered as `None`, so every pane falls
+/// back to in-process sessions without retrying a broken autostart on each tab.
+///
+/// This is deliberately "start when the application opens", not a login item or a launch agent:
+/// the daemon is a child of the GUI lifetime policy, not an always-on service. If the user never
+/// opens a terminal, the daemon's idle timer stops it again.
+pub fn initialize_global() -> Option<DaemonClient> {
+    let mut slot = global_slot().lock();
+    if slot.is_some() {
+        return slot.clone();
+    }
+    let mode = backend_mode();
+    if mode == BackendMode::InProc {
+        return None;
+    }
+    let result = if mode == BackendMode::Auto {
+        // `auto` is the no-spawn mode: use an already-running daemon, otherwise stay inproc.
+        let paths = match DaemonPaths::resolve() {
+            Ok(paths) => paths,
+            Err(error) => {
+                warn!(%error, "cannot resolve daemon paths; using in-process sessions");
+                return None;
+            }
+        };
+        DaemonClient::connect(&paths)
+    } else {
+        DaemonClient::connect_or_spawn()
+    };
+    match result {
+        Ok(client) => {
+            info!(endpoint = %client.endpoint(), ?mode, "connected to nexus-daemon");
+            *slot = Some(client);
+        }
+        Err(error) => {
+            warn!(%error, ?mode, "nexus-daemon unavailable; falling back to in-process sessions");
+        }
+    }
+    slot.clone()
+}
+
+#[must_use]
+pub fn global() -> Option<DaemonClient> {
+    global_slot().lock().clone()
+}
+
+/// Explicitly start the background daemon even when the compile/debug default is inproc.
+/// Used by the in-app "Start Background Sessions" command.
+pub fn start_global() -> Result<DaemonClient, DaemonError> {
+    if let Some(client) = global() {
+        return Ok(client);
+    }
+    let client = DaemonClient::connect_or_spawn()?;
+    *global_slot().lock() = Some(client.clone());
+    info!(endpoint = %client.endpoint(), "started background sessions");
+    Ok(client)
+}
+
+/// Close the client and forget the global handle. `kill_all` makes this destructive: the daemon
+/// stops every PTY and exits. Without it this is a detach for maintenance (the panes survive).
+pub fn stop_global(kill_all: bool) -> Result<(), DaemonError> {
+    let paths = DaemonPaths::resolve()?;
+    if let Some(client) = global() {
+        let result = if kill_all { client.kill_all() } else { Ok(()) };
+        client.close();
+        *global_slot().lock() = None;
+        if kill_all {
+            wait_for_endpoint_close(&paths, Duration::from_secs(5));
+        }
+        result?;
+        return Ok(());
+    }
+    *global_slot().lock() = None;
+    if kill_all {
+        // The app may have fallen back to inproc while an older daemon kept running (for
+        // example after a protocol mismatch). Stop it through the socket, never by signalling a
+        // pid from a stale record: a reused pid would be another user's process.
+        if let Some(record) = paths.read_record() {
+            match DaemonClient::connect_to(&record.endpoint) {
+                Ok(client) => {
+                    let result = client.kill_all();
+                    client.close();
+                    wait_for_endpoint_close(&paths, Duration::from_secs(5));
+                    result?;
+                }
+                Err(error) => {
+                    return Err(DaemonError::Unavailable(format!(
+                        "a daemon record exists (pid {}, protocol {}) but it cannot be reached: {error}. Quit that process manually before starting a new one",
+                        record.pid, record.protocol
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace a crashed or stale daemon with a fresh one. This necessarily ends every session owned
+/// by the old daemon; the palette labels it accordingly.
+pub fn restart_global() -> Result<DaemonClient, DaemonError> {
+    let paths = DaemonPaths::resolve()?;
+    stop_global(true)?;
+    // A killed daemon removes its socket just after the reply; wait so the new client cannot
+    // attach to the dying listener in between.
+    wait_for_endpoint_close(&paths, Duration::from_secs(5));
+    let client = DaemonClient::connect_or_spawn()?;
+    *global_slot().lock() = Some(client.clone());
+    info!(endpoint = %client.endpoint(), "restarted background sessions");
+    Ok(client)
+}
+
+/// Reconnect without killing: useful after a daemon crash or after the socket was replaced.
+/// If the old daemon is still listening this is a no-op detach/attach.
+pub fn reconnect_global() -> Result<DaemonClient, DaemonError> {
+    if let Some(client) = global() {
+        // A healthy connection already owns every live pane. Closing it to "reconnect" would
+        // mark all of them disconnected, so only replace a client that cannot answer.
+        if client.status().is_ok() {
+            return Ok(client);
+        }
+        client.close();
+    }
+    *global_slot().lock() = None;
+    let client = DaemonClient::connect_or_spawn()?;
+    *global_slot().lock() = Some(client.clone());
+    Ok(client)
+}
+
+fn wait_for_endpoint_close(paths: &DaemonPaths, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if platform::connect(&paths.endpoint).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("daemon I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("daemon protocol: {0}")]
+    Protocol(String),
+    #[error("daemon request timed out")]
+    Timeout,
+    #[error("daemon rejected the request ({code:?}): {message}")]
+    Remote { code: ErrorCode, message: String },
+    #[error("daemon unavailable: {0}")]
+    Unavailable(String),
+    #[error("daemon response was not the expected kind")]
+    Unexpected,
+}
+
+impl From<DaemonError> for io::Error {
+    fn from(value: DaemonError) -> Self {
+        match value {
+            DaemonError::Io(error) => error,
+            DaemonError::Timeout => io::Error::new(io::ErrorKind::TimedOut, value.to_string()),
+            other => io::Error::other(other.to_string()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DaemonClient {
+    inner: Arc<DaemonInner>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("endpoint", &self.inner.welcome.socket)
+            .field("pid", &self.inner.welcome.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+struct DaemonInner {
+    writer: Sender<ClientMessage>,
+    /// One extra clone of the socket, kept only so [`DaemonClient::close`] can half-close it.
+    socket: Mutex<Option<platform::LocalStream>>,
+    pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
+    sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
+    next_id: AtomicU64,
+    welcome: Welcome,
+    closed: Arc<AtomicBool>,
+}
+
+/// One pane's client-side channels and cached frame.
+struct PaneSink {
+    surface: RemoteSurfaceHandle,
+    wakeups: Sender<TerminalWakeup>,
+    snapshots: Sender<ProjectionSnapshot>,
+    events: Sender<SessionEvent>,
+    last_snapshot_generation: AtomicU64,
+}
+
+impl std::fmt::Debug for PaneSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneSink").finish_non_exhaustive()
+    }
+}
+
+impl PaneSink {
+    fn apply_attached(&self, attached: &PaneAttached) {
+        self.apply_frame(
+            attached.stats,
+            attached.viewport.clone(),
+            attached.active_block.clone(),
+            attached.viewport.as_ref().map_or(0, |frame| frame.revision),
+        );
+        self.apply_snapshot(attached.snapshot.clone());
+    }
+
+    fn apply_frame(
+        &self,
+        stats: nexus_session::TerminalGridStats,
+        viewport: Option<nexus_session::TerminalSurfaceFrame>,
+        active_block: Option<nexus_session::TerminalSurfaceFrame>,
+        revision: u64,
+    ) {
+        if viewport.is_none() && revision == 0 {
+            return;
+        }
+        self.surface.update(revision, viewport, active_block, stats);
+        let _ = self.wakeups.try_send(TerminalWakeup {
+            revision,
+            reason: TerminalWakeupReason::Output,
+        });
+    }
+
+    fn apply_snapshot(&self, snapshot: ProjectionSnapshot) {
+        let generation = self.last_snapshot_generation.load(Ordering::Acquire);
+        if snapshot.generation < generation {
+            return;
+        }
+        self.last_snapshot_generation
+            .store(snapshot.generation, Ordering::Release);
+        let _ = self.snapshots.try_send(snapshot);
+    }
+}
+
+impl DaemonClient {
+    pub fn connect_or_spawn() -> Result<Self, DaemonError> {
+        let paths = DaemonPaths::resolve()?;
+        match Self::connect(&paths) {
+            Ok(client) => return Ok(client),
+            Err(DaemonError::Protocol(message)) => {
+                // A live daemon with a different protocol must not be killed or shadowed.
+                return Err(DaemonError::Unavailable(message));
+            }
+            Err(error) => {
+                debug!(%error, endpoint = %paths.endpoint, "no live daemon; starting one");
+            }
+        }
+        spawn_daemon(&paths)?;
+        let deadline = Instant::now() + SPAWN_TIMEOUT;
+        loop {
+            match Self::connect(&paths) {
+                Ok(client) => return Ok(client),
+                Err(DaemonError::Protocol(message)) => {
+                    return Err(DaemonError::Unavailable(message));
+                }
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(DaemonError::Unavailable(format!(
+                            "daemon did not answer within {}s: {error}",
+                            SPAWN_TIMEOUT.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(SPAWN_POLL);
+                }
+            }
+        }
+    }
+
+    fn connect(paths: &DaemonPaths) -> Result<Self, DaemonError> {
+        Self::connect_to(&paths.endpoint)
+    }
+
+    /// Connect to an explicit endpoint without autostart. Used by integration tests and by the
+    /// future SSH stdio bridge.
+    pub fn connect_to(endpoint: &str) -> Result<Self, DaemonError> {
+        let mut stream = platform::connect(endpoint)?;
+        platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+        platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+        let client = ClientInfo {
+            name: "nexus-terminal".to_owned(),
+            version: nexus_ipc::paths::product_version().to_owned(),
+            platform: env::consts::OS.to_owned(),
+            pid: std::process::id(),
+        };
+        write_client_message(
+            &mut stream,
+            &ClientMessage::Request {
+                id: 0,
+                request: Request::Hello {
+                    protocol: nexus_ipc::PROTOCOL_VERSION,
+                    client,
+                },
+            },
+        )
+        .map_err(|error| DaemonError::Unavailable(error.to_string()))?;
+        let welcome = match read_server_message(&mut stream) {
+            Ok(Some(ServerMessage::Response {
+                response: Response::Welcome(welcome),
+                ..
+            })) => welcome,
+            Ok(Some(ServerMessage::Response {
+                response: Response::Error { code, message },
+                ..
+            })) => {
+                return Err(DaemonError::Protocol(format!("{code:?}: {message}")));
+            }
+            Ok(_) => return Err(DaemonError::Protocol("expected Welcome".to_owned())),
+            Err(error) => return Err(DaemonError::Unavailable(error.to_string())),
+        };
+        platform::set_read_timeout(&stream, None)?;
+        platform::set_write_timeout(&stream, None)?;
+        let reader = platform::try_clone(&stream)?;
+        let control = platform::try_clone(&stream)?;
+
+        let (writer_tx, writer_rx) = flume::bounded::<ClientMessage>(1024);
+        let pending = Arc::new(Mutex::new(HashMap::<u64, Sender<Response>>::new()));
+        let sinks = Arc::new(Mutex::new(HashMap::<String, Arc<PaneSink>>::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(DaemonInner {
+            writer: writer_tx,
+            socket: Mutex::new(Some(control)),
+            pending: Arc::clone(&pending),
+            sinks: Arc::clone(&sinks),
+            next_id: AtomicU64::new(1),
+            welcome,
+            closed: Arc::clone(&closed),
+        });
+
+        spawn_writer_thread(stream, writer_rx);
+        spawn_reader_thread(reader, pending, sinks, closed);
+        Ok(Self { inner })
+    }
+
+    /// Close this connection. The daemon detaches the client but keeps every pane alive, so a
+    /// later process can reconnect and attach the same `pane_key`.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        if let Some(socket) = self.inner.socket.lock().take() {
+            let _ = platform::shutdown_stream(&socket);
+        }
+        self.inner.pending.lock().clear();
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.inner.welcome.socket
+    }
+
+    #[must_use]
+    pub fn product_version(&self) -> &str {
+        &self.inner.welcome.product_version
+    }
+
+    pub fn status(&self) -> Result<ServerStatus, DaemonError> {
+        match self.request(Request::ServerStatus, Duration::from_secs(3))? {
+            Response::ServerStatus(status) => Ok(status),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionInfo>, DaemonError> {
+        match self.request(Request::ListSessions, Duration::from_secs(3))? {
+            Response::Sessions(sessions) => Ok(sessions),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    pub fn list_panes(&self) -> Result<Vec<PaneInfo>, DaemonError> {
+        match self.request(Request::ListPanes, Duration::from_secs(3))? {
+            Response::Panes(panes) => Ok(panes),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Spawn or reattach one pane. The caller runs this off the GUI thread.
+    pub fn attach_or_create(
+        &self,
+        pane_key: &str,
+        spec: PaneSpawnSpec,
+        launch: TerminalLaunchSettings,
+        dimensions: TerminalDimensions,
+        theme_key: String,
+        meta: PaneMeta,
+    ) -> Result<PaneAttachment, DaemonError> {
+        let surface = RemoteSurfaceHandle::new(dimensions.cols);
+        let (wakeups_tx, wakeups_rx) = flume::bounded(8);
+        let (snapshots_tx, snapshots_rx) = flume::bounded(8);
+        let (events_tx, events_rx) = flume::bounded(64);
+        let sink = Arc::new(PaneSink {
+            surface: surface.clone(),
+            wakeups: wakeups_tx,
+            snapshots: snapshots_tx,
+            events: events_tx,
+            last_snapshot_generation: AtomicU64::new(0),
+        });
+        self.inner
+            .sinks
+            .lock()
+            .insert(pane_key.to_owned(), Arc::clone(&sink));
+
+        let request = Request::CreateOrAttachPane {
+            pane_key: pane_key.to_owned(),
+            spec,
+            launch,
+            dimensions,
+            theme_key,
+            meta,
+        };
+        let response = self.request(request, Duration::from_secs(20));
+        match response {
+            Ok(Response::PaneAttached(attached)) => {
+                sink.apply_attached(&attached);
+                let remote_ops: Arc<dyn RemoteSessionOps> = Arc::new(RemoteSessionOpsImpl {
+                    client: self.clone(),
+                    pane_key: pane_key.to_owned(),
+                });
+                let remote_resize: Arc<dyn RemoteResizeOps> = Arc::new(RemoteResizeOpsImpl {
+                    client: self.clone(),
+                    pane_key: pane_key.to_owned(),
+                });
+                let io = SessionIo {
+                    session_id: attached.process_session_id,
+                    pane_id: attached.process_pane_id,
+                    bootstrap_elapsed: Duration::from_millis(attached.bootstrap_elapsed_ms),
+                    shell_family: attached.shell_family,
+                    shell_runtime: attached.shell_runtime,
+                    terminal: PaneSurface::Remote(surface),
+                    backend: SessionBackendKind::Daemon,
+                    terminal_wakeups: wakeups_rx,
+                    snapshots: snapshots_rx,
+                    events: events_rx,
+                    handle: SessionHandle::remote(remote_ops),
+                    resize: ResizeHandle::remote(remote_resize),
+                };
+                Ok(PaneAttachment {
+                    io,
+                    reused: attached.reused,
+                })
+            }
+            Ok(Response::Error { code, message }) => {
+                self.inner.sinks.lock().remove(pane_key);
+                Err(DaemonError::Remote { code, message })
+            }
+            Ok(_) => {
+                self.inner.sinks.lock().remove(pane_key);
+                Err(DaemonError::Unexpected)
+            }
+            Err(error) => {
+                self.inner.sinks.lock().remove(pane_key);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn kill_all(&self) -> Result<(), DaemonError> {
+        match self.request(
+            Request::Shutdown {
+                mode: nexus_ipc::ShutdownMode::KillAll,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    pub fn detach_pane(&self, pane_key: &str) {
+        self.inner.sinks.lock().remove(pane_key);
+        let _ = self.inner.writer.try_send(ClientMessage::DetachPane {
+            pane_key: pane_key.to_owned(),
+        });
+    }
+
+    fn request(&self, request: Request, timeout: Duration) -> Result<Response, DaemonError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(DaemonError::Unavailable("connection closed".to_owned()));
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = flume::bounded(1);
+        self.inner.pending.lock().insert(id, tx);
+        if let Err(error) = self
+            .inner
+            .writer
+            .try_send(ClientMessage::Request { id, request })
+        {
+            self.inner.pending.lock().remove(&id);
+            return Err(DaemonError::Io(match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "daemon writer queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "daemon writer is closed")
+                }
+            }));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(response) => Ok(response),
+            Err(flume::RecvTimeoutError::Timeout) => {
+                self.inner.pending.lock().remove(&id);
+                Err(DaemonError::Timeout)
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                Err(DaemonError::Unavailable("connection closed".to_owned()))
+            }
+        }
+    }
+
+    fn send_command(&self, pane_key: &str, command: PaneCommand) -> io::Result<()> {
+        self.inner
+            .writer
+            .try_send(ClientMessage::Command {
+                pane_key: pane_key.to_owned(),
+                command,
+            })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "daemon writer queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "daemon writer is closed")
+                }
+            })
+    }
+
+    fn send_input(&self, pane_key: &str, bytes: Vec<u8>) -> io::Result<()> {
+        self.inner
+            .writer
+            .try_send(ClientMessage::Input {
+                pane_key: pane_key.to_owned(),
+                bytes,
+            })
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "daemon input queue is full")
+                }
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "daemon writer is closed")
+                }
+            })
+    }
+
+    fn send_resize(&self, pane_key: &str, dimensions: TerminalDimensions) {
+        let _ = self.inner.writer.try_send(ClientMessage::Resize {
+            pane_key: pane_key.to_owned(),
+            dimensions,
+        });
+    }
+}
+
+#[derive(Debug)]
+pub struct PaneAttachment {
+    pub io: SessionIo,
+    pub reused: bool,
+}
+
+struct RemoteSessionOpsImpl {
+    client: DaemonClient,
+    pane_key: String,
+}
+
+impl RemoteSessionOps for RemoteSessionOpsImpl {
+    fn submit(
+        &self,
+        command: &str,
+        source: CommandSource,
+        suppress_history: bool,
+    ) -> io::Result<BlockId> {
+        let response = self
+            .client
+            .request(
+                Request::Command {
+                    pane_key: self.pane_key.clone(),
+                    command: PaneCommand::Submit {
+                        command: command.to_owned(),
+                        source,
+                        suppress_history,
+                    },
+                },
+                Duration::from_secs(3),
+            )
+            .map_err(io::Error::from)?;
+        match response {
+            Response::Command(PaneCommandResult::Block { block_id }) => Ok(block_id),
+            Response::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("daemon did not return a block id")),
+        }
+    }
+
+    fn queue_submit(
+        &self,
+        command: &str,
+        source: CommandSource,
+        suppress_history: bool,
+    ) -> io::Result<()> {
+        self.client.send_command(
+            &self.pane_key,
+            PaneCommand::QueueSubmit {
+                command: command.to_owned(),
+                source,
+                suppress_history,
+            },
+        )
+    }
+
+    fn queue_empty_prompt(&self, source: CommandSource) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::QueueEmptyPrompt { source })
+    }
+
+    fn write_raw(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.client.send_input(&self.pane_key, bytes)
+    }
+
+    fn request_snapshot(&self) {
+        let _ = self
+            .client
+            .send_command(&self.pane_key, PaneCommand::RequestSnapshot);
+    }
+
+    fn interrupt(&self) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::Interrupt)
+    }
+
+    fn clear_visual_history(&self) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::ClearVisualHistory)
+    }
+
+    fn remove_block(&self, block_id: BlockId) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::RemoveBlock { block_id })
+    }
+
+    fn acknowledge_clipboard_request(&self, request_id: u64) {
+        let _ = self.client.send_command(
+            &self.pane_key,
+            PaneCommand::AcknowledgeClipboard { request_id },
+        );
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::Terminate)?;
+        self.client.detach_pane(&self.pane_key);
+        Ok(())
+    }
+
+    fn channel_gauges(&self) -> Vec<SessionChannelGauge> {
+        Vec::new()
+    }
+}
+
+struct RemoteResizeOpsImpl {
+    client: DaemonClient,
+    pane_key: String,
+}
+
+impl RemoteResizeOps for RemoteResizeOpsImpl {
+    fn resize(&self, dimensions: TerminalDimensions) {
+        self.client.send_resize(&self.pane_key, dimensions);
+    }
+}
+
+fn spawn_writer_thread(mut stream: platform::LocalStream, writer_rx: Receiver<ClientMessage>) {
+    let _ = std::thread::Builder::new()
+        .name("nexus-daemon-writer".to_owned())
+        .spawn(move || {
+            while let Ok(message) = writer_rx.recv() {
+                if let Err(error) = write_client_message(&mut stream, &message) {
+                    warn!(%error, "nexus-daemon client write failed");
+                    break;
+                }
+            }
+        });
+}
+
+fn spawn_reader_thread(
+    mut stream: platform::LocalStream,
+    pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
+    sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
+    closed: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("nexus-daemon-reader".to_owned())
+        .spawn(move || {
+            loop {
+                match read_server_message(&mut stream) {
+                    Ok(Some(ServerMessage::Response { id, response })) => {
+                        if let Some(waiter) = pending.lock().remove(&id) {
+                            let _ = waiter.send(response);
+                            continue;
+                        }
+                        if let Response::PaneAttached(attached) = response
+                            && let Some(sink) = sinks.lock().get(&attached.pane_key)
+                        {
+                            sink.apply_attached(&attached);
+                        }
+                    }
+                    Ok(Some(ServerMessage::Event(event))) => dispatch_event(&sinks, event),
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(%error, "nexus-daemon client read failed");
+                        break;
+                    }
+                }
+            }
+            closed.store(true, Ordering::Release);
+            pending.lock().clear();
+            // A stopped, crashed or restarted daemon must surface in every open pane instead of
+            // leaving a frozen last frame. `ReaderClosed` maps to `SessionStatus::Disconnected`.
+            for sink in sinks.lock().values() {
+                let _ = sink.events.try_send(SessionEvent::ReaderClosed);
+            }
+        });
+}
+
+fn dispatch_event(sinks: &Mutex<HashMap<String, Arc<PaneSink>>>, event: ServerEvent) {
+    match event {
+        ServerEvent::PaneFrame {
+            pane_key,
+            revision,
+            viewport,
+            active_block,
+            stats,
+        } => {
+            if let Some(sink) = sinks.lock().get(&pane_key) {
+                sink.apply_frame(stats, viewport, active_block, revision);
+            }
+        }
+        ServerEvent::PaneSnapshot { pane_key, snapshot } => {
+            if let Some(sink) = sinks.lock().get(&pane_key) {
+                sink.apply_snapshot(*snapshot);
+            }
+        }
+        ServerEvent::PaneEvent { pane_key, event } => {
+            if let Some(sink) = sinks.lock().get(&pane_key) {
+                let event = match event {
+                    nexus_ipc::PaneEvent::ChildExited(code) => SessionEvent::ChildExited(code),
+                    nexus_ipc::PaneEvent::ReaderClosed => SessionEvent::ReaderClosed,
+                    nexus_ipc::PaneEvent::Warning(message) => SessionEvent::Warning(message),
+                    nexus_ipc::PaneEvent::Fatal(message) => SessionEvent::Fatal(message),
+                    nexus_ipc::PaneEvent::PaneCrashed(message) => {
+                        SessionEvent::PaneCrashed(message)
+                    }
+                };
+                let _ = sink.events.try_send(event);
+            }
+        }
+        ServerEvent::PaneClosed {
+            pane_key,
+            exit_code,
+        } => {
+            if let Some(sink) = sinks.lock().get(&pane_key) {
+                let _ = sink.events.try_send(SessionEvent::ChildExited(exit_code));
+            }
+        }
+        ServerEvent::PaneAttached { .. } | ServerEvent::PaneDetached { .. } => {}
+        ServerEvent::ServerShuttingDown { reason } => {
+            warn!(%reason, "nexus-daemon is shutting down");
+        }
+    }
+}
+
+fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
+    let binary = daemon_binary().ok_or_else(|| {
+        DaemonError::Unavailable(
+            "nexus-daemon binary not found next to the app or on PATH".to_owned(),
+        )
+    })?;
+    paths.ensure_directory()?;
+    let log = open_daemon_log(&paths.log)?;
+    let stderr = log.try_clone()?;
+    let stdout = log.try_clone()?;
+    let mut command = std::process::Command::new(&binary);
+    command
+        .arg("run")
+        .arg("--socket")
+        .arg(&paths.endpoint)
+        .arg("--idle-timeout")
+        .arg("15")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout))
+        .stderr(std::process::Stdio::from(stderr));
+    nexus_process::detach_daemon_command(&mut command)?;
+    let child = command.spawn()?;
+    info!(pid = child.id(), binary = %binary.display(), "spawned nexus-daemon");
+    // Keep no child handle: the daemon is deliberately detached and owns its own lifetime.
+    drop(child);
+    if paths.read_record().is_some_and(|record| record.pid == 0) {
+        paths.remove_record();
+    }
+    Ok(())
+}
+
+fn open_daemon_log(path: &Path) -> io::Result<fs::File> {
+    if path
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > MAX_DAEMON_LOG_BYTES)
+    {
+        let _ = fs::remove_file(path);
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn daemon_binary() -> Option<PathBuf> {
+    if let Ok(path) = env::var("NEXUS_DAEMON_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(current) = env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        let candidate = parent.join(exe_name("nexus-daemon"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|directory| directory.join(exe_name("nexus-daemon")))
+        .find(|candidate| candidate.is_file())
+}
+
+fn exe_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Write a daemon record only from the daemon itself; exposed so integration tests can inspect it.
+pub fn write_daemon_record(paths: &DaemonPaths, record: &DaemonRecord) -> io::Result<()> {
+    paths.write_record(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_mode_honours_the_environment() {
+        // The test process may not set the variable; only the mapping is asserted here.
+        assert!(matches!(
+            backend_mode(),
+            BackendMode::InProc | BackendMode::Daemon
+        ));
+    }
+
+    #[test]
+    fn exe_name_adds_the_windows_suffix_only_on_windows() {
+        let name = exe_name("nexus-daemon");
+        assert_eq!(
+            std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
+            cfg!(windows)
+        );
+    }
+}

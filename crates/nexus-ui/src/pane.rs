@@ -17,7 +17,7 @@ use crate::{
     normalized_font_family_names, resolve_runtime_terminal_font_family,
     resolve_terminal_fallback_font_families,
     semantic_output::ipv4_ranges,
-    services::AppServices,
+    services::{AppServices, SessionBackend},
     terminal_batch::TerminalPaintBatchCounter,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
     theme::{Palette, domain_color},
@@ -81,6 +81,7 @@ use nexus_intelligence::{
     open_local_target_with_system_checked, parse_shell_history_bytes, quoter_for,
     reveal_local_target, token_at_cursor,
 };
+use nexus_ipc::{PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
 use nexus_local_intent::{
     ActionRouter, EligibilityDecision, EligibilityInput, IntentTipInvocation, IntentTipRequest,
     IntentTipResult, IntentTipState, IntentTipSuppressReason, RepositoryContext,
@@ -91,9 +92,8 @@ use nexus_project_workspace::{
     StartupFailurePolicy, WorkspacePaneContext, WorkspaceSessionPlan, WorkspaceStartupStep,
 };
 use nexus_session::{
-    ResizeHandle, SessionCommand, SessionEvent, SessionHandle, SessionIo, SessionManager,
-    ShellProfile, TerminalSurfaceFrame, TerminalSurfaceHandle, TerminalWakeup,
-    TerminalWakeupReason,
+    PaneSurface, ResizeHandle, SessionCommand, SessionEvent, SessionHandle, SessionIo,
+    SessionManager, ShellProfile, TerminalSurfaceFrame, TerminalWakeup, TerminalWakeupReason,
 };
 #[cfg(feature = "skills")]
 use nexus_skills::{
@@ -3354,6 +3354,25 @@ fn replace_restored_blocks(target: &mut Vec<BlockRecord>, blocks: &[BlockRecord]
     target.extend_from_slice(&blocks[keep_from..]);
 }
 
+/// Merge the daemon's live blocks with archived/mini-app blocks.
+///
+/// Live blocks are deliberately first: `dedup_by_key` keeps the first entry for an id, so a
+/// reattached pane must prefer the daemon's running record over the archive copy that
+/// `seed_restored_snapshot` marked interrupted when the previous GUI exited.
+fn merge_live_and_restored_blocks(
+    mut live: Vec<BlockRecord>,
+    restored: &[BlockRecord],
+    mini_app: &[BlockRecord],
+) -> Vec<BlockRecord> {
+    let mut blocks = Vec::with_capacity(live.len() + restored.len() + mini_app.len());
+    blocks.append(&mut live);
+    blocks.extend(restored.iter().cloned());
+    blocks.extend(mini_app.iter().cloned());
+    blocks.sort_by_key(|block| block.created_at);
+    blocks.dedup_by_key(|block| block.id);
+    blocks
+}
+
 /// One-time migration of a pre-store archive into the durable output database.
 ///
 /// The old JSON carried the complete `Vec<StyledLine>` of every block. Keeping that while SQLite
@@ -4876,6 +4895,9 @@ impl PathValidationCache {
 pub struct PaneView {
     config: AppConfig,
     services: Arc<AppServices>,
+    /// Stable identity shared with the daemon and persisted in the topology, so a relaunch
+    /// reattaches the same live PTY instead of spawning a new one.
+    pane_key: String,
     snapshot: ProjectionSnapshot,
     session_id: SessionId,
     tab_lineage_id: TabLineageId,
@@ -4884,7 +4906,7 @@ pub struct PaneView {
     /// Shell identity resolved once by `nexus-session` and carried on the attached `SessionIo`.
     /// `None` before a session attaches; the UI then falls back to the configured executable.
     resolved_shell_family: Option<ShellFamily>,
-    terminal_surface: Option<TerminalSurfaceHandle>,
+    terminal_surface: Option<PaneSurface>,
     terminal_surface_frame: Option<TerminalSurfaceFrame>,
     /// Latest coalesced redraw hint. PTY/model mutation owns terminal state; a wakeup must never
     /// freeze terminal contents. The authoritative frame is sampled at GPUI render time so every
@@ -5185,6 +5207,117 @@ fn incremental_merge_range(
     Some(start..end)
 }
 
+/// Build the daemon spawn description from the same resolved command the in-process path uses.
+///
+/// `None` means "let the daemon resolve the configured local shell"; `Some` is an already-resolved
+/// SSH/workspace command. Daemon mode deliberately uses the same executable, args, cwd and
+/// environment, so switching backends cannot change what a shell sees.
+fn pane_spawn_spec(config: &AppConfig, session_command: Option<SessionCommand>) -> PaneSpawnSpec {
+    if let Some(command) = session_command {
+        PaneSpawnSpec::External {
+            executable: command.executable,
+            args: command
+                .args
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            cwd: command.cwd,
+            environment: command
+                .environment
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+            environment_remove: command
+                .environment_remove
+                .into_iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect(),
+            pane_kind: command.pane_kind,
+            integration_timeout_ms: u64::try_from(command.integration_timeout.as_millis())
+                .unwrap_or(u64::MAX),
+            shell_family: command.shell_family,
+            shell_runtime: command.shell_runtime,
+            startup_output: command.startup_output,
+        }
+    } else {
+        let cwd = config
+            .shell
+            .initial_cwd
+            .clone()
+            .or_else(|| std::env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        PaneSpawnSpec::LocalShell {
+            shell: config.shell.clone(),
+            cwd,
+            environment: Vec::new(),
+            environment_remove: Vec::new(),
+        }
+    }
+}
+
+/// Spawn a pane either locally or through the daemon, returning the same `SessionIo` shape.
+struct PaneSpawnOutcome {
+    io: SessionIo,
+    /// False means the daemon attach failed and this pane runs in-process.
+    daemon: bool,
+}
+
+fn spawn_pane_io(
+    backend: &SessionBackend,
+    config: &AppConfig,
+    pane_key: &str,
+    session_command: Option<SessionCommand>,
+    meta: PaneMeta,
+) -> Result<PaneSpawnOutcome, String> {
+    if let Some(client) = backend.daemon() {
+        // Clone so the original `SessionCommand` (and its cached shell-bootstrap `TempDir` guard)
+        // stays alive until the daemon has spawned the process. `pane_spawn_spec` cannot carry the
+        // guard across the IPC boundary.
+        let spec = pane_spawn_spec(config, session_command.clone());
+        let launch = TerminalLaunchSettings {
+            scrollback_lines: config.terminal.scrollback_lines,
+            max_live_lines: config.blocks.max_live_lines,
+            vt_engine: config.terminal.vt_engine,
+        };
+        match client.attach_or_create(
+            pane_key,
+            spec,
+            launch,
+            TerminalDimensions::default(),
+            nexus_domain::theme::active_theme_key().to_owned(),
+            meta,
+        ) {
+            Ok(attachment) => {
+                return Ok(PaneSpawnOutcome {
+                    io: attachment.io,
+                    daemon: true,
+                });
+            }
+            Err(error) => {
+                // A daemon that died after launch must not make new tabs fail. The pane runs
+                // in-process for this attempt; the Background Sessions commands can repair the
+                // daemon for later panes.
+                tracing::warn!(
+                    %error,
+                    "background daemon attach failed; falling back to an in-process pane"
+                );
+            }
+        }
+    }
+    match session_command {
+        Some(command) => SessionManager::spawn_command(config, command),
+        None => SessionManager::spawn(config),
+    }
+    .map(|io| PaneSpawnOutcome { io, daemon: false })
+    .map_err(|error| error.to_string())
+}
+
 impl PaneView {
     pub fn new(
         window: &mut Window,
@@ -5193,7 +5326,7 @@ impl PaneView {
         services: Arc<AppServices>,
     ) -> Self {
         Self::new_with_command(
-            window, cx, config, services, None, None, None, None, None, true,
+            window, cx, config, services, None, None, None, None, None, None, true,
         )
     }
 
@@ -5212,7 +5345,7 @@ impl PaneView {
         )
         .ok();
         Self::new_with_command(
-            window, cx, config, services, command, None, None, None, None, true,
+            window, cx, config, services, command, None, None, None, None, None, true,
         )
     }
 
@@ -5229,6 +5362,7 @@ impl PaneView {
             config,
             services,
             Some(command),
+            None,
             None,
             None,
             None,
@@ -5251,6 +5385,7 @@ impl PaneView {
             services,
             Some(plan.command),
             Some(plan.context),
+            None,
             None,
             None,
             None,
@@ -5280,10 +5415,12 @@ impl PaneView {
             None,
             None,
             None,
+            None,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_restored_local(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5292,6 +5429,7 @@ impl PaneView {
         cwd: PathBuf,
         tab_lineage_id: TabLineageId,
         restored_context: RestoredSessionContext,
+        pane_key: Option<String>,
     ) -> Self {
         let command = ShellProfile::local_workspace(
             &config.shell,
@@ -5310,10 +5448,12 @@ impl PaneView {
             Some(tab_lineage_id),
             Some(restored_context),
             None,
+            pane_key,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_restored_ssh(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5322,6 +5462,7 @@ impl PaneView {
         command: SessionCommand,
         tab_lineage_id: TabLineageId,
         restored_context: RestoredSessionContext,
+        pane_key: Option<String>,
     ) -> Self {
         Self::new_with_command(
             window,
@@ -5333,10 +5474,12 @@ impl PaneView {
             Some(tab_lineage_id),
             Some(restored_context),
             None,
+            pane_key,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_restored_workspace(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5345,6 +5488,7 @@ impl PaneView {
         plan: WorkspaceSessionPlan,
         tab_lineage_id: TabLineageId,
         restored_context: RestoredSessionContext,
+        pane_key: Option<String>,
     ) -> Self {
         Self::new_with_command(
             window,
@@ -5356,6 +5500,7 @@ impl PaneView {
             Some(tab_lineage_id),
             Some(restored_context),
             None,
+            pane_key,
             true,
         )
     }
@@ -5381,6 +5526,7 @@ impl PaneView {
             Some(tab_lineage_id),
             Some(restored_context),
             Some((snapshot, draft)),
+            None,
             false,
         )
     }
@@ -5396,8 +5542,10 @@ impl PaneView {
         tab_lineage_id: Option<TabLineageId>,
         restored_context: Option<RestoredSessionContext>,
         archived_state: Option<(ProjectionSnapshot, String)>,
+        pane_key: Option<String>,
         spawn_session: bool,
     ) -> Self {
+        let pane_key = pane_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let terminal_fallback_fonts = apply_runtime_terminal_font_fallback(&mut config, window);
         if let Some(context) = workspace_context.as_ref()
             && let Some(path) = context.path_environment.clone()
@@ -5487,6 +5635,7 @@ impl PaneView {
             session_start_cwd,
             config: config.clone(),
             services,
+            pane_key,
             session: None,
             resolved_shell_family: None,
             terminal_surface: None,
@@ -5688,15 +5837,37 @@ impl PaneView {
             );
             let (spawn_tx, spawn_rx) = flume::bounded(1);
             let spawn_config = config.clone();
+            let backend = view.services.session_backend();
+            let spawn_services = Arc::clone(&view.services);
+            let spawn_pane_key = view.pane_key.clone();
+            let restored_title = view
+                .restored_context
+                .as_ref()
+                .map_or_else(String::new, |context| context.title.clone());
+            let spawn_meta = PaneMeta {
+                tab_id: view.tab_lineage_id.to_string(),
+                tab_label: restored_title.clone(),
+                pane_label: restored_title,
+                ..PaneMeta::default()
+            };
             let spawn_thread = std::thread::Builder::new()
                 .name("nexus-session-bootstrap".to_owned())
                 .spawn(move || {
                     let worker_started_at = Instant::now();
-                    let result = match session_command {
-                        Some(command) => SessionManager::spawn_command(&spawn_config, command),
-                        None => SessionManager::spawn(&spawn_config),
-                    }
-                    .map_err(|error| error.to_string());
+                    let daemon_requested = backend.daemon().is_some();
+                    let result = spawn_pane_io(
+                        &backend,
+                        &spawn_config,
+                        &spawn_pane_key,
+                        session_command,
+                        spawn_meta,
+                    )
+                    .map(|outcome| {
+                        if daemon_requested && !outcome.daemon {
+                            spawn_services.set_session_backend(SessionBackend::InProc);
+                        }
+                        outcome.io
+                    });
                     tracing::info!(
                         elapsed_ms = worker_started_at.elapsed().as_millis(),
                         success = result.is_ok(),
@@ -6212,6 +6383,7 @@ impl PaneView {
             shell_family,
             shell_runtime: _,
             terminal,
+            backend: _,
             terminal_wakeups,
             snapshots,
             events,
@@ -6329,19 +6501,11 @@ impl PaneView {
                             }
                         }
                         if !this.restored_blocks.is_empty() || !this.mini_app_blocks.is_empty() {
-                            let mut blocks = Vec::with_capacity(
-                                this
-                                    .restored_blocks
-                                    .len()
-                                    .saturating_add(snapshot.blocks.len())
-                                    .saturating_add(this.mini_app_blocks.len()),
+                            snapshot.blocks = merge_live_and_restored_blocks(
+                                std::mem::take(&mut snapshot.blocks),
+                                &this.restored_blocks,
+                                &this.mini_app_blocks,
                             );
-                            blocks.extend(this.restored_blocks.iter().cloned());
-                            blocks.extend(snapshot.blocks);
-                            blocks.extend(this.mini_app_blocks.iter().cloned());
-                            blocks.sort_by_key(|left| left.created_at);
-                            blocks.dedup_by_key(|block| block.id);
-                            snapshot.blocks = blocks;
                         }
                         this.snapshot = snapshot;
                         // Running-output snapshots are ordered deltas. Merge every publication
@@ -6953,6 +7117,13 @@ impl PaneView {
             .map(|context| context.workspace_root.as_path())
     }
 
+    /// Stable daemon identity for this pane. Persisted with the topology so a relaunch reattaches
+    /// the same live PTY.
+    #[must_use]
+    pub fn pane_key(&self) -> &str {
+        &self.pane_key
+    }
+
     #[must_use]
     pub fn title(&self) -> String {
         if let Some(context) = &self.workspace_context {
@@ -7040,10 +7211,7 @@ impl PaneView {
     /// it cannot block on the terminal pipeline, and it never mutates anything.
     #[must_use]
     pub(crate) fn diagnostics(&self) -> PaneDiagnostics {
-        let grid = self
-            .terminal_surface
-            .as_ref()
-            .map(TerminalSurfaceHandle::grid_stats);
+        let grid = self.terminal_surface.as_ref().map(PaneSurface::grid_stats);
         let block_output_bytes = self
             .snapshot
             .blocks
@@ -7071,7 +7239,7 @@ impl PaneView {
             terminal_revision: self
                 .terminal_surface
                 .as_ref()
-                .map_or(0, TerminalSurfaceHandle::revision),
+                .map_or(0, PaneSurface::revision),
             blocks_total: self.snapshot.blocks.len(),
             blocks_running: self
                 .snapshot
@@ -28809,11 +28977,11 @@ mod tests {
         inline_suggestion_is_safe, internal_command_query, is_backspace_key, is_down_key,
         is_enter_key, is_escape_key, is_internal_command_draft, is_left_key,
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
-        move_picker_selection_by_wheel, normalize_foreground_paste, output_replacement_damage,
-        pane_owned_reflow_candidates, pane_owned_reflow_geometry_settled,
-        picker_is_composer_inverted, prompt_history_matches, pty_resize_is_material,
-        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_row_index,
-        remove_inserted_newline_before_cursor, replace_restored_blocks,
+        merge_live_and_restored_blocks, move_picker_selection_by_wheel, normalize_foreground_paste,
+        output_replacement_damage, pane_owned_reflow_candidates,
+        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
+        pty_resize_is_material, reflow_output_chunk_rows, reflow_visible_pane_owned_records,
+        remap_timeline_row_index, remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
         shell_diagnostics_enabled, snapped_terminal_cell_width_px,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
@@ -32603,6 +32771,32 @@ mod tests {
         // An empty archive clears any previous restore instead of leaving stale blocks.
         replace_restored_blocks(&mut existing, &[]);
         assert!(existing.is_empty());
+    }
+
+    #[test]
+    fn live_block_replaces_the_archived_copy_after_reattach() {
+        let session = SessionId::new();
+        let pane = nexus_domain::PaneId::new();
+        let live = BlockRecord::submitted(
+            session,
+            pane,
+            "printf ATTACH-156-LIVE".to_owned(),
+            CommandSource::Typed,
+            None,
+            1,
+        );
+        let block_id = live.id;
+        let mut archived = live.clone();
+        archived.status = nexus_domain::BlockStatus::Interrupted;
+        archived
+            .diagnostics
+            .push("The application closed before this command completed".to_owned());
+
+        let merged = merge_live_and_restored_blocks(vec![live], &[archived], &[]);
+        assert_eq!(merged.len(), 1, "the live and archived copies share one id");
+        assert_eq!(merged[0].id, block_id);
+        assert_ne!(merged[0].status, nexus_domain::BlockStatus::Interrupted);
+        assert!(merged[0].diagnostics.is_empty());
     }
 
     #[test]

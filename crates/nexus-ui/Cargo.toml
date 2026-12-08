@@ -27,6 +27,8 @@ nexus-domain = { path = "../nexus-domain" }
 nexus-output-store = { path = "../nexus-output-store" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
 nexus-session = { path = "../nexus-session" }
+nexus-client = { path = "../nexus-client" }
+nexus-ipc = { path = "../nexus-ipc" }
 nexus-process = { path = "../nexus-process" }
 nexus-ergonomics = { path = "../nexus-ergonomics" }
 nexus-local-intent = { path = "../nexus-local-intent" }

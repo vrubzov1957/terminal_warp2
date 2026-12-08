@@ -1,0 +1,185 @@
+# Iteration 156 report: local daemon, background PTYs and reattach
+
+**Project:** Nexus Terminal · **Date:** 2026-12-08 · **Working document:** `docs/working/nexus-terminal-iteration-156-working.md`
+**ADR:** `docs/adr/0048-local-daemon-owns-ptys.md`
+**Deferred companion:** `docs/working/nexus-terminal-iteration-156A-working.md` (CLI)
+
+## Status
+
+**DONE for the 156 core scope: the process split, the wire contract, background survival, reattach by
+stable pane key, Quit & Kill, packaging and the visual proof. Deferred with owners: the `nexus`
+CLI (156A), the menu-bar/tray indicator (156B), remote transport (157) and live Windows named-pipe
+verification (platform follow-up).**
+
+Closing the window or killing `nexus-terminal` no longer stops shells or TUIs. A relaunched GUI
+attaches to the same live PTYs and renders the daemon's current screen. In-process sessions remain
+the debug/fallback path.
+
+## What was done
+
+1. **`nexus-ipc` — one transport-neutral protocol.** `PROTOCOL_VERSION = 1`, a `u32` little-endian
+   length prefix and CBOR (`ciborium`) payloads capped at 32 MiB. Messages cover the
+   `Hello`/`Welcome` handshake, correlated requests, one-way input/resize/command, pane
+   create/attach/detach, frames, projection snapshots, pane events and shutdown. `DaemonPaths`
+   resolve the data directory, socket/pipe endpoint, record, log and lock. The Unix transport is a
+   `0600` socket in a private `0700` runtime directory with a same-uid peer check; the Windows
+   named-pipe module is compile-gated and currently returns `Unsupported`. The socket is
+   `$TMPDIR/nexus-<uid>-<hash>/d.sock`, not inside Application Support, because macOS
+   `sockaddr_un` is limited to about 104 bytes and the first visual run failed with
+   `path must be shorter than SUN_LEN` under an isolated test `HOME`. The record/log/lock stay in
+   Application Support.
+
+2. **`nexus-session` — a remote surface seam, not a second renderer.** `SessionIo.terminal` became
+   `PaneSurface::{Local, Remote}`, and `SessionHandle`/`ResizeHandle` gained local/remote variants.
+   `RemoteSurfaceHandle` caches the newest immutable `TerminalSurfaceFrame`; a slow paint cannot
+   block the PTY reader. `SessionEvent`, `TerminalSurfaceFrame` and `TerminalGridStats` gained serde
+   support, and `TerminalSurfaceFrame::empty` gives the first paint a defined value.
+
+3. **`nexus-daemon` — PTY, VT, projection and archive owner.** A headless binary with no
+   GPUI/AppKit dependency. Each `PaneHost` owns a `SessionIo`, keeps the latest viewport/active-block
+   frame, stats and snapshot, and broadcasts on coalesced wakeups only to subscribed clients. It
+   serves status/session/pane listing, create/attach/detach, commands, Quit & Kill and a 15 s idle
+   exit that only fires when there are no clients and no live panes. The daemon installs the global
+   output store and is the only continuous archive writer.
+
+4. **`nexus-client` — autostart, handshake, attach.** Connects to an existing socket or starts a
+   detached daemon with a bounded log, performs the versioned handshake, correlates requests,
+   fans frames/snapshots/events into the existing `SessionIo` channels, and exposes remote handle
+   implementations. `close()` half-closes the socket without killing panes; `kill_all()` is the
+   explicit destructive path.
+
+5. **Stable pane identity and additive persistence.** Every pane has a UUID `pane_key`, persisted in
+   `PersistedPaneState` and mirrored in `PersistedTabState` for single-pane dormant tabs. The fields
+   are `#[serde(default, skip_serializing_if = "String::is_empty")]`; schema stays 4, and an old
+   archive restores with a fresh key. Restore passes the key into `new_restored_*`;
+   `CreateOrAttachPane` returns `reused = true` with the live viewport and scrollback when the key
+   is alive, and spawns otherwise.
+
+6. **GUI backend selection and lifecycle.** `AppServices::session_backend` starts from
+   `nexus-app`'s one-time choice (`NEXUS_SESSION_BACKEND=inproc|daemon|auto`); debug defaults to
+   inproc, release to daemon. `daemon` spawns or attaches, `auto` attaches only and never spawns,
+   `inproc` never touches the daemon. A failed start falls back to inproc. The backend is
+   resettable at runtime for new panes. `pane.rs` builds
+   the same `SessionCommand` as before and maps it to `PaneSpawnSpec` only at the daemon boundary.
+   Window close/`Cmd+Q` detach; a new **Quit & Kill Background Sessions** menu item sends
+   `Shutdown { KillAll }` before quitting.
+
+7. **Lifecycle is controllable without a tray.** The command palette gained
+   **Background Sessions: Status**, **Start**, **Reconnect**, **Restart (Ends Sessions)** and
+   **Stop (Ends Sessions)**. Status reports PID/socket/protocol/panes/clients or an unconnected
+   record. Restart and Stop require a second invocation within 15 seconds, because the old daemon
+   owns the PTYs and there is no live handoff in 156. Results appear in a transient toast over the
+   terminal. The global client is resettable and `AppServices::session_backend` is mutable; a
+   change affects only new panes, and existing panes show `Disconnected` when their client closes.
+   A failed attach after launch falls back that pane to inproc and switches the backend to inproc,
+   so later tabs do not repeat the failure; Start/Reconnect repairs the daemon for new panes.
+
+8. **Packaging and harness.** `package-macos.sh` builds and signs `nexus-daemon` and ships it in
+   `Contents/MacOS` next to `nexus-terminal`. `visual-test.sh` builds the daemon; the Python harness
+   stops the isolated daemon (SIGTERM, then SIGKILL) before deleting its isolated `HOME`.
+
+9. **Reattached panes prefer the daemon's live block.** Restoring an archive marks the block that
+   was running when the previous GUI closed as `Interrupted` ("The application closed before this
+   command completed"). If that same block is still running in the daemon, blindly appending the
+   archive after the live snapshot hides the live `Running` record behind the archived copy.
+   `merge_live_and_restored_blocks` now feeds the live blocks to `dedup_by_key` first, so the
+   daemon's authoritative record wins for the same block id while restored history and mini-app
+   blocks stay in place. A unit test
+   (`live_block_replaces_the_archived_copy_after_reattach`) pins the behaviour.
+
+10. **Tests and contracts.** A new end-to-end integration test spawns a real daemon against an
+   isolated `HOME`, proves output/input over the socket, closes the client, reconnects and asserts
+   `reused = true` with the original scrollback before `KillAll`. `scripts/static-validate.py` gained
+   `iteration_156_contracts()` for the protocol, client/daemon markers, pane identity, lifecycle
+   menu, packaging and harness cleanup. The default logging directive list now includes
+   `nexus_client` and `nexus_daemon`; without those targets the daemon's own lifecycle messages were
+   filtered out by the global `warn` floor, which made a failed attach look silent.
+
+## Key decisions
+
+- **The daemon owns the PTY, VT model, projection and continuous archive; the GUI only renders.**
+  A checkpoint cannot keep a running `vim`, dev server or SSH master alive; process ownership is the
+  only thing that makes background sessions real.
+- **CBOR instead of postcard.** Postcard cannot deserialize `time::OffsetDateTime` (it uses
+  `deserialize_any`), and rewriting every timestamp would leak transport concerns into the domain.
+  CBOR round-trips the existing serde types unchanged.
+- **`pane_key` is the attach identity, persisted additively.** Schema 4 stays; old archives spawn a
+  fresh PTY, live keys reattach.
+- **Tabs/splits stay client-owned in 156.** The daemon keeps `PaneMeta` for listing only. Moving
+  layout mutation to the server needs the CLI and belongs to 157/158.
+- **Quit is detach; Quit & Kill is explicit.** Dropping a remote `PaneView` never terminates a
+  session. Without a tray, the palette owns management, and destructive controls are confirmed
+  twice.
+- **Autostart means "on application open", not a login item or a service.** `nexus-app` connects or
+  spawns once before the first window; an app that never attaches a pane lets the idle timer stop
+  it again.
+- **The GUI store is a pager in practice.** The daemon is the only continuous writer; the GUI opens
+  the same WAL database for old-block paging and one-time archive migration. A strictly read-only
+  connection would make that migration fail silently and needs a store API split, so it is deferred.
+
+## Verification
+
+### Gates (pinned 1.99.1 via rustup)
+
+| Command | Result |
+|---|---|
+| `scripts/cargo-nexus.sh fmt --all -- --check` | pass |
+| `scripts/cargo-nexus.sh test --workspace` | 821 passed / 0 failed (73 suites) |
+| `scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings` | pass |
+| `python3 scripts/static-validate.py` | pass (`iteration_156_contracts()`) |
+| `cargo test -p nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
+| `cargo test -p nexus-ipc` | 5 passed (including the `sockaddr_un` length guard) |
+| `cargo test -p nexus-activity` | 14 passed |
+
+### Integration evidence
+
+`crates/nexus-daemon/tests/daemon_client.rs` starts `nexus-daemon` with an isolated `HOME`, attaches
+`/bin/sh` through `nexus-client`, observes `nexus-daemon-test` and `nexus-input-test` in daemon
+frames, verifies the pane is listed alive at 80×24, closes the client, reconnects, and asserts the
+same pane is reused with its scrollback. It then invokes `KillAll` and waits for the daemon process
+to exit. A second test starts a daemon with a 1 s idle timeout, connects, closes, and asserts the
+process exits with no clients and no panes. Together they prove reattach, explicit kill and idle
+shutdown without a GUI.
+
+### Visual evidence
+
+`/tmp/nexus-visual-156-final2` (harness exit 0, isolated `HOME`, `NEXUS_SESSION_BACKEND=daemon`,
+command `printf 'ATTACH-156-LIVE\n'; sleep 60`, `--relaunch`):
+
+- **Run 1 (`attached.png`)** shows the Blocks timeline with a live `Running` block:
+  `$ printf 'ATTACH-156-LIVE\n'; sleep 60` and the `ATTACH-156-LIVE` output. `application.log`
+  records `session backend selected backend=Daemon`, `attached terminal runtime ... backend_ms=3`
+  for session `d580dcf3-3962-4971-b2b6-455017201420`.
+- **Run 2 (`restored.png`)** attaches to the same daemon (PID `61567`, `daemon_pid_reused: true`)
+  and shows the same block still `Running` with `Interrupt`, not the archived "The application
+  closed before this command completed" copy. The `R` badge marks the restored pane.
+- **State proof:** `matches_run1: true`, `differences: []`; topology run 1 and run 2 both report one
+  `Main` session, one `terminal_warp2` tab and one live local pane. The harness then stops the
+  isolated daemon and removes its `HOME` (`home_retained: false`), leaving no process behind.
+
+## Not done and limitations
+
+- **`nexus` CLI** is not implemented here; its contract and MVP commands live in
+  `nexus-terminal-iteration-156A-working.md`.
+- **Menu-bar/tray indicator** is deferred to 156B (user approved).
+- **Windows named pipe** is a compile-gated `Unsupported` stub. The GUI falls back to inproc on
+  Windows. A Windows host must implement and test the pipe before the platform claims background
+  sessions.
+- **Server-owned layout** is not available: a CLI cannot split or close a pane without a GUI until
+  157/158.
+- **`PaneMeta` is minimal.** The GUI fills tab/pane labels but leaves the workspace session id
+  empty, so daemon `ListSessions` groups by process session. CLI grouping is a 156A refinement.
+- **Frame cost is a full viewport per coalesced wakeup.** 156 records delivery; 158 adds deltas and
+  compression against the budgets.
+- **The GUI opens a writable store connection** for paging/migration; see the ADR decision above.
+
+## Risks and follow-ups
+
+| Risk | Handling |
+|---|---|
+| Stale socket/record after a daemon crash | liveness check, stale-file removal, structured refusal |
+| Protocol drift | versioned handshake; old daemon is never killed or shadowed |
+| Pane key collision/duplication | UUID per pane; unknown key spawns with a warning |
+| Full-frame latency on large panes | coalesced wakeups and bounded frames; measure, then 158 |
+| Windows transport untested | compile-gated fallback; explicit platform follow-up |
+| Layout still client-owned | documented boundary; 156A reads/sends, 157/158 mutate |

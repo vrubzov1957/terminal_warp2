@@ -5,7 +5,9 @@ mod bootstrap;
 mod ghostty_surface;
 mod integration;
 mod io;
+mod pane_surface;
 mod profile;
+mod remote;
 mod session;
 mod terminal_surface;
 mod vt_engine;
@@ -16,7 +18,9 @@ pub use integration::{
     IntegrationInstallResult, IntegrationInstaller, IntegrationPlan, SupportedShell,
 };
 pub use io::{ChannelReader, ChannelWriter};
+pub use pane_surface::{PaneSurface, RemoteSurfaceHandle};
 pub use profile::{SessionCommand, ShellProfile};
+pub use remote::{RemoteResizeOps, RemoteSessionOps, SessionBackendKind};
 pub use session::{
     ResizeHandle, SessionChannelGauge, SessionEvent, SessionHandle, SessionIo, SessionManager,
     SessionSpawnError,

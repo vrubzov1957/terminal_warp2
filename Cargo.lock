@@ -136,8 +136,6 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46319972e74179d707445f64aaa2893bbf6a111de3a9af29b7eb382f8b39e282"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -901,6 +899,33 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
 ]
 
 [[package]]
@@ -2201,8 +2226,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e9955b6f4b048fd50ca15fc8e225d80bb00ba9ebc8fecdddde5ad26dbef9270"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4096,6 +4119,7 @@ dependencies = [
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
+ "nexus-client",
  "nexus-domain",
  "nexus-logging",
  "nexus-output-store",
@@ -4119,6 +4143,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-client"
+version = "0.3.0"
+dependencies = [
+ "flume",
+ "nexus-domain",
+ "nexus-ipc",
+ "nexus-process",
+ "nexus-session",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "nexus-context"
 version = "0.3.0"
 dependencies = [
@@ -4132,6 +4172,27 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "time",
+]
+
+[[package]]
+name = "nexus-daemon"
+version = "0.3.0"
+dependencies = [
+ "flume",
+ "nexus-client",
+ "nexus-domain",
+ "nexus-ipc",
+ "nexus-logging",
+ "nexus-output-store",
+ "nexus-process",
+ "nexus-session",
+ "parking_lot",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -4227,6 +4288,21 @@ dependencies = [
  "tracing",
  "uuid",
  "wait-timeout",
+]
+
+[[package]]
+name = "nexus-ipc"
+version = "0.3.0"
+dependencies = [
+ "ciborium",
+ "nexus-domain",
+ "nexus-process",
+ "nexus-session",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -4379,6 +4455,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "pretty_assertions",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -4476,12 +4553,14 @@ dependencies = [
  "gpui-pre",
  "nexus-activity",
  "nexus-ai",
+ "nexus-client",
  "nexus-context",
  "nexus-domain",
  "nexus-ergonomics",
  "nexus-git-review",
  "nexus-history",
  "nexus-intelligence",
+ "nexus-ipc",
  "nexus-local-intent",
  "nexus-logging",
  "nexus-mascot",

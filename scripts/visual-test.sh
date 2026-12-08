@@ -16,7 +16,8 @@ if [[ -n "${NEXUS_VISUAL_TEST_SIDE_PANEL:-}" ]]; then
 fi
 if [[ -z "${NEXUS_VISUAL_TEST_SKIP_BUILD:-}" ]]; then
   (cd "$repo_root" && export PATH="$(dirname "$(rustup which cargo)"):$PATH" \
-    && scripts/cargo-nexus.sh build -p nexus-app --features "$features" >/dev/null)
+    && scripts/cargo-nexus.sh build -p nexus-app --features "$features" >/dev/null \
+    && scripts/cargo-nexus.sh build -p nexus-daemon >/dev/null)
 fi
 
 exec python3 "$repo_root/scripts/visual_test.py" --out "$out_dir" \

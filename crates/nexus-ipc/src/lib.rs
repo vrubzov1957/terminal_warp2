@@ -1,0 +1,501 @@
+//! Versioned framing and message types for the local `nexus-daemon`.
+//!
+//! The daemon owns PTYs, the VT model and the terminal archive; clients (the GUI and, in
+//! iteration 156A, the CLI) ask it for frames and snapshots. Frames are length-prefixed CBOR
+//! payloads: self-describing enough for `PathBuf`/`time` values, compact enough for frames, and
+//! readable by a future CLI in any language.
+//!
+//! The same contract is intended to travel over an SSH stdio bridge in iteration 157. Keep
+//! transport-independent code here; socket and named-pipe details live in [`platform`].
+
+pub mod paths;
+pub mod platform;
+
+use nexus_domain::config::VtEngineKind;
+use nexus_domain::{
+    BlockId, CommandSource, PaneId, PaneKind, ProjectionSnapshot, SessionId, ShellConfig,
+    ShellFamily, ShellRuntime, TerminalDimensions,
+};
+use nexus_session::{SessionChannelGauge, TerminalGridStats, TerminalSurfaceFrame};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Read, Write},
+    path::PathBuf,
+};
+
+/// Bumped whenever a message's shape changes in a way an older peer cannot understand.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Hard ceiling for one frame. Frames carry bounded pane rows, never the raw PTY stream.
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const LENGTH_PREFIX_BYTES: usize = 4;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+    pub platform: String,
+    pub pid: u32,
+}
+
+/// Terminal settings that must match between the daemon's VT model and the client's viewport.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalLaunchSettings {
+    pub scrollback_lines: usize,
+    pub max_live_lines: usize,
+    pub vt_engine: VtEngineKind,
+}
+
+/// How the daemon should build the process for one pane.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PaneSpawnSpec {
+    /// A local shell resolved by the daemon from the user's shell configuration.
+    LocalShell {
+        shell: ShellConfig,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+        environment_remove: Vec<String>,
+    },
+    /// An already-resolved external command (today: the system OpenSSH client).
+    External {
+        executable: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+        environment: Vec<(String, String)>,
+        environment_remove: Vec<String>,
+        pane_kind: PaneKind,
+        integration_timeout_ms: u64,
+        shell_family: ShellFamily,
+        shell_runtime: ShellRuntime,
+        startup_output: Vec<u8>,
+    },
+}
+
+/// Presentation metadata the daemon keeps for CLI listing. It never affects terminal behaviour.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PaneMeta {
+    pub workspace_session_id: String,
+    pub workspace_session_label: String,
+    pub tab_id: String,
+    pub tab_label: String,
+    pub pane_label: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ShutdownMode {
+    /// Stop every pane and exit. The GUI uses this only for an explicit "Quit & Kill".
+    KillAll,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Welcome {
+    pub protocol: u32,
+    pub product_version: String,
+    pub pid: u32,
+    pub socket: String,
+    pub started_at_unix_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub pid: u32,
+    pub socket: String,
+    pub protocol: u32,
+    pub product_version: String,
+    pub started_at_unix_ms: i64,
+    pub panes: usize,
+    pub alive_panes: usize,
+    pub clients: usize,
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub workspace_session_id: String,
+    pub label: String,
+    pub panes: usize,
+    pub alive_panes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub pane_key: String,
+    pub process_session_id: SessionId,
+    pub process_pane_id: PaneId,
+    pub meta: PaneMeta,
+    pub pane_kind: PaneKind,
+    pub cwd: Option<PathBuf>,
+    pub title: Option<String>,
+    pub shell_family: ShellFamily,
+    pub shell_runtime: ShellRuntime,
+    pub dimensions: TerminalDimensions,
+    pub alive: bool,
+    pub attached_clients: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneAttached {
+    pub pane_key: String,
+    pub process_session_id: SessionId,
+    pub process_pane_id: PaneId,
+    pub shell_family: ShellFamily,
+    pub shell_runtime: ShellRuntime,
+    pub bootstrap_elapsed_ms: u64,
+    pub dimensions: TerminalDimensions,
+    pub viewport: Option<TerminalSurfaceFrame>,
+    pub active_block: Option<TerminalSurfaceFrame>,
+    pub stats: TerminalGridStats,
+    pub snapshot: ProjectionSnapshot,
+    /// True when a live pane with this key was already running (a reattach, not a fresh spawn).
+    pub reused: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WireGauge {
+    pub name: String,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+impl From<SessionChannelGauge> for WireGauge {
+    fn from(value: SessionChannelGauge) -> Self {
+        Self {
+            name: value.name.to_owned(),
+            len: value.len,
+            capacity: value.capacity,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PaneCommand {
+    Submit {
+        command: String,
+        source: CommandSource,
+        suppress_history: bool,
+    },
+    QueueSubmit {
+        command: String,
+        source: CommandSource,
+        suppress_history: bool,
+    },
+    QueueEmptyPrompt {
+        source: CommandSource,
+    },
+    WriteRaw {
+        bytes: Vec<u8>,
+    },
+    Interrupt,
+    ClearVisualHistory,
+    RemoveBlock {
+        block_id: BlockId,
+    },
+    RequestSnapshot,
+    AcknowledgeClipboard {
+        request_id: u64,
+    },
+    Terminate,
+    Gauges,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PaneCommandResult {
+    Ok,
+    Block { block_id: BlockId },
+    Gauges { gauges: Vec<WireGauge> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Wire enum: boxing would add an allocation per frame/message.
+pub enum Request {
+    Hello {
+        protocol: u32,
+        client: ClientInfo,
+    },
+    ServerStatus,
+    ListSessions,
+    ListPanes,
+    CreateOrAttachPane {
+        pane_key: String,
+        spec: PaneSpawnSpec,
+        launch: TerminalLaunchSettings,
+        dimensions: TerminalDimensions,
+        theme_key: String,
+        meta: PaneMeta,
+    },
+    AttachPane {
+        pane_key: String,
+        dimensions: TerminalDimensions,
+    },
+    SetPaneMeta {
+        pane_key: String,
+        meta: PaneMeta,
+    },
+    ClosePane {
+        pane_key: String,
+    },
+    Command {
+        pane_key: String,
+        command: PaneCommand,
+    },
+    Shutdown {
+        mode: ShutdownMode,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Response {
+    Welcome(Welcome),
+    ServerStatus(ServerStatus),
+    Sessions(Vec<SessionInfo>),
+    Panes(Vec<PaneInfo>),
+    PaneAttached(Box<PaneAttached>),
+    Command(PaneCommandResult),
+    Ok,
+    Error { code: ErrorCode, message: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    BadRequest,
+    NotFound,
+    Conflict,
+    Protocol,
+    Unsupported,
+    Io,
+    Internal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Wire enum: boxing would add an allocation per frame/message.
+pub enum ClientMessage {
+    Request {
+        id: u64,
+        request: Request,
+    },
+    /// Ordered keyboard/paste bytes. One-way so typing never waits for a reply.
+    Input {
+        pane_key: String,
+        bytes: Vec<u8>,
+    },
+    /// Latest-wins viewport size request.
+    Resize {
+        pane_key: String,
+        dimensions: TerminalDimensions,
+    },
+    /// One-way pane command. `Request::Command` is used only when a reply is needed.
+    Command {
+        pane_key: String,
+        command: PaneCommand,
+    },
+    DetachPane {
+        pane_key: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PaneEvent {
+    ChildExited(Option<i32>),
+    ReaderClosed,
+    Warning(String),
+    Fatal(String),
+    PaneCrashed(String),
+}
+
+impl From<nexus_session::SessionEvent> for PaneEvent {
+    fn from(value: nexus_session::SessionEvent) -> Self {
+        match value {
+            nexus_session::SessionEvent::ChildExited(code) => Self::ChildExited(code),
+            nexus_session::SessionEvent::ReaderClosed => Self::ReaderClosed,
+            nexus_session::SessionEvent::Warning(message) => Self::Warning(message),
+            nexus_session::SessionEvent::Fatal(message) => Self::Fatal(message),
+            nexus_session::SessionEvent::PaneCrashed(message) => Self::PaneCrashed(message),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Wire enum: boxing would add an allocation per frame/message.
+pub enum ServerEvent {
+    PaneFrame {
+        pane_key: String,
+        revision: u64,
+        viewport: Option<TerminalSurfaceFrame>,
+        active_block: Option<TerminalSurfaceFrame>,
+        stats: TerminalGridStats,
+    },
+    PaneSnapshot {
+        pane_key: String,
+        snapshot: Box<ProjectionSnapshot>,
+    },
+    PaneEvent {
+        pane_key: String,
+        event: PaneEvent,
+    },
+    PaneClosed {
+        pane_key: String,
+        exit_code: Option<i32>,
+    },
+    PaneAttached {
+        pane_key: String,
+        client_id: u64,
+    },
+    PaneDetached {
+        pane_key: String,
+        client_id: u64,
+    },
+    ServerShuttingDown {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Wire enum: boxing would add an allocation per frame/message.
+pub enum ServerMessage {
+    Response { id: u64, response: Response },
+    Event(ServerEvent),
+}
+
+/// Anything that can carry one framed message. Both halves of a socket implement it.
+pub trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWrite for T {}
+
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let mut payload = Vec::new();
+    ciborium::into_writer(value, &mut payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "IPC frame is {} bytes, above the {MAX_FRAME_BYTES} cap",
+                payload.len()
+            ),
+        ));
+    }
+    let length = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IPC frame length overflow"))?;
+    writer.write_all(&length.to_le_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+/// Read one frame. `Ok(None)` is a clean EOF before any length prefix was read.
+pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> io::Result<Option<T>> {
+    let mut prefix = [0_u8; LENGTH_PREFIX_BYTES];
+    match reader.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let length = usize::try_from(u32::from_le_bytes(prefix))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC frame length overflow"))?;
+    if length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC frame length {length} exceeds the {MAX_FRAME_BYTES} cap"),
+        ));
+    }
+    let mut payload = vec![0_u8; length];
+    reader.read_exact(&mut payload)?;
+    ciborium::from_reader(payload.as_slice())
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+pub fn write_client_message(writer: &mut impl Write, message: &ClientMessage) -> io::Result<()> {
+    write_frame(writer, message)
+}
+
+pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMessage>> {
+    read_frame(reader)
+}
+
+pub fn write_server_message(writer: &mut impl Write, message: &ServerMessage) -> io::Result<()> {
+    write_frame(writer, message)
+}
+
+pub fn read_server_message(reader: &mut impl Read) -> io::Result<Option<ServerMessage>> {
+    read_frame(reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_domain::theme;
+
+    #[test]
+    fn client_messages_round_trip_through_the_frame() {
+        let message = ClientMessage::Request {
+            id: 7,
+            request: Request::AttachPane {
+                pane_key: "pane-7".to_owned(),
+                dimensions: TerminalDimensions::default(),
+            },
+        };
+        let mut bytes = Vec::new();
+        write_client_message(&mut bytes, &message).unwrap();
+        let decoded: ClientMessage = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        assert!(matches!(
+            decoded,
+            ClientMessage::Request {
+                id: 7,
+                request: Request::AttachPane { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn a_truncated_frame_is_an_error_not_a_panic() {
+        let message = ClientMessage::Input {
+            pane_key: "p".to_owned(),
+            bytes: vec![1, 2, 3],
+        };
+        let mut bytes = Vec::new();
+        write_client_message(&mut bytes, &message).unwrap();
+        bytes.truncate(bytes.len() - 1);
+        assert!(read_frame::<ClientMessage>(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn an_unknown_protocol_version_is_representable() {
+        let welcome = Response::Error {
+            code: ErrorCode::Protocol,
+            message: format!("protocol {PROTOCOL_VERSION} required"),
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &welcome).unwrap();
+        let decoded: Response = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        assert!(matches!(
+            decoded,
+            Response::Error {
+                code: ErrorCode::Protocol,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pane_attached_keeps_the_theme_independent_frame() {
+        let _ = theme::set_active_theme_key("merino-dark");
+        let frame = TerminalSurfaceFrame::empty(80);
+        let attached = PaneAttached {
+            pane_key: "k".to_owned(),
+            process_session_id: SessionId::new(),
+            process_pane_id: PaneId::new(),
+            shell_family: ShellFamily::Zsh,
+            shell_runtime: ShellRuntime::Other,
+            bootstrap_elapsed_ms: 1,
+            dimensions: TerminalDimensions::default(),
+            viewport: Some(frame),
+            active_block: None,
+            stats: TerminalGridStats::default(),
+            snapshot: ProjectionSnapshot::empty(PaneId::new()),
+            reused: false,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &attached).unwrap();
+        let decoded: PaneAttached = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(decoded.pane_key, "k");
+        assert_eq!(decoded.viewport.unwrap().columns, 80);
+    }
+}

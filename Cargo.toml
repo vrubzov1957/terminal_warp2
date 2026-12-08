@@ -29,6 +29,9 @@ members = [
   "crates/nexus-skills",
   "crates/nexus-update",
   "crates/nexus-logging",
+  "crates/nexus-ipc",
+  "crates/nexus-client",
+  "crates/nexus-daemon",
   "crates/nexus-platform-memory",
   "tools/nexus-mcp-stdio",
   "tools/nexus-vt-bench",
@@ -46,6 +49,7 @@ anyhow = "1.0.100"
 thiserror = "2.0.17"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.145"
+ciborium = "0.2.2"
 toml = "0.9.8"
 uuid = { version = "1.18.1", features = ["v4", "v5", "serde"] }
 time = { version = "0.3.44", features = ["serde", "formatting", "macros", "std"] }

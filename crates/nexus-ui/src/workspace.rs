@@ -1,17 +1,19 @@
 use crate::{
     LaunchRequest, PaneView, RestoredSessionContext,
     actions::{
-        ClearVisualHistory, ClosePane, CloseSession, CloseTab, DecreaseTextSize, DuplicateTab,
-        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, IncreaseTextSize, MoveTabLeft,
-        MoveTabRight, NewSession, NewTab, NextBlock, NextSession, NextTab, OpenAiPanel,
-        OpenCommandPalette, OpenHistory, OpenHostsManager, OpenKeyboardShortcuts, OpenQuickOpen,
-        OpenSessionLauncher, OpenSessionSwitcher, OpenSettings, PreviousBlock, PreviousSession,
-        PreviousTab, RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
-        SelectSession1, SelectSession2, SelectSession3, SelectSession4, SelectSession5,
-        SelectSession6, SelectSession7, SelectSession8, SetThemeHorizon, SetThemeHorizonBright,
-        SetThemeLegacy, ShowTerminal, SplitDown, SplitRight, ToggleClassicTerminal,
-        ToggleFullScreen, ToggleMaximizePane, ToggleNotifications, TogglePinTab, TogglePrivateMode,
-        ToggleSidePanel, ToggleVerticalTabs,
+        BackgroundSessionsStatus, ClearVisualHistory, ClosePane, CloseSession, CloseTab,
+        DecreaseTextSize, DuplicateTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
+        IncreaseTextSize, MoveTabLeft, MoveTabRight, NewSession, NewTab, NextBlock, NextSession,
+        NextTab, OpenAiPanel, OpenCommandPalette, OpenHistory, OpenHostsManager,
+        OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher, OpenSessionSwitcher,
+        OpenSettings, PreviousBlock, PreviousSession, PreviousTab, ReconnectBackgroundSessions,
+        RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
+        RestartBackgroundSessions, SelectSession1, SelectSession2, SelectSession3, SelectSession4,
+        SelectSession5, SelectSession6, SelectSession7, SelectSession8, SetThemeHorizon,
+        SetThemeHorizonBright, SetThemeLegacy, ShowTerminal, SplitDown, SplitRight,
+        StartBackgroundSessions, StopBackgroundSessions, ToggleClassicTerminal, ToggleFullScreen,
+        ToggleMaximizePane, ToggleNotifications, TogglePinTab, TogglePrivateMode, ToggleSidePanel,
+        ToggleVerticalTabs,
     },
     font_family_available,
     motion::{SpringValue, close_config, focus_config, overlay_config, split_config},
@@ -1220,6 +1222,11 @@ pub struct WorkspaceView {
     system_font_catalog: SystemFontCatalog,
     settings_section: SettingsSection,
     settings_notice: Option<String>,
+    /// Transient daemon-control feedback shown over every screen, because the palette commands
+    /// execute from the terminal where `settings_notice` is not rendered.
+    background_notice: Option<String>,
+    /// Two-step safeguard for destructive daemon controls; `Instant` expires the confirmation.
+    pending_background_command: Option<(BackgroundSessionsCommand, Instant)>,
     pending_integration_plan: Option<IntegrationPlan>,
     history_clear_pending: bool,
     history_repair_pending: bool,
@@ -1325,6 +1332,106 @@ impl std::fmt::Debug for WorkspaceView {
             .field("history_repair_running", &self.history_repair_running)
             .field("close_confirmation", &self.close_confirmation)
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackgroundSessionsCommand {
+    Status,
+    Start,
+    Reconnect,
+    Restart,
+    Stop,
+}
+
+struct BackgroundSessionsOutcome {
+    notice: String,
+    backend: Option<crate::services::SessionBackend>,
+}
+
+impl BackgroundSessionsCommand {
+    fn run(self) -> Result<BackgroundSessionsOutcome, String> {
+        match self {
+            Self::Status => Ok(BackgroundSessionsOutcome {
+                notice: background_sessions_status_notice(),
+                backend: None,
+            }),
+            Self::Start => nexus_client::start_global()
+                .map(|client| {
+                    let pid = client.status().map_or(0, |status| status.pid);
+                    BackgroundSessionsOutcome {
+                        notice: format!(
+                            "Background sessions started (PID {pid}). New panes attach to the daemon; existing panes keep their current backend."
+                        ),
+                        backend: Some(crate::services::SessionBackend::Daemon(client)),
+                    }
+                })
+                .map_err(|error| {
+                    format!(
+                        "Could not start background sessions: {error}. New panes stay in-process."
+                    )
+                }),
+            Self::Reconnect => nexus_client::reconnect_global()
+                .map(|client| {
+                    let pid = client.status().map_or(0, |status| status.pid);
+                    BackgroundSessionsOutcome {
+                        notice: format!(
+                            "Reconnected to background sessions (PID {pid}). Existing disconnected panes must be reopened."
+                        ),
+                        backend: Some(crate::services::SessionBackend::Daemon(client)),
+                    }
+                })
+                .map_err(|error| format!("Could not reconnect to background sessions: {error}")),
+            Self::Restart => nexus_client::restart_global()
+                .map(|client| {
+                    let pid = client.status().map_or(0, |status| status.pid);
+                    BackgroundSessionsOutcome {
+                        notice: format!(
+                            "Background sessions restarted (PID {pid}). The old sessions ended; new panes attach to the new daemon."
+                        ),
+                        backend: Some(crate::services::SessionBackend::Daemon(client)),
+                    }
+                })
+                .map_err(|error| format!("Could not restart background sessions: {error}")),
+            Self::Stop => nexus_client::stop_global(true)
+                .map(|()| BackgroundSessionsOutcome {
+                    notice: "Background sessions stopped. Existing panes are disconnected; new panes run in-process.".to_owned(),
+                    backend: Some(crate::services::SessionBackend::InProc),
+                })
+                .map_err(|error| format!("Could not stop background sessions: {error}")),
+        }
+    }
+}
+
+fn background_sessions_status_notice() -> String {
+    if let Some(client) = nexus_client::global() {
+        return match client.status() {
+            Ok(status) => format!(
+                "Background daemon running · PID {} · {} pane(s), {} alive · {} client(s) · protocol {} · idle exit {}s · {}",
+                status.pid,
+                status.panes,
+                status.alive_panes,
+                status.clients,
+                status.protocol,
+                status.idle_timeout_secs,
+                status.socket,
+            ),
+            Err(error) => {
+                format!("Background daemon client is connected but status failed: {error}")
+            }
+        };
+    }
+    let record = nexus_ipc::paths::DaemonPaths::resolve()
+        .ok()
+        .and_then(|paths| paths.read_record());
+    match record {
+        Some(record) => format!(
+            "This app is using in-process sessions. A daemon record exists (PID {}, protocol {}, {}) but it is not connected. Use Start, or Reconnect after a crash.",
+            record.pid, record.protocol, record.endpoint
+        ),
+        None => {
+            "Background sessions are not running; new panes use in-process sessions.".to_owned()
+        }
     }
 }
 
@@ -2283,6 +2390,8 @@ impl WorkspaceView {
             system_font_catalog,
             settings_section: SettingsSection::General,
             settings_notice: None,
+            background_notice: None,
+            pending_background_command: None,
             pending_integration_plan: None,
             history_clear_pending: false,
             history_repair_pending: false,
@@ -3061,6 +3170,10 @@ impl WorkspaceView {
                     let mut state = dormant.clone();
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
+                    tab.active_pane()
+                        .read(cx)
+                        .pane_key()
+                        .clone_into(&mut state.pane_key);
                     tab.color.storage_name().clone_into(&mut state.color);
                     let pane = tab.active_pane().read(cx);
                     state.snapshot = pane.persisted_snapshot(
@@ -3100,6 +3213,7 @@ impl WorkspaceView {
                         };
                         PersistedPaneState {
                             pane_kind,
+                            pane_key: pane.pane_key().to_owned(),
                             title: tab.ssh_title.clone().unwrap_or_else(|| pane.title()),
                             tab_lineage_id: pane.tab_lineage_id(),
                             draft: pane.draft_text(cx),
@@ -3119,6 +3233,10 @@ impl WorkspaceView {
                 let primary = panes.get(focused_pane);
                 PersistedTabState {
                     tab_id: tab.id,
+                    pane_key: primary.map_or_else(
+                        || focused.pane_key().to_owned(),
+                        |pane| pane.pane_key.clone(),
+                    ),
                     tab_lineage_id: primary
                         .map_or_else(|| focused.tab_lineage_id(), |pane| pane.tab_lineage_id),
                     title: primary.map_or_else(
@@ -3242,6 +3360,8 @@ impl WorkspaceView {
                                 pane_cwd,
                                 pane_state.tab_lineage_id,
                                 restored_context,
+                                (!pane_state.pane_key.is_empty())
+                                    .then(|| pane_state.pane_key.clone()),
                             )
                         });
                         pane.update(cx, |pane, cx| {
@@ -3283,6 +3403,7 @@ impl WorkspaceView {
                             cwd,
                             state.tab_lineage_id,
                             restored_context,
+                            (!state.pane_key.is_empty()).then(|| state.pane_key.clone()),
                         )
                     });
                     pane.update(cx, |pane, cx| {
@@ -4339,6 +4460,7 @@ impl WorkspaceView {
                     plan,
                     pending.state.tab_lineage_id,
                     restored_context,
+                    (!pending.state.pane_key.is_empty()).then(|| pending.state.pane_key.clone()),
                 )
             });
             pane.update(cx, |pane, cx| {
@@ -4366,6 +4488,7 @@ impl WorkspaceView {
                     plan,
                     lineage,
                     restored_context,
+                    None,
                 )
             })
         } else {
@@ -4484,6 +4607,7 @@ impl WorkspaceView {
                     command.clone(),
                     pane_state.tab_lineage_id,
                     restored_context,
+                    (!pane_state.pane_key.is_empty()).then(|| pane_state.pane_key.clone()),
                 )
             });
             pane.update(cx, |pane, cx| {
@@ -4524,6 +4648,7 @@ impl WorkspaceView {
                     plan.clone(),
                     pane_state.tab_lineage_id,
                     restored_context,
+                    (!pane_state.pane_key.is_empty()).then(|| pane_state.pane_key.clone()),
                 )
             });
             pane.update(cx, |pane, cx| {
@@ -4629,6 +4754,7 @@ impl WorkspaceView {
                     command,
                     pending.state.tab_lineage_id,
                     restored_context,
+                    (!pending.state.pane_key.is_empty()).then(|| pending.state.pane_key.clone()),
                 )
             });
             pane.update(cx, |pane, cx| {
@@ -4656,6 +4782,7 @@ impl WorkspaceView {
                     command,
                     lineage,
                     restored_context,
+                    None,
                 )
             })
         } else {
@@ -4822,6 +4949,7 @@ impl WorkspaceView {
                 command,
                 tab_lineage_id,
                 restored_context,
+                None,
             )
         });
         pane.update(cx, |pane, cx| {
@@ -6493,6 +6621,7 @@ impl WorkspaceView {
                         cwd,
                         lineage,
                         restored_context,
+                        None,
                     )
                 });
                 self.tabs.push(Tab {
@@ -6665,6 +6794,136 @@ impl WorkspaceView {
         if let Some(index) = number.checked_sub(1) {
             self.select_session_number(index, window, cx);
         }
+    }
+
+    fn background_sessions_status_action(
+        &mut self,
+        _: &BackgroundSessionsStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_background_sessions_command(BackgroundSessionsCommand::Status, window, cx);
+    }
+
+    fn start_background_sessions_action(
+        &mut self,
+        _: &StartBackgroundSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_background_sessions_command(BackgroundSessionsCommand::Start, window, cx);
+    }
+
+    fn reconnect_background_sessions_action(
+        &mut self,
+        _: &ReconnectBackgroundSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_background_sessions_command(BackgroundSessionsCommand::Reconnect, window, cx);
+    }
+
+    fn restart_background_sessions_action(
+        &mut self,
+        _: &RestartBackgroundSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_background_sessions_command(BackgroundSessionsCommand::Restart, window, cx);
+    }
+
+    fn stop_background_sessions_action(
+        &mut self,
+        _: &StopBackgroundSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_background_sessions_command(BackgroundSessionsCommand::Stop, window, cx);
+    }
+
+    /// Run daemon control off the UI thread. A wedged or slow daemon must never freeze paint or
+    /// typing; the notice is updated when the worker replies.
+    fn run_background_sessions_command(
+        &mut self,
+        command: BackgroundSessionsCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            command,
+            BackgroundSessionsCommand::Restart | BackgroundSessionsCommand::Stop
+        ) {
+            let confirmed = self
+                .pending_background_command
+                .take()
+                .is_some_and(|(pending, at)| {
+                    pending == command && at.elapsed() <= std::time::Duration::from_secs(15)
+                });
+            if !confirmed {
+                self.pending_background_command = Some((command, Instant::now()));
+                self.background_notice = Some(
+                    "This ends every background pane. Run the same command again within 15 seconds to confirm."
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+        } else {
+            self.pending_background_command = None;
+        }
+        let (sender, receiver) = flume::bounded(1);
+        let spawn = std::thread::Builder::new()
+            .name("nexus-background-sessions".to_owned())
+            .spawn(move || {
+                let _ = sender.send(command.run());
+            });
+        if let Err(error) = spawn {
+            self.settings_notice = Some(format!(
+                "Could not start the daemon control worker: {error}"
+            ));
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(Ok(BackgroundSessionsOutcome { notice, backend })) => {
+                        if let Some(backend) = backend {
+                            this.services.set_session_backend(backend);
+                        }
+                        this.background_notice = Some(notice.clone());
+                        this.settings_notice = Some(notice);
+                    }
+                    Ok(Err(error)) => {
+                        this.background_notice = Some(error.clone());
+                        this.settings_notice = Some(error);
+                    }
+                    Err(_) => {
+                        let message =
+                            "Background session control worker stopped unexpectedly.".to_owned();
+                        this.background_notice = Some(message.clone());
+                        this.settings_notice = Some(message);
+                    }
+                }
+                if let Some(notice) = this.background_notice.clone() {
+                    let clear = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(10))
+                            .await;
+                        let _ = this.update_in(cx, |this, _window, cx| {
+                            if this.background_notice.as_deref() == Some(notice.as_str()) {
+                                this.background_notice = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                    this.tasks.push(clear);
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
     }
 
     fn open_settings_action(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -17076,6 +17335,7 @@ impl Render for WorkspaceView {
         }
         #[cfg(feature = "mascot")]
         self.ensure_mascot_clock(window, cx);
+        let zoom = self.config.appearance.zoom;
         if let Some(tab) = self.tabs.get(self.active_tab) {
             self.services
                 .context
@@ -17132,6 +17392,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::select_session_6))
             .on_action(cx.listener(Self::select_session_7))
             .on_action(cx.listener(Self::select_session_8))
+            .on_action(cx.listener(Self::background_sessions_status_action))
+            .on_action(cx.listener(Self::start_background_sessions_action))
+            .on_action(cx.listener(Self::reconnect_background_sessions_action))
+            .on_action(cx.listener(Self::restart_background_sessions_action))
+            .on_action(cx.listener(Self::stop_background_sessions_action))
             .on_action(cx.listener(Self::close_tab_action))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -17355,6 +17620,33 @@ impl Render for WorkspaceView {
             })
             .when(self.ssh_auth_prompt.is_some(), |this| {
                 this.child(self.render_ssh_auth_prompt(cx))
+            })
+            .when_some(self.background_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .id("background-sessions-notice")
+                        .absolute()
+                        .left(px(18.0 * zoom))
+                        .bottom(px(18.0 * zoom))
+                        .max_w(px(560.0 * zoom))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .px_3()
+                        .py_2()
+                        .text_size(px(11.0))
+                        .text_color(Palette::foreground())
+                        .child(notice)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.background_notice = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
             })
     }
 }
@@ -20351,6 +20643,7 @@ mod tests {
     ) -> PersistedTabState {
         PersistedTabState {
             tab_id: TabId::new(),
+            pane_key: String::new(),
             tab_lineage_id: TabLineageId::new(),
             title: "archived".to_owned(),
             pinned: false,
@@ -20363,6 +20656,7 @@ mod tests {
                 .enumerate()
                 .map(|(index, pane_kind)| PersistedPaneState {
                     pane_kind,
+                    pane_key: format!("pane-key-{}", index + 1),
                     title: format!("pane {}", index + 1),
                     tab_lineage_id: TabLineageId::new(),
                     draft: String::new(),

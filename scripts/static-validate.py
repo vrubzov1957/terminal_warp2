@@ -551,6 +551,127 @@ def iteration_155_contracts() -> None:
             fail(f"iteration-155 contract: visual harness marker lost ({marker!r})")
 
 
+def iteration_156_contracts() -> None:
+    """Guard the local daemon split: IPC contract, daemon/client crates, stable pane identity."""
+
+    ipc = (ROOT / "crates/nexus-ipc/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "PROTOCOL_VERSION",
+        "pub enum ClientMessage",
+        "pub enum ServerMessage",
+        "pub struct PaneAttached",
+        "pub struct PaneMeta",
+        "pub enum PaneSpawnSpec",
+    ):
+        if marker not in ipc:
+            fail(f"iteration-156 contract: IPC marker lost ({marker!r})")
+
+    client = (ROOT / "crates/nexus-client/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub fn connect_or_spawn",
+        "pub fn connect_to",
+        "pub fn attach_or_create",
+        "pub fn kill_all",
+        "SessionBackendKind::Daemon",
+        "pub fn close",
+        "pub fn start_global",
+        "pub fn stop_global",
+        "pub fn restart_global",
+        "pub fn reconnect_global",
+    ):
+        if marker not in client:
+            fail(f"iteration-156 contract: client marker lost ({marker!r})")
+
+    paths = (ROOT / "crates/nexus-ipc/src/paths.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("runtime_endpoint_directory", 'join("d.sock")', "endpoint_directory"):
+        if marker not in paths:
+            fail(f"iteration-156 contract: short socket path marker lost ({marker!r})")
+
+    daemon = (ROOT / "crates/nexus-daemon/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "ShutdownMode::KillAll",
+        "install_default",
+        "idle_timeout",
+        "PaneFrame",
+        "PaneSnapshot",
+    ):
+        if marker not in daemon:
+            fail(f"iteration-156 contract: daemon marker lost ({marker!r})")
+
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "fn spawn_pane_io",
+        "SessionBackend",
+        "pub fn pane_key",
+        "PaneSpawnSpec::LocalShell",
+    ):
+        if marker not in pane:
+            fail(f"iteration-156 contract: pane backend marker lost ({marker!r})")
+
+    activity = (ROOT / "crates/nexus-activity/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub pane_key: String",
+        'skip_serializing_if = "String::is_empty"',
+    ):
+        if marker not in activity:
+            fail(f"iteration-156 contract: pane identity persistence marker lost ({marker!r})")
+
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("QuitAndKillBackground", "initialize_global", "stop_global(true)"):
+        if marker not in app:
+            fail(f"iteration-156 contract: app lifecycle marker lost ({marker!r})")
+
+    packaging = (ROOT / "scripts/package-macos.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("build -p nexus-daemon", "MacOS/nexus-daemon"):
+        if marker not in packaging:
+            fail(f"iteration-156 contract: daemon packaging marker lost ({marker!r})")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "BackgroundSessionsStatus",
+        "pending_background_command",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-156 contract: lifecycle control marker lost ({marker!r})")
+
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "background-sessions-status",
+        "start-background-sessions",
+        "stop-background-sessions",
+        "restart-background-sessions",
+        "reconnect-background-sessions",
+    ):
+        if marker not in actions:
+            fail(f"iteration-156 contract: palette control marker lost ({marker!r})")
+
+    visual = (ROOT / "scripts/visual_test.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "def stop_daemon" not in visual:
+        fail("iteration-156 contract: visual harness must stop the isolated daemon")
+
+
 def iteration_154_contracts() -> None:
     """Guard the Rex-feel pass: line scrolling, the theme data file, and the settings screens."""
     config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
@@ -814,7 +935,9 @@ def terminal_core_contract() -> None:
     pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(encoding="utf-8", errors="replace")
     surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(encoding="utf-8", errors="replace")
-    if "TerminalSurfaceHandle" not in pane_source:
+    # Iteration 156 moved the pane field to `PaneSurface`, whose `Local` variant still wraps the
+    # authoritative `TerminalSurfaceHandle`; the remote variant mirrors daemon frames.
+    if "PaneSurface" not in pane_source:
         fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
     # Iteration 143 routes construction through `new_budgeted_with_writer` so the process-wide
     # cell budget is claimed at creation; the contract is still a single authoritative surface.
@@ -1517,6 +1640,7 @@ def main() -> int:
     iteration_153_contracts()
     iteration_154_contracts()
     iteration_155_contracts()
+    iteration_156_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

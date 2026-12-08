@@ -20,6 +20,7 @@ use nexus_domain::{
     TerminalPalette, TextStyle, VtEngineKind,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -42,20 +43,20 @@ pub struct TerminalWakeup {
     pub reason: TerminalWakeupReason,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalDamageRow {
     pub line: usize,
     pub left: usize,
     pub right: usize,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalDamageSnapshot {
     pub full: bool,
     pub rows: Vec<TerminalDamageRow>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalSurfaceFrame {
     pub revision: u64,
     pub block_id: Option<BlockId>,
@@ -88,10 +89,35 @@ pub struct TerminalSurfaceFrame {
     pub previous_line_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalCursorPosition {
     pub row: u16,
     pub column: u16,
+}
+
+impl TerminalSurfaceFrame {
+    /// A frame with no rows, used before the first daemon wakeup reaches a remote client.
+    #[must_use]
+    pub fn empty(columns: u16) -> Self {
+        Self {
+            revision: 0,
+            block_id: None,
+            lines: Arc::new(Vec::new()),
+            columns,
+            output_start_line: 0,
+            output_total_lines: 0,
+            modes: TerminalModes::default(),
+            cursor: TerminalCursorPosition::default(),
+            damage: TerminalDamageSnapshot {
+                full: true,
+                rows: Vec::new(),
+            },
+            truncated_before: false,
+            changed_rows: None,
+            parent_revision: 0,
+            previous_line_count: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,7 +286,7 @@ impl GridBudget {
 }
 
 /// Live grid accounting for diagnostics.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalGridStats {
     pub rows: usize,
     pub columns: usize,

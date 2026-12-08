@@ -1,0 +1,38 @@
+[package]
+name = "nexus-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nexus-daemon"
+path = "src/main.rs"
+
+[features]
+vt-ghostty = ["nexus-session/vt-ghostty", "nexus-domain/vt-ghostty"]
+
+[dependencies]
+nexus-domain = { path = "../nexus-domain" }
+nexus-ipc = { path = "../nexus-ipc" }
+nexus-session = { path = "../nexus-session" }
+nexus-output-store = { path = "../nexus-output-store" }
+nexus-logging = { path = "../nexus-logging" }
+nexus-process = { path = "../nexus-process" }
+serde.workspace = true
+serde_json.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+nexus-client = { path = "../nexus-client" }
+nexus-domain = { path = "../nexus-domain" }
+nexus-ipc = { path = "../nexus-ipc" }
+nexus-session = { path = "../nexus-session" }
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

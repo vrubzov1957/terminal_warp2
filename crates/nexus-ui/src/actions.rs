@@ -124,6 +124,11 @@ actions!(
         SelectSession6,
         SelectSession7,
         SelectSession8,
+        BackgroundSessionsStatus,
+        StartBackgroundSessions,
+        StopBackgroundSessions,
+        RestartBackgroundSessions,
+        ReconnectBackgroundSessions,
     ]
 );
 
@@ -251,6 +256,36 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Reset Composer Height",
         ["panel", "resize", "layout"],
         ResetComposerHeight
+    ),
+    command!(
+        "background-sessions-status",
+        "Background Sessions: Status",
+        ["daemon", "server", "server status", "sessions"],
+        BackgroundSessionsStatus
+    ),
+    command!(
+        "start-background-sessions",
+        "Background Sessions: Start",
+        ["daemon", "server", "background"],
+        StartBackgroundSessions
+    ),
+    command!(
+        "reconnect-background-sessions",
+        "Background Sessions: Reconnect",
+        ["daemon", "server", "attach", "background"],
+        ReconnectBackgroundSessions
+    ),
+    command!(
+        "restart-background-sessions",
+        "Background Sessions: Restart (Ends Sessions)",
+        ["daemon", "server", "restart", "kill"],
+        RestartBackgroundSessions
+    ),
+    command!(
+        "stop-background-sessions",
+        "Background Sessions: Stop (Ends Sessions)",
+        ["daemon", "server", "stop", "kill"],
+        StopBackgroundSessions
     ),
     command!(
         "open-session-switcher",

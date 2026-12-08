@@ -12,6 +12,7 @@ use nexus_terminal::{
 };
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Write},
@@ -294,7 +295,7 @@ impl TerminalPerformanceMetrics {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SessionEvent {
     ChildExited(Option<i32>),
     ReaderClosed,
@@ -366,8 +367,10 @@ pub struct SessionIo {
     pub shell_family: ShellFamily,
     /// Coarse runtime behind [`SessionIo::shell_family`].
     pub shell_runtime: ShellRuntime,
-    /// The one authoritative terminal emulator for presentation.
-    pub terminal: TerminalSurfaceHandle,
+    /// Where this pane runs: an in-process surface or a cached daemon frame.
+    pub terminal: crate::PaneSurface,
+    /// Which backend owns the process and the authoritative VT model.
+    pub backend: crate::SessionBackendKind,
     /// Latest-wins, bounded presentation wakeups. The UI reads the newest terminal revision.
     pub terminal_wakeups: flume::Receiver<TerminalWakeup>,
     /// Ordered semantic/lifecycle snapshots. Ordinary running cells never travel through here.
@@ -387,20 +390,36 @@ impl std::fmt::Debug for SessionIo {
     }
 }
 
-#[derive(Clone)]
-pub struct SessionHandle {
-    inner: Arc<SessionControl>,
-}
-
-impl std::fmt::Debug for SessionHandle {
+impl std::fmt::Debug for SessionControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionHandle")
-            .field("session_id", &self.inner.session_id)
+        f.debug_struct("SessionControl")
+            .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
 
-struct SessionControl {
+#[derive(Clone)]
+pub enum SessionHandle {
+    Local(Arc<SessionControl>),
+    Remote(Arc<dyn crate::RemoteSessionOps>),
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local(inner) => f
+                .debug_struct("SessionHandle")
+                .field("session_id", &inner.session_id)
+                .finish_non_exhaustive(),
+            Self::Remote(_) => f
+                .debug_struct("SessionHandle")
+                .field("remote", &true)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+pub struct SessionControl {
     session_id: SessionId,
     core_tx: flume::Sender<CoreCommand>,
     writer_tx: flume::Sender<Vec<u8>>,
@@ -475,10 +494,25 @@ impl Drop for SessionControl {
 }
 
 impl SessionHandle {
+    #[must_use]
+    pub fn remote(ops: Arc<dyn crate::RemoteSessionOps>) -> Self {
+        Self::Remote(ops)
+    }
+
+    fn local(&self) -> &Arc<SessionControl> {
+        match self {
+            Self::Local(inner) => inner,
+            Self::Remote(_) => unreachable!("local session control requested from a remote handle"),
+        }
+    }
+
     pub fn submit(&self, command: &str) -> io::Result<BlockId> {
+        if let Self::Remote(remote) = self {
+            return remote.submit(command, CommandSource::Typed, false);
+        }
         let command = prepare_command(command, CommandSource::Typed)?;
         let (ack_tx, ack_rx) = flume::bounded(1);
-        self.inner
+        self.local()
             .core_tx
             .send(CoreCommand::Submit {
                 command: command.clone(),
@@ -494,7 +528,7 @@ impl SessionHandle {
             false,
             acknowledgement.clear_native_line,
         );
-        self.inner
+        self.local()
             .writer_tx
             .send(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer closed"))?;
@@ -529,8 +563,11 @@ impl SessionHandle {
         source: CommandSource,
         suppress_shell_history: bool,
     ) -> io::Result<()> {
+        if let Self::Remote(remote) = self {
+            return remote.queue_submit(command, source, suppress_shell_history);
+        }
         let command = prepare_command(command, source)?;
-        self.inner
+        self.local()
             .core_tx
             .try_send(CoreCommand::QueueSubmit {
                 command,
@@ -548,7 +585,10 @@ impl SessionHandle {
     }
 
     pub fn queue_empty_prompt(&self, source: CommandSource) -> io::Result<()> {
-        self.inner
+        if let Self::Remote(remote) = self {
+            return remote.queue_empty_prompt(source);
+        }
+        self.local()
             .core_tx
             .try_send(CoreCommand::EmptyPrompt { source })
             .map_err(|error| match error {
@@ -562,7 +602,10 @@ impl SessionHandle {
     }
 
     pub fn write_raw(&self, bytes: Vec<u8>) -> io::Result<()> {
-        self.inner
+        if let Self::Remote(remote) = self {
+            return remote.write_raw(bytes);
+        }
+        self.local()
             .writer_tx
             .try_send(bytes)
             .map_err(|error| match error {
@@ -576,16 +619,29 @@ impl SessionHandle {
     }
 
     pub fn request_snapshot(&self) {
-        let _ = self.inner.core_tx.try_send(CoreCommand::PublishSnapshot);
+        if let Self::Remote(remote) = self {
+            remote.request_snapshot();
+            return;
+        }
+        let _ = self.local().core_tx.try_send(CoreCommand::PublishSnapshot);
     }
 
     pub fn interrupt(&self) -> io::Result<()> {
-        let _ = self.inner.core_tx.try_send(CoreCommand::InterruptRequested);
+        if let Self::Remote(remote) = self {
+            return remote.interrupt();
+        }
+        let _ = self
+            .local()
+            .core_tx
+            .try_send(CoreCommand::InterruptRequested);
         self.write_raw(vec![0x03])
     }
 
     pub fn clear_visual_history(&self) -> io::Result<()> {
-        self.inner
+        if let Self::Remote(remote) = self {
+            return remote.clear_visual_history();
+        }
+        self.local()
             .core_tx
             .try_send(CoreCommand::ClearVisualHistory)
             .map_err(|error| match error {
@@ -599,7 +655,10 @@ impl SessionHandle {
     }
 
     pub fn remove_block(&self, block_id: BlockId) -> io::Result<()> {
-        self.inner
+        if let Self::Remote(remote) = self {
+            return remote.remove_block(block_id);
+        }
+        self.local()
             .core_tx
             .try_send(CoreCommand::RemoveBlock(block_id))
             .map_err(|error| match error {
@@ -613,8 +672,12 @@ impl SessionHandle {
     }
 
     pub fn acknowledge_clipboard_request(&self, request_id: u64) {
+        if let Self::Remote(remote) = self {
+            remote.acknowledge_clipboard_request(request_id);
+            return;
+        }
         let _ = self
-            .inner
+            .local()
             .core_tx
             .try_send(CoreCommand::AcknowledgeClipboard(request_id));
     }
@@ -626,7 +689,10 @@ impl SessionHandle {
     /// Success means the request was accepted, not that the processes have exited — the child-wait
     /// worker confirms the exit and the session publishes its final lifecycle state.
     pub fn terminate(&self) -> io::Result<()> {
-        self.inner
+        if let Self::Remote(remote) = self {
+            return remote.terminate();
+        }
+        self.local()
             .lifecycle_tx
             .try_send(LifecycleRequest::ForceStop)
             .map_err(|error| match error {
@@ -646,23 +712,64 @@ impl SessionHandle {
     /// draining, which is the difference between "the shell is busy" and "the pipeline is wedged".
     #[must_use]
     pub fn channel_gauges(&self) -> Vec<SessionChannelGauge> {
-        self.inner.gauges.sample()
+        if let Self::Remote(remote) = self {
+            return remote.channel_gauges();
+        }
+        self.local().gauges.sample()
     }
 }
 
 #[derive(Clone)]
-pub struct ResizeHandle {
+pub enum ResizeHandle {
+    Local(LocalResizeHandle),
+    Remote(Arc<dyn crate::RemoteResizeOps>),
+}
+
+#[derive(Clone)]
+pub struct LocalResizeHandle {
     sender: flume::Sender<PtySize>,
     drain: flume::Receiver<PtySize>,
 }
 
 impl std::fmt::Debug for ResizeHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResizeHandle").finish_non_exhaustive()
+        match self {
+            Self::Local(_) => f
+                .debug_struct("ResizeHandle::Local")
+                .finish_non_exhaustive(),
+            Self::Remote(_) => f
+                .debug_struct("ResizeHandle::Remote")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LocalResizeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalResizeHandle").finish_non_exhaustive()
     }
 }
 
 impl ResizeHandle {
+    #[must_use]
+    pub fn local(handle: LocalResizeHandle) -> Self {
+        Self::Local(handle)
+    }
+
+    #[must_use]
+    pub fn remote(ops: Arc<dyn crate::RemoteResizeOps>) -> Self {
+        Self::Remote(ops)
+    }
+
+    pub fn resize(&self, dimensions: TerminalDimensions) {
+        match self {
+            Self::Local(local) => local.resize(dimensions),
+            Self::Remote(remote) => remote.resize(dimensions),
+        }
+    }
+}
+
+impl LocalResizeHandle {
     pub fn resize(&self, dimensions: TerminalDimensions) {
         let size = PtySize {
             rows: dimensions.rows.max(1),
@@ -686,11 +793,20 @@ pub struct SessionManager;
 
 impl SessionManager {
     pub fn spawn(config: &AppConfig) -> Result<SessionIo, SessionSpawnError> {
+        Self::spawn_with_environment(config, std::iter::empty())
+    }
+
+    /// Spawn a local shell with daemon-provided environment entries such as `NEXUS_PANE_KEY`.
+    pub fn spawn_with_environment(
+        config: &AppConfig,
+        environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<SessionIo, SessionSpawnError> {
         let started_at = Instant::now();
         let session_id = SessionId::new();
         let mut profile = ShellProfile::resolve(&config.shell)
             .map_err(SessionSpawnError::ResolveProfile)?
             .into_command();
+        profile.environment.extend(environment);
         profile.bind_runtime(session_id, &config.terminal.term);
         tracing::info!(
             %session_id,
@@ -702,10 +818,19 @@ impl SessionManager {
 
     pub fn spawn_command(
         config: &AppConfig,
+        command: SessionCommand,
+    ) -> Result<SessionIo, SessionSpawnError> {
+        Self::spawn_command_with_environment(config, command, std::iter::empty())
+    }
+
+    pub fn spawn_command_with_environment(
+        config: &AppConfig,
         mut command: SessionCommand,
+        environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Result<SessionIo, SessionSpawnError> {
         let started_at = Instant::now();
         let session_id = SessionId::new();
+        command.environment.extend(environment);
         command.bind_runtime(session_id, &config.terminal.term);
         tracing::info!(
             %session_id,
@@ -962,15 +1087,16 @@ impl SessionManager {
             bootstrap_elapsed,
             shell_family: profile.shell_family,
             shell_runtime: profile.shell_runtime,
-            terminal: terminal_surface,
+            terminal: crate::PaneSurface::Local(terminal_surface),
+            backend: crate::SessionBackendKind::InProc,
             terminal_wakeups: terminal_wakeup_rx,
             snapshots: snapshot_rx,
             events: event_rx,
-            handle: SessionHandle { inner: control },
-            resize: ResizeHandle {
+            handle: SessionHandle::Local(control),
+            resize: ResizeHandle::local(LocalResizeHandle {
                 sender: resize_tx,
                 drain: resize_drain,
-            },
+            }),
         })
     }
 }

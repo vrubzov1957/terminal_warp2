@@ -55,9 +55,21 @@ fn main() -> anyhow::Result<()> {
     let _memory_pressure_monitor = nexus_platform_memory::MemoryPressureMonitor::start(
         nexus_platform_memory::DEFAULT_MONITOR_INTERVAL,
     );
+    // Pick the PTY owner once per process. In daemon mode this connects to (or autostarts) the
+    // background server before the first window exists, so `AppServices` can hand pane attaches to
+    // it. A failed start is remembered and every pane falls back to in-process sessions.
+    let daemon_client = nexus_client::initialize_global();
+    tracing::info!(
+        backend = ?nexus_client::backend_mode(),
+        daemon = daemon_client.is_some(),
+        endpoint = daemon_client.as_ref().map(nexus_client::DaemonClient::endpoint),
+        "session backend selected"
+    );
     // Durable block output. Installed before any window/session exists so the terminal model can
     // stream rows into it from the first command. The store is fail-open: if the database cannot
-    // be opened, sessions keep the previous in-memory behavior.
+    // be opened, sessions keep the previous in-memory behavior. In daemon mode the daemon is the
+    // only continuous writer; this process only pages and migrates old archives (WAL serializes
+    // the occasional migration write).
     let _output_store = nexus_output_store::install_default();
     // A reopened window restores the user's session set; the directory this process was started
     // with is a property of the launch, not of every later window it opens.
@@ -84,7 +96,11 @@ fn main() -> anyhow::Result<()> {
         // silently keeping a windowless app alive.
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
-                tracing::info!("last window closed; quitting Nexus Terminal");
+                tracing::info!("last window closed; detaching from background sessions");
+                // Close the client so the daemon detaches immediately. Panes keep running.
+                if let Some(client) = nexus_client::global() {
+                    client.close();
+                }
                 cx.quit();
             }
         })
@@ -173,7 +189,7 @@ fn arm_termination_deadline(exit_code: i32) {
         .ok();
 }
 
-actions!(nexus_terminal, [QuitNexus]);
+actions!(nexus_terminal, [QuitNexus, QuitAndKillBackground]);
 
 fn register_bundled_hack(cx: &mut App) {
     const FACES: [&[u8]; 4] = [
@@ -269,6 +285,7 @@ fn configure_native_application(cx: &mut App) {
     // than leaving the previously active application's name/menu visible above our window.
     cx.activate(true);
     cx.on_action(quit_nexus);
+    cx.on_action(quit_and_kill_background);
     cx.set_menus(vec![Menu {
         name: "Nexus Terminal".into(),
         disabled: false,
@@ -276,11 +293,24 @@ fn configure_native_application(cx: &mut App) {
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Quit Nexus Terminal", QuitNexus),
+            MenuItem::action("Quit & Kill Background Sessions", QuitAndKillBackground),
         ],
     }]);
 }
 
 fn quit_nexus(_: &QuitNexus, cx: &mut App) {
+    if let Some(client) = nexus_client::global() {
+        client.close();
+    }
+    cx.quit();
+}
+
+fn quit_and_kill_background(_: &QuitAndKillBackground, cx: &mut App) {
+    // `stop_global` also handles the fallback case where this app runs in-process but an older
+    // daemon record is still reachable.
+    if let Err(error) = nexus_client::stop_global(true) {
+        tracing::warn!(%error, "could not stop the background daemon");
+    }
     cx.quit();
 }
 

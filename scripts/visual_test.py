@@ -238,6 +238,40 @@ def app_data_dir(home: Path) -> Path:
     return home / ".local" / "share" / "dev.nexus.NexusTerminal"
 
 
+def daemon_record(home: Path) -> Path:
+    return app_data_dir(home) / "daemon" / "daemon.json"
+
+
+def stop_daemon(home: Path) -> None:
+    """Stop the isolated background daemon so a visual run leaves no process behind.
+
+    The daemon intentionally outlives the GUI, but the harness owns its isolated HOME and must
+    reclaim it. SIGTERM makes the daemon broadcast shutdown and reap every PTY.
+    """
+    record = daemon_record(home)
+    if not record.is_file():
+        return
+    try:
+        pid = int(json.loads(record.read_text(encoding="utf-8"))["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def seed_project_workspace(home: Path, spec: str) -> Path:
     """Create `<root>/.nexus/workspace.toml` and register it in the isolated registry.
 
@@ -353,6 +387,7 @@ class Session:
     capture_limit: int = 240
     master: int | None = None
     pid: int = -1
+    daemon_pid: int | None = None
     done: threading.Event = field(default_factory=threading.Event)
     rss_samples: list[int] = field(default_factory=list)
 
@@ -399,7 +434,10 @@ class Session:
                 if self.topology_path
                 else {}
             ),
-            RUST_LOG="nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info",
+            RUST_LOG=(
+                "nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info,"
+                "nexus_client=debug,nexus_daemon=info"
+            ),
         )
         pid, master = pty.fork()
         if pid == 0:  # pragma: no cover - child process
@@ -436,6 +474,14 @@ class Session:
         while time.monotonic() < deadline:
             joined = b"".join(self.chunks)
             if any(marker in joined for marker in STARTUP_MARKERS):
+                record = daemon_record(self.home)
+                if record.is_file():
+                    try:
+                        self.daemon_pid = int(
+                            json.loads(record.read_text(encoding="utf-8"))["pid"]
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self.daemon_pid = None
                 return True
             if self.pid > 0 and os.waitpid(self.pid, os.WNOHANG)[0] == self.pid:
                 return False
@@ -835,6 +881,10 @@ def main() -> int:
             home=home,
             log_path=restored_log,
             capture_dir=restored_capture_dir,
+            # UI toggles (for example classic mode) describe how to *view* the restored session;
+            # replay them so the second run reaches the same screen. Commands and typed input are
+            # not replayed: the point is to observe the live PTY, not to run the workload twice.
+            actions=list(args.action),
             resize_spec=resize_spec,
             input_delay_ms=max(50, args.input_delay_ms),
             command_startup_ms=max(0, args.command_startup_ms),
@@ -892,6 +942,11 @@ def main() -> int:
             "differences": differences,
             "captures": len(list_app_captures(restored_capture_dir)),
             "exit_status": restored_exit,
+            "daemon_pid": restored_session.daemon_pid,
+            "daemon_pid_reused": (
+                session.daemon_pid is not None
+                and restored_session.daemon_pid == session.daemon_pid
+            ),
             "log_tail": log_tail(restored_log),
         }
         if not matches:
@@ -934,6 +989,7 @@ def main() -> int:
         "screenshots": screenshots,
         "memory": memory,
         "exit_status": exit_status,
+        "daemon_pid": session.daemon_pid,
         "log_tail": log_tail(log_path),
         "restored": restored,
         "home_retained": args.keep_home,
@@ -951,11 +1007,15 @@ def main() -> int:
     if window is None or not captures:
         status = 3
     elif args.relaunch and not (
-        restored and restored["screenshot"]["ok"] and restored["matches_run1"]
+        restored
+        and restored["screenshot"]["ok"]
+        and restored["matches_run1"]
+        and (session.daemon_pid is None or restored["daemon_pid_reused"])
     ):
         status = 4
     else:
         status = 0
+    stop_daemon(home)
     if not args.keep_home:
         shutil.rmtree(home, ignore_errors=True)
     return status

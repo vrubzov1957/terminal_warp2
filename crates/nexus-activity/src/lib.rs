@@ -273,6 +273,10 @@ pub enum PersistedSplitNode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedPaneState {
     pub pane_kind: PersistedPaneKind,
+    /// Stable daemon pane identity. Empty for archives written before schema 4.1; restore then
+    /// generates a new key and gets a fresh PTY.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pane_key: String,
     pub title: String,
     pub tab_lineage_id: TabLineageId,
     pub draft: String,
@@ -283,6 +287,10 @@ pub struct PersistedPaneState {
 pub struct PersistedTabState {
     pub tab_id: TabId,
     pub tab_lineage_id: TabLineageId,
+    /// Daemon identity of the focused pane, mirrored here so a single-pane tab can reattach even
+    /// though its `panes` list is cleared in the dormant form.
+    #[serde(default)]
+    pub pane_key: String,
     pub title: String,
     pub pinned: bool,
     pub color: String,
@@ -877,6 +885,7 @@ mod topology_tests {
         let pane_id = nexus_domain::PaneId::new();
         PersistedTabState {
             tab_id: TabId::new(),
+            pane_key: String::new(),
             tab_lineage_id: nexus_domain::TabLineageId::new(),
             title: "zsh".to_owned(),
             pinned: false,

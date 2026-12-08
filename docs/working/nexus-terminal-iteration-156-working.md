@@ -1,235 +1,375 @@
 # Working document: iteration 156 — Local daemon: hot sessions behind a Unix socket / named pipe
 
-> **Document status: DRAFT.**
-> Started 2026-12-07. Implements `tmp/rec145-4.md` (the two-process split and lifetime rules) and
-> `tmp/rec145-5.md` Step 2. Depends on 153 (engine default decided) and 155 (SessionRecord).
-> Revalidate the session IO surface and the archive write path before starting.
+> **Document status: IN PROGRESS (recon closed 2026-12-08).**
+> Implements `tmp/rec145-4.md`, `tmp/rec145-5.md` Step 2, and the server/client split observed in
+> Rex 1.0.1. Depends on 155 (`SessionRecord` + tab/session persistence) and 153 (VT engine seam).
+> Scope was narrowed after Rex recon: this iteration proves **the process split, the wire contract
+> and background reattach**; the CLI is split into 156A and remote transport stays in 157.
 
 ## 1. Objective
 
-Move PTY ownership, the VT engine, session/tab/split state and the durable archive writer into a
-local background process (`nexus-daemon`) so closing, killing or restarting the GUI leaves every
-shell and TUI running. The GUI becomes a client that attaches to the panes it shows.
+Move PTY ownership, the authoritative VT model and the durable archive writer into a local
+background process (`nexus-daemon`). The GUI becomes a rendering client that attaches to the panes
+it shows. Closing, crashing or restarting the GUI leaves every shell and TUI running.
 
-User-visible contract:
+User-visible contract for 156:
 
-1. Close the window or kill `nexus-app`; the processes and their screens survive.
-2. Reopen the app; panes reattach to the live sessions and show the current screen immediately.
-3. `Cmd+Q`/window close detaches; an explicit `Quit & Kill Background Sessions` command stops the
-   daemon and every PTY.
-4. No daemon process is left behind after the last client and the last live tab (idle timeout).
-5. The in-process backend remains available as a fallback.
+1. Close the window or kill `nexus-terminal`; the processes and their screens survive.
+2. Reopen the app; panes reattach to the same live PTYs and show the current screen.
+3. `Cmd+Q` / window close detaches; an explicit **Quit & Kill Background Sessions** command stops
+   the daemon and every PTY.
+4. In-process mode remains available (`NEXUS_SESSION_BACKEND=inproc`) and is used automatically
+   when the daemon binary or socket is unavailable.
+5. On macOS and Linux the endpoint is a `0600` Unix socket owned by the same uid. The Windows
+   implementation is a named pipe behind the same `nexus-ipc` contract; it is compile-gated and
+   must be exercised on a Windows host before the Windows build claims background sessions.
 
-## 2. Why now / why not earlier
+Out of scope, with an owner:
 
-- 150/151/152/153 have stabilised the engine, frame contract and layout. Moving the engine behind
-  IPC before this would have serialised a changing frame format.
-- 155 defines the session record that the daemon owns; without it the daemon would invent a second
-  tab model.
-- The daemon is the prerequisite for 157 (remote sessions over SSH), not a replacement for the
-  engine work.
+| Item | Owner |
+|---|---|
+| `nexus` CLI, JSON/exit-code contract, `send`/`capture`/`wait`/`events` | 156A (`nexus-terminal-iteration-156A-working.md`) |
+| Remote daemon over SSH, installer, reconnect | 157 |
+| Menu-bar/tray icon while the daemon is alive | 156B (deferred; the user allowed deferring it) |
+| Frame deltas, compression and the §7 budgets as hard gates | 158 (156 measures and records a baseline) |
+| Server-owned layout mutation from the CLI (`nexus split` without a GUI) | 157/158, after 156A |
 
-## 3. Current process model (baseline)
+## 2. What Rex does (verified locally and in the docs)
 
-- `nexus-app` links `nexus-ui` → `nexus-session`; `SessionManager::spawn`/`spawn_command` creates the
-  PTY, workers and `SessionIo`.
-- `SessionIo` exposes the live `TerminalSurfaceHandle`, `terminal_wakeups`, `snapshots` (ordered
-  `ProjectionSnapshot`), `events`, `SessionHandle` and `ResizeHandle`; `nexus-ui` reads the surface
-  directly for frames.
-- `nexus-process` owns process groups (Unix) and the Job Object (Windows, `KILL_ON_JOB_CLOSE`).
-- `nexus-output-store` (SQLite) is written from the session completion path; `nexus-ui` reads it for
-  paging.
-- Restore today is cold (`open-sessions.json` + SQLite): new shells are spawned on relaunch.
+Rex is not a terminal with a helper; it is a client/server multiplexer:
 
-## 4. Architecture
+- **Server** owns sessions, windows, blocks, PTYs, the VT screen/scrollback and the saved
+  state. On macOS the personal server is a detached process listening on
+  `~/Library/Application Support/rex/server.sock`; files are `0600`, directories `0700`.
+- **Clients** are Rex.app, Rex for iOS/Windows and the `rex` CLI. A client can connect to several
+  servers. The app is a renderer; closing it does not stop the server.
+- **Entity model**: `session` → `window` (tab) → `block` (pane). IDs never change; labels are
+  mutable. The server exposes the model through a versioned control API
+  (`session.list`, `session.view`, `session.attach`, `block.method`, `server.status`, …).
+- **Attach**: the server sends a snapshot of the current screen, then live terminal data; old
+  scrollback is paged lazily. There is no re-execution of the shell when a client reconnects.
+- **Lifecycle**: the personal server autostarts with a client (`--autostart`) and exits after an
+  idle timeout only when there are no live sessions and no clients. Explicit
+  `rex server stop --discard` / kill semantics are separate from closing the app.
+- **Output**: the protocol is framed binary (length + payload), with stable JSON on the CLI side.
+  This is the property we copy: one typed contract for GUI and CLI, not two terminal parsers.
 
-### 4.1 Processes
+Recon evidence:
+
+- `rex version --json` → `1.0.1`, `api_revision 31`.
+- `rex server status --json` → Unix endpoint, pid, `session_count`, `exit_empty:false`.
+- `rex api list --json` → `session.*`, `block.*`, `client.*`, `server.*` methods described above.
+- `rex new nexus-probe --json` created a session/window/block; `rex split` added a block;
+  `rex capture` returned the live screen after the client had disconnected; `rex kill` removed it.
+- Docs: `docs/linux/server-modes.md`, `docs/linux/remote-access.md`,
+  `docs/features/session-restore.md`, `docs/automate/cli.md`, `docs/reference/api.md`,
+  `tmp/REX_CLI_RESEARCH.md`.
+
+## 3. Baseline in Nexus (before this iteration)
+
+- `nexus-agent` links `nexus-ui` → `nexus-session`; `SessionManager::spawn` opens the PTY and starts
+  reader, model, projection, resize, wait and lifecycle workers in the GUI process.
+- `SessionIo` exposes `TerminalSurfaceHandle` (authoritative VT), `terminal_wakeups`, ordered
+  `ProjectionSnapshot`s, `SessionEvent`s, `SessionHandle` and `ResizeHandle`.
+- `nexus-output-store` is installed by the app; the session completion path writes blocks.
+- Restore is cold: topology (schema 4) recreates tabs and spawns new shells.
+- `pane.rs` reads the surface directly for frames; there is no `SessionClient` seam yet.
+
+## 4. Decision for 156
+
+### 4.1 Server owns the expensive state
+
+The daemon owns the PTY, the VT model (`TerminalSurfaceHandle`), the projection worker, the
+archive writer and the block/semantic snapshots. The GUI owns presentation (fonts, layout,
+composer, tabs/sessions for now) and renders the frames it receives.
+
+This is deliberately more than a byte proxy and less than a full server-owned layout:
+
+- **More than a byte proxy:** the server runs the existing VT engine. The client does not parse
+  PTY bytes, so a GUI restart does not need a fragile raw-byte replay to reconstruct a TUI. The
+  server can answer a CLI `capture` without a GUI.
+- **Less than Rex's full server layout (for now):** the GUI keeps its tab/split tree and the
+  session switcher. The daemon stores a lightweight `PaneMeta` mirror (workspace session, tab,
+  pane labels) so `nexus ls`/`inspect` can group panes in 156A. Moving layout ownership into the
+  daemon is a later step; it does not change the wire contract or the PTY/VT ownership.
+
+### 4.2 Stable pane keys
+
+Every pane gets a persistent `pane_key` (UUID string), stored in the topology next to the leaf.
+On restore the client asks the daemon for `CreateOrAttachPane { pane_key, … }`:
+
+- live key → attach, return the current snapshot/frame (`reused: true`);
+- unknown/dead key → spawn with that key (`reused: false`);
+- a cold archive without keys gets fresh keys and spawns normally.
+
+This is the one persistence change in 156. `PersistedPaneState::pane_key` is additive and
+`#[serde(default)]`, so schema-4 archives remain readable; the schema constant is not bumped.
+
+### 4.3 Frame transport
+
+The daemon sends `TerminalSurfaceFrame` values (viewport and active-block) plus
+`ProjectionSnapshot`s and lifecycle events. The client's `PaneSurface` is either
+`Local(TerminalSurfaceHandle)` or `Remote(RemoteSurfaceHandle)`; `pane.rs` keeps its existing call
+sites (`frame_for_viewport`, `try_frame_for_active_block`, `revision`, `grid_stats`, …).
+
+Why frames instead of raw bytes:
+
+- one VT authority, so the CLI and the GUI see the same screen;
+- reattach does not replay megabytes of escape sequences;
+- Rust keeps the ownership model simple: the daemon owns the surface, the client owns a cached
+  immutable frame (`Arc<Vec<StyledLine>>`), so a slow paint cannot block the PTY reader;
+- the future remote transport sends less data and can add damaged-row deltas without changing the
+  rendering path.
+
+Known cost: a full viewport frame is rebuilt from the surface on each coalesced wakeup. 156 records
+the measured frame size and delivery time; 158 adds deltas/compression if the budget needs it.
+
+### 4.4 Protocol
+
+New crate `nexus-ipc`:
+
+- `PROTOCOL_VERSION = 1`, `u32` little-endian length + CBOR (`ciborium`) payload, 32 MiB cap;
+- `Hello`/`Welcome` handshake, request ids for replies, one-way `Input`/`Resize` so typing never
+  waits on a round trip;
+- message groups: server status, session/pane listing, create/attach/detach, pane commands,
+  frames, snapshots, events, shutdown;
+- the same crate is the SSH `stdio-bridge` contract in 157.
+
+### 4.5 Processes and crates
 
 ```text
-nexus-app (GUI client)                 nexus-daemon (no GPUI)
-  nexus-ui                               nexus-domain (SessionRecord, IDs)
-  SessionClient trait                    nexus-session + nexus-process
-    ├─ InProcSessionClient                 ├─ PTYs, workers, VT engine
-    └─ IpcSessionClient  ── UDS/pipe ──►   ├─ tab/split state (source of truth)
-  GPUI paint from frames                 ├─ nexus-output-store writer
-                                         └─ background block archive
+nexus-terminal (GUI)                    nexus-daemon (no GPUI/AppKit)
+  nexus-ui                                nexus-domain
+    PaneSurface::{Local,Remote}            nexus-session + nexus-process
+    SessionHandle::{Local,Remote}          ├─ PTYs, VT model, projection
+    ResizeHandle::{Local,Remote}           ├─ nexus-output-store writer
+  nexus-client ── nexus-ipc ── socket ──►  └─ PaneMeta mirror
+  nexus-output-store (reader-only)         nexus-logging
 ```
 
-- The daemon contains no `gpui`/AppKit; it can build on servers and in CI.
-- The GUI keeps a local UI cache of the last frame per attached pane; it never owns a PTY.
+- `nexus-session`: adds `PaneSurface` and remote-handle traits. Local construction is unchanged;
+  the existing 811-test workspace suite remains the behaviour gate.
+- `nexus-client`: connect/autostart, handshake, attach, request/response correlation, frame
+  fan-out into `SessionIo`-shaped channels.
+- `nexus-daemon`: binary, no GUI dependency; owns `PaneHost`s, broadcasts frames to subscribers,
+  serves status/listing, handles shutdown and idle exit.
 
-### 4.2 Wire contract (`nexus-ipc`)
-
-Framing: `u32` little-endian length + `postcard` payload, hard cap per frame (e.g. 8 MiB), protocol
-version in `Hello`. All IDs are the domain IDs already in `nexus-domain`.
-
-| Direction | Message | Notes |
-|---|---|---|
-| C→D | `Hello { protocol, product_version, client_id }` | Version mismatch → structured refusal |
-| D→C | `Welcome { protocol, daemon_version, sessions }` | Metadata only |
-| C→D | `CreateSession / RenameSession / CloseSession` | Mirrors 155's commands |
-| C→D | `CreateTab / CloseTab / SplitPane / ClosePane / MoveTab / FocusPane` | Daemon is the source of truth |
-| C→D | `AttachPane { pane_id, cols, rows, pixel_*, palette_digest }` | Full snapshot on attach |
-| D→C | `PaneSnapshot { pane_id, revision, frame }` | `frame` is the engine-neutral `VtSnapshot`/StyledLine rows |
-| D→C | `PaneDelta { pane_id, base_revision, revision, damaged_rows }` | Only for attached panes |
-| C→D | `PaneInput { pane_id, bytes }` | Ordered, no coalescing |
-| C→D | `PaneResize { pane_id, cols, rows, pixel_* }` | Latest wins; echoed in the next revision |
-| C→D | `DetachPane { pane_id }` | Stops byte/frame streaming, keeps the process |
-| D→C | `SessionEvent { session_id, tab_id, agent_status / exit / title }` | Lightweight; for inactive sessions too |
-| C→D | `FetchScrollbackPage { pane_id, block_id, page }` | Lazy, only when the user scrolls up |
-| C→D | `Shutdown { mode: Detach \| KillAll }` | `Cmd+Q` vs explicit quit |
-
-- The wire frame reuses the engine-neutral snapshot types from `nexus-vt-engine`; both engines can
-  produce them (the alacritty adapter already exists). Add a versioned `FrameFormat` tag so the
-  contract can evolve.
-- Before the full snapshot contract is wired, `PaneSnapshot` may carry the existing
-  `TerminalSurfaceFrame` rows; do not create a third frame type.
-- Coalescing: output is latest-wins per pane while the client is behind; input is never coalesced.
-  A revision number lets the client drop stale deltas.
-
-### 4.3 Session client seam in `nexus-ui`
-
-Add a `SessionClient` trait that the pane uses instead of `SessionIo`:
-
-```rust
-trait SessionClient {
-    fn attach(&self, pane_id, geometry) -> Snapshot;
-    fn input(&self, pane_id, bytes);
-    fn resize(&self, pane_id, geometry);
-    fn detach(&self, pane_id);
-    fn subscribe(&self) -> Receiver<ClientEvent>;
-}
-```
-
-- `InProcSessionClient` wraps today's `SessionIo` (no behaviour change).
-- `IpcSessionClient` speaks `nexus-ipc`.
-- The pane's frame source becomes `ClientEvent::Frame`, not `TerminalSurfaceHandle`. This is the
-  largest refactor and must land before the daemon is enabled by default.
-- Keep the server-side surface behind the daemon; the client renders `StyledLine`/`VtSnapshot` rows
-  exactly as it does today.
-
-### 4.4 Transports and security
-
-| OS | Transport | Permission |
-|---|---|---|
-| macOS/Linux | Unix domain socket under the user runtime dir | `0600`, same-uid peer credentials |
-| Windows | Named pipe `\\.\pipe\nexus-daemon-<sid>` | owner-only ACL; verify client pid/uid |
-
-- No TCP in 156. No secrets in messages or logs.
-- The daemon writes a small `daemon.json` (pid, socket, protocol, started_at) for the client to find
-  it; a stale file is ignored and replaced after a liveness check.
-
-### 4.5 Lifecycle rules
+### 4.6 Lifecycle
 
 | Event | Behaviour |
 |---|---|
-| App launch | Connect to `daemon.json`; if absent/dead, spawn the daemon detached (`setsid`/`DETACHED_PROCESS`) and wait for the socket |
-| App window close / `Cmd+Q` | Send `Detach`; daemon keeps sessions and all PTYs |
-| `Quit & Kill Background Sessions` | Send `KillAll`; daemon exits after reaping |
-| Last client disconnects, no live tabs | 15 s idle timer, then a clean shutdown (no orphan PTYs) |
-| Last client disconnects, live tabs | Daemon stays; PTYs keep running |
-| Daemon crash | Client reports it and offers a cold restore from topology (existing path); no silent data loss |
-| App update | Version handshake; a mismatched daemon is kept alive if it has live sessions, with a notice; no forced kill |
-| Two windows (future) | Winsize owner is the focused window; the daemon records the owner and ignores stale resizes |
+| App launch, daemon alive | connect, restore topology, attach by `pane_key` |
+| App launch, no daemon | spawn detached `nexus-daemon`, wait for socket (≤5 s), attach |
+| Autostart policy | start on application open only; no login item/launch agent; idle exit when unused |
+| App launch, daemon unavailable | log and fall back to in-process sessions |
+| Window close / `Cmd+Q` | client socket closes; daemon detaches but keeps PTYs |
+| `Quit & Kill Background Sessions` | `Shutdown { KillAll }`, then quit |
+| Last client disconnects, no live panes | 15 s idle timer, clean daemon exit |
+| Last client disconnects, live panes | daemon stays |
+| Daemon crash | client reports it; cold restore path remains; no silent kill of unrelated shells |
+| Protocol mismatch | structured refusal; client falls back to inproc and keeps the old daemon alive |
+| Daemon dies after launch | pane attach falls back to inproc, backend switches to inproc; Start/Reconnect repairs |
+| In-app control (no tray) | palette: Status / Start / Reconnect / Restart (Ends Sessions) / Stop (Ends Sessions) |
+| Destructive control | Restart/Stop require a second invocation within 15 s; result shown in a toast |
+| Two clients attach | last attach owns resize; other clients may render; stale resizes are ignored |
+
+### 4.7 Security and ports
+
+- Unix: socket `0600` in a private `0700` runtime directory (`$TMPDIR/nexus-<uid>-<hash>/d.sock`,
+  short enough for macOS `sockaddr_un`); same-uid peer credentials checked where the platform
+  exposes them. Record/log/lock and the archive stay in the data directory. No TCP listener in
+  156.
+- Windows: named pipe `\\.\pipe\nexus-daemon-<account>` with the creating account's default ACL;
+  no TCP. The code path is compile-gated; live verification is required on Windows.
+- No secrets in messages or logs. Pane input and command text are never logged.
 
 ## 5. Archive ownership
 
-- The daemon owns `nexus-output-store` writes because it owns block completion. The GUI reads pages
-  through `FetchScrollbackPage` (preferred) or a read-only SQLite connection (transition).
-- Exactly one writer per database; enforce with a lock file and a clear error.
+- The daemon installs `nexus-output-store` and is the only writer.
+- The GUI installs a **reader-only** store in daemon mode: it can page old blocks but cannot create
+  a second writer for the same SQLite database.
 - On kill, the daemon flushes the current block as truncated; completed blocks are already durable.
+- When the daemon is unavailable and the app falls back to inproc, the app installs the normal
+  writer again.
 
 ## 6. Staged plan
 
-### Stage 0 — Revalidate
+### Stage 0 — Revalidate and freeze the seam (this iteration)
 
-- Confirm `SessionIo`/`TerminalSurfaceHandle` consumers (`pane.rs`), the archive write path and the
-  process containment semantics on Windows.
-- Freeze a frame snapshot of the current in-process latency as the baseline.
+- Confirm every `pane.rs` surface call site and every `SessionHandle` call site.
+- Confirm topology fields and the output-store install path.
+- Record the Rex reference behaviour above.
 
-### Stage 1 — `SessionClient` seam (no IPC)
+### Stage 1 — `nexus-ipc` and `PaneSurface`/remote handles
 
-- Introduce the trait and `InProcSessionClient`; route pane attach/input/resize/frame through it.
-- Gates and visual suites must be identical; no user-visible change.
-- This stage is independently revertible and is the bulk of the risk.
+- Framing, versioning, message types and in-memory round-trip tests.
+- `PaneSurface::{Local,Remote}` plus remote `SessionHandle`/`ResizeHandle` traits.
+- `SessionIo.terminal` switches to `PaneSurface`; inproc behaviour is unchanged.
 
-### Stage 2 — `nexus-ipc` + daemon binary
+### Stage 2 — `nexus-daemon` and `nexus-client`
 
-- New crate `nexus-ipc` (framing, versioning, message types, tests with an in-memory duplex).
-- New binary crate `nexus-daemon` owning `SessionManager`, SessionRecord state and the archive.
-- A single-client `IpcSessionClient`; enable with `NEXUS_SESSION_BACKEND=daemon`.
+- Daemon owns pane hosts, broadcasts frames/snapshots/events, serves status/listing.
+- Client autostarts the daemon, performs the handshake and returns a `SessionIo` for a key.
+- Opt in with `NEXUS_SESSION_BACKEND=daemon`; inproc remains the debug default until the proof.
 
-### Stage 3 — Autostart, detach and reattach
+### Stage 3 — GUI integration and reattach
 
-- `daemon.json`, spawn/attach, `Detach` on quit, reattach on launch, idle timer, `KillAll`.
-- Restore proof: kill the GUI, relaunch, assert the same screen and processes.
+- `pane_key` persistence and restoration.
+- Pane spawn path chooses daemon/inproc and records the backend in diagnostics.
+- Quit & Kill command; idle timer; daemon record/socket cleanup.
+- Visual proof: run a long command, terminate the GUI, relaunch, see the same screen and process.
 
-### Stage 4 — Performance and defaults
+### Stage 4 — Packaging, docs, evidence
 
-- Measure input echo RTT, frame delivery, CPU/RSS overhead, and reattach time.
-- Flip the default only if the budgets below hold; keep `inproc` as the fallback.
+- Bundle `nexus-daemon` next to `nexus-terminal`; sign the bundle.
+- Update `scripts/visual-test.py`/`visual-test.sh` to clean up the isolated daemon.
+- ADR-0048, CHANGELOG, report, static contracts.
 
-### Stage 5 — Docs and packaging
+## 7. Acceptance checklist
 
-- ADR 0048: process split, IPC contract, lifecycle, ownership.
-- Packaging: ship the daemon binary next to the app; update the macOS bundle/Windows installer and
-  sign both; document the socket path and diagnostics.
+- [x] `nexus-ipc` frames round-trip, reject truncation/oversize and carry a protocol version.
+- [x] Inproc mode is behaviour-identical; all workspace tests pass.
+- [x] Daemon mode owns the PTY and VT; the client renders server frames only.
+- [x] Kill the GUI → the shell/TUI survives; relaunch attaches to the same screen.
+- [x] `Cmd+Q`/window close detaches; **Quit & Kill Background Sessions** reaps every pane.
+- [x] Unknown/dead `pane_key` spawns; live key reuses; cold archives spawn.
+- [x] Idle shutdown leaves no daemon when there are no clients and no live panes.
+- [x] Unix socket is `0600`/same-uid; no TCP. Windows path is compile-gated and documented.
+- [x] Daemon and client log enough to diagnose a failed attach.
+- [x] Packaging, ADR, CHANGELOG, working doc, report and visual evidence updated.
+- [x] `scripts/static-validate.py` has `iteration_156_contracts()`.
 
-## 7. Budgets (go/no-go for the default flip)
-
-| Metric | Budget |
-|---|---|
-| Input echo RTT (local, idle) | p95 ≤ 8 ms, p99 ≤ 16 ms |
-| Frame delivery at 60 Hz, one pane | p95 ≤ 4 ms, no accumulation over 60 s |
-| Attach/reattach first full frame | ≤ 50 ms for a 200k-line pane |
-| Daemon idle CPU | ~0 %, no timer wakeups beyond the idle check |
-| RSS overhead | daemon + one client ≤ 25 MB above the in-process build at the same pane count |
-| Detach/attach correctness | screen digest identical; no duplicate keystrokes; no lost input |
-| Orphans | zero PTYs after `KillAll`; zero daemon after idle timeout |
-
-## 8. Acceptance checklist
-
-- [ ] `SessionClient` seam lands with no behaviour change; all gates green.
-- [ ] Daemon owns PTYs, sessions, splits and the archive; GUI holds no PTY.
-- [ ] Kill the GUI → processes survive; relaunch → attach shows the live screen.
-- [ ] `Cmd+Q` detaches; `Quit & Kill` reaps everything; idle timeout leaves no daemon.
-- [ ] Version mismatch has a safe, user-visible path.
-- [ ] Budgets in §7 met; `inproc` fallback still builds and passes.
-- [ ] Unix socket is 0600/same-uid; Windows pipe is owner-only; no TCP.
-- [ ] Docs, ADR, packaging and CHANGELOG updated.
-
-## 9. Risks
-
-| Risk | Why it matters | Handling |
-|---|---|---|
-| Frame contract over IPC becomes a bottleneck | Visible input lag | Delta rows, latest-wins, benchmark before flip |
-| Two writers to SQLite | Corruption | Single daemon writer; client paging |
-| Orphan PTYs | User processes leak | Explicit lifecycle matrix + tests |
-| Daemon crash | User loses live sessions | Keep topology; cold restore; report the crash |
-| Windows containment | Job Object must stay in the daemon | Move `nexus-process` with the session, not the UI |
-| Big refactor in `pane.rs` | Regressions in focus/timeline | Stage 1 is behaviour-preserving and gated |
-| Multi-window winsize fights | Resize storms | Focused-window owner; stale resizes ignored |
-
-## 10. Verification plan
+## 8. Verification plan
 
 ```bash
-export PATH="$(dirname "$(rustup which cargo)"):$PATH"
-
 scripts/cargo-nexus.sh fmt --all --check
 scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
 scripts/cargo-nexus.sh test --workspace
 python3 scripts/static-validate.py
 
-# attach/detach
-NEXUS_SESSION_BACKEND=daemon NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh \
-  --out /tmp/nexus-visual-156-attach --command 'sleep 30' --screenshot attached=5 --wait 4
-# relaunch with the same HOME, assert the screen and process survive (harness mode from 152)
+# daemon protocol and lifecycle tests
+NEXUS_SESSION_BACKEND=daemon NEXUS_VISUAL_TEST_SKIP_BUILD=1 \
+  scripts/visual-test.sh --out /tmp/nexus-visual-156-attach \
+  --command 'sleep 30' --wait 4 --screenshot attached=5
+# relaunch on the same isolated HOME; assert the live screen and the original process
+NEXUS_SESSION_BACKEND=daemon NEXUS_VISUAL_TEST_SKIP_BUILD=1 \
+  scripts/visual-test.sh --out /tmp/nexus-visual-156-relaunch \
+  --command 'printf ATTACH-156; sleep 30' --relaunch --relaunch-wait 5
 ```
 
-## 11. Open questions
+Manual checks: close the window while `vim`/`htop` runs, reopen; check `ps` for the same child;
+invoke Quit & Kill and confirm no daemon/PTY remains; run with the daemon binary renamed away and
+confirm the inproc fallback.
 
-- Question: client reads SQLite directly or pages through the daemon? → cautious option: page through
-  the daemon when large; keep a read-only fallback during transition.
-- Question: one daemon per user or per session group? → one per user in 156; per-endpoint in 157.
-- Question: should the daemon own SSH ControlMaster? → yes for SSH leaves, but only after 152's
-  per-leaf connection ids; not part of 156.
+## 9. Metrics (record, do not gate 156 on 158's budgets)
+
+| Metric | 156 target | 158 gate |
+|---|---|---|
+| Attach first frame | visible within 250 ms on a local machine | ≤ 50 ms |
+| Input echo RTT p95 | record | ≤ 8 ms |
+| Frame delivery p95 | record | ≤ 4 ms |
+| Daemon idle CPU | record | ~0 % |
+| RSS overhead | record | ≤ 25 MB |
+
+## 10. Risks
+
+| Risk | Why it matters | Handling |
+|---|---|---|
+| Full-frame cost | visible lag on large panes | coalesced wakeups, bounded frames, record; deltas in 158 |
+| Two SQLite writers | corruption | daemon writer, GUI reader-only |
+| Stale socket / daemon | attach fails after a crash | liveness handshake, stale-file cleanup, inproc fallback |
+| Protocol drift | old daemon vs new app | versioned Hello, structured refusal, keep old sessions alive |
+| Windows named pipe | untested platform | compile-gated, inproc fallback; report requires live Windows test |
+| Pane key drift | duplicate shells after restore | key persisted with the leaf; unknown key spawns with a warning |
+| Layout stays client-owned | CLI cannot split without a GUI | documented boundary; 156A reads/sends, layout mutation follows |
+
+## 11. Open questions (resolved for 156)
+
+- Client reads SQLite directly or pages through the daemon? → GUI opens a reader-only store; CLI
+  uses the daemon's `capture`/format API in 156A.
+- One daemon per user or per session group? → one per user in 156; per-endpoint in 157.
+- Does the daemon own SSH ControlMaster? → no; SSH panes are external PTY commands in 156. 157
+  decides whether the remote daemon owns the connection.
+
+## 12. Execution ledger (live; update after every step)
+
+### 12.1 Decisions locked for this run
+
+| Decision | Value |
+|---|---|
+| Scope | daemon + GUI attach + background reattach + packaging; no CLI/remote/tray |
+| CLI placement | separate 156A working doc; not implemented here |
+| Server ownership | PTY, VT model, projection, archive; client renders frames |
+| Client ownership | tabs/splits/session switcher; daemon keeps `PaneMeta` mirror for listing |
+| Window transport | `u32` LE length + CBOR (`ciborium`), `PROTOCOL_VERSION = 1`, 32 MiB cap |
+| Stable pane identity | UUID `pane_key` persisted per leaf, additive `pane_key` field |
+| Default backend | debug → inproc; release → daemon; `auto` attaches only, never spawns |
+| Shutdown | last client + no live panes → 15 s idle; explicit `KillAll` for Quit & Kill |
+| Tray | deferred to 156B (user approved); palette commands are the 156 control surface |
+| Autostart | connect/spawn on application open, not a login item; idle-exit when unused |
+| Remote/SSH | deferred to 157; protocol is transport-independent |
+
+### 12.2 Files created/changed
+
+| Path | State | Note |
+|---|---|---|
+| `Cargo.toml`, `Cargo.lock` | changed | workspace members `nexus-ipc`, `nexus-client`, `nexus-daemon`; `ciborium` |
+| `crates/nexus-ipc/` | new | CBOR protocol, paths, Unix socket + Windows named-pipe stub, round-trip tests |
+| `crates/nexus-client/` | new | autostart, handshake, pane attach/sinks, remote handles, resettable global, Start/Stop/Restart/Reconnect |
+| `crates/nexus-daemon/` | new | PTY/VT/archive owner, frame/snapshot/event broadcast, lifecycle, integration test |
+| `crates/nexus-session/` | changed | `PaneSurface`, remote handle traits, serde frames/events, environment-aware spawn |
+| `crates/nexus-process/` | changed | `unix_peer_uid`, `current_uid`, detached-daemon command |
+| `crates/nexus-ui/src/pane.rs` | changed | daemon vs inproc spawn, `pane_key`, attach fallback, guard lifetime |
+| `crates/nexus-ui/src/workspace.rs` | changed | persistence of `pane_key`, restore threading, palette lifecycle commands, toast |
+| `crates/nexus-ui/src/services.rs` | changed | mutable session backend |
+| `crates/nexus-activity/src/lib.rs` | changed | additive `pane_key` on pane/tab state |
+| `crates/nexus-app/src/main.rs` | changed | backend selection on app open, Quit & Kill, detach on close |
+| `crates/nexus-logging/src/lib.rs` | changed | `nexus_client`/`nexus_daemon` targets in the default filter |
+| `scripts/package-macos.sh` | changed | build/sign/ship `nexus-daemon` |
+| `scripts/visual-test.sh` | changed | build the daemon for visual runs |
+| `scripts/visual_test.py` | changed | daemon PID proof, isolated daemon cleanup |
+| `scripts/static-validate.py` | changed | `iteration_156_contracts()` |
+| `docs/adr/0048-local-daemon-owns-ptys.md` | new | decision record |
+| `docs/iteration_reports/nexus-terminal-iteration-156-report.md` | new | iteration report |
+
+### 12.3 Completion order (all done for 156)
+
+1. Protocol, paths, Unix transport and in-memory tests.
+2. `PaneSurface`, remote handles, serde frames.
+3. Client/daemon crates and the end-to-end integration test.
+4. `pane_key` persistence and restore.
+5. GUI spawn path, runtime backend switching, palette lifecycle controls, Quit & Kill.
+6. Packaging, harness cleanup and daemon PID proof.
+7. Gates, static contracts, ADR, CHANGELOG, report, visual evidence, reinstall.
+
+### 12.4 Commands used for every gate
+
+```bash
+scripts/cargo-nexus.sh fmt --all
+NEXUS_REAL_CARGO="$(rustup which cargo --toolchain 1.99.1)" scripts/cargo-nexus.sh test --workspace
+NEXUS_REAL_CARGO="$(rustup which cargo --toolchain 1.99.1)" scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
+python3 scripts/static-validate.py
+```
+
+### 12.5 Compression-safe resume point
+
+Iteration 156 is complete; the ledger above is the historical build order. The end-to-end evidence
+is in §12.6 and in `docs/iteration_reports/nexus-terminal-iteration-156-report.md`. Do not commit
+`.intent-data/sources/`.
+
+### 12.6 Final evidence
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| workspace clippy `-D warnings` | pass |
+| `cargo test --workspace` | 821 passed / 0 failed (73 suites) |
+| `nexus-daemon --test daemon_client` | 2 passed (reattach + idle exit) |
+| `nexus-ipc` | 5 passed (round-trip, truncation, version, theme frame, `sockaddr_un` length) |
+| `static-validate.py` | pass (`iteration_156_contracts()`) |
+| visual proof `/tmp/nexus-visual-156-final2` | exit 0; daemon PID `61567` reused; `matches_run1: true`; `differences: []` |
+
+The visual proof's run 1 and run 2 both show the live `Running` block for
+`printf 'ATTACH-156-LIVE\n'; sleep 60`. Run 2 renders the daemon's record rather than the archive's
+`Interrupted` copy. The UUID pane key persisted in the isolated topology; the harness stopped the
+daemon and removed its HOME afterwards.

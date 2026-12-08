@@ -15,6 +15,110 @@
 /// and `main` can name the feed type unconditionally.
 pub mod launch_channel;
 
+/// Identify the peer of a Unix domain socket by uid.
+///
+/// The socket mode (`0600`) is the primary guard; this is the belt-and-braces check Rex also
+/// performs. Returns `None` when the platform call fails; callers should then fall back to the
+/// file mode rather than rejecting a valid same-user connection.
+#[cfg(unix)]
+#[must_use]
+pub fn unix_peer_uid(stream: &impl std::os::unix::io::AsRawFd) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut credential = std::mem::MaybeUninit::<libc::xucred>::zeroed();
+        let mut length = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+        // SAFETY: the socket fd is valid for the lifetime of `stream`, and the kernel writes at
+        // most `length` bytes into the zeroed `xucred` allocation.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERCRED,
+                credential.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        if result == 0 {
+            // SAFETY: `getsockopt` reported success, so the structure is initialized.
+            Some(unsafe { credential.assume_init() }.cr_uid)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut credential = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the socket fd is valid for the lifetime of `stream`, and the kernel writes at
+        // most `length` bytes into the zeroed `ucred` allocation.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                credential.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        if result == 0 {
+            // SAFETY: `getsockopt` reported success, so the structure is initialized.
+            Some(unsafe { credential.assume_init() }.uid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Configure a `std::process::Command` so the child survives its parent and has no console.
+///
+/// The local daemon must outlive the GUI: POSIX `setsid` detaches it from the controlling
+/// terminal; Windows needs `DETACHED_PROCESS` plus no console window. The caller still owns the
+/// `Stdio` wiring.
+#[cfg(unix)]
+pub fn detach_daemon_command(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe and runs in the child between fork and exec. It only
+    // changes the new process's session; no allocation or Rust code is performed here.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn detach_daemon_command(command: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn detach_daemon_command(_command: &mut std::process::Command) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "detached process spawning is unsupported on this platform",
+    ))
+}
+
+/// The effective uid of this process, used to reject a foreign peer on the daemon socket.
+#[cfg(unix)]
+#[must_use]
+pub fn current_uid() -> Option<u32> {
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    Some(uid)
+}
+
 /// Restore kernel-default dispositions for the given termination signals.
 ///
 /// A launcher may start this process with `SIG_IGN` inherited (async job control does

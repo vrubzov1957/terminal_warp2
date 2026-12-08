@@ -61,6 +61,39 @@ impl SessionCommand {
         }
     }
 
+    /// Rebuild an already-resolved external command from wire fields.
+    ///
+    /// Only external commands travel over IPC; local shells are rebuilt by the daemon from the
+    /// user's `ShellConfig` so their bootstrap temp directory stays daemon-owned.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_external_parts(
+        executable: PathBuf,
+        args: Vec<OsString>,
+        cwd: PathBuf,
+        environment: Vec<(OsString, OsString)>,
+        environment_remove: Vec<OsString>,
+        pane_kind: PaneKind,
+        integration_timeout: Duration,
+        shell_family: ShellFamily,
+        shell_runtime: ShellRuntime,
+        startup_output: Vec<u8>,
+    ) -> Self {
+        Self {
+            executable,
+            args,
+            cwd,
+            environment,
+            environment_remove,
+            pane_kind,
+            integration_timeout,
+            shell_family,
+            shell_runtime,
+            startup_output,
+            bootstrap_guard: None,
+        }
+    }
+
     #[must_use]
     pub fn with_environment(
         mut self,

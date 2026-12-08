@@ -37,6 +37,7 @@ nexus-ssh = { path = "../nexus-ssh" }
 nexus-logging = { path = "../nexus-logging" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
 nexus-output-store = { path = "../nexus-output-store" }
+nexus-client = { path = "../nexus-client" }
 flume.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

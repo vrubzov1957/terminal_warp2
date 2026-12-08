@@ -304,8 +304,9 @@ fn base_directives(level: LogLevel) -> String {
     let level = level.as_filter_name();
     format!(
         "warn,\
-         nexus_app={level},nexus_session={level},nexus_terminal={level},nexus_ssh={level},\
-         nexus_ui={level},nexus_activity={level},nexus_logging={level},nexus_process={level},\
+         nexus_app={level},nexus_client={level},nexus_daemon={level},nexus_session={level},\
+         nexus_terminal={level},nexus_ssh={level},nexus_ui={level},nexus_activity={level},\
+         nexus_logging={level},nexus_process={level},\
          nexus::cactus={level},nexus::intent_tip={level},nexus::bootstrap={level},\
          nexus::blocks={level},nexus::pipeline={level},nexus::timeline={level},\
          nexus::notifications={level},nexus::frames={level}"

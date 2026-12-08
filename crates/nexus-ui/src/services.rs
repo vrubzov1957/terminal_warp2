@@ -16,6 +16,31 @@ use nexus_project_workspace::ProjectWorkspaceService;
 use nexus_skills::{SkillService, SkillServiceConfig};
 use nexus_ssh::SshService;
 use nexus_workspace_search::WorkspaceSearchService;
+use parking_lot::RwLock;
+
+/// Which process owns PTYs and the authoritative VT model for new panes.
+#[derive(Clone, Debug)]
+pub enum SessionBackend {
+    /// Parity/debug mode: every pane runs inside the GUI process.
+    InProc,
+    /// Background daemon: the GUI attaches by stable `pane_key`.
+    Daemon(nexus_client::DaemonClient),
+}
+
+impl SessionBackend {
+    #[must_use]
+    pub fn daemon(&self) -> Option<&nexus_client::DaemonClient> {
+        match self {
+            Self::InProc => None,
+            Self::Daemon(client) => Some(client),
+        }
+    }
+
+    #[must_use]
+    pub fn is_daemon(&self) -> bool {
+        matches!(self, Self::Daemon(_))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AppServices {
@@ -36,6 +61,9 @@ pub struct AppServices {
     pub skills: SkillService,
     pub mcp_runtime: Option<McpRuntimeHandle>,
     pub session_topology: SessionTopologyStore,
+    /// Mutable so the in-app Background Sessions commands can switch between inproc and a live
+    /// daemon without restarting the GUI. Existing panes keep the backend they attached with.
+    session_backend: std::sync::Arc<RwLock<SessionBackend>>,
     pub(crate) desktop_notifications: DesktopNotificationService,
 }
 
@@ -64,6 +92,8 @@ impl AppServices {
             additional_roots: config.skills.additional_roots.clone(),
         });
         let session_topology = SessionTopologyStore::open_default();
+        let session_backend =
+            nexus_client::global().map_or(SessionBackend::InProc, SessionBackend::Daemon);
         let desktop_notifications = DesktopNotificationService::new();
         let mcp_runtime = match start_local_server(config.mcp.server.clone(), context.clone()) {
             Ok(runtime) => runtime,
@@ -90,7 +120,24 @@ impl AppServices {
             skills,
             mcp_runtime,
             session_topology,
+            session_backend: std::sync::Arc::new(RwLock::new(session_backend)),
             desktop_notifications,
         }
+    }
+
+    /// Snapshot the backend for a new pane. Existing panes keep their own handles, so switching
+    /// the backend never rewires a live session.
+    #[must_use]
+    pub fn session_backend(&self) -> SessionBackend {
+        self.session_backend.read().clone()
+    }
+
+    pub fn set_session_backend(&self, backend: SessionBackend) {
+        *self.session_backend.write() = backend;
+    }
+
+    #[must_use]
+    pub fn daemon_client(&self) -> Option<nexus_client::DaemonClient> {
+        self.session_backend.read().daemon().cloned()
     }
 }

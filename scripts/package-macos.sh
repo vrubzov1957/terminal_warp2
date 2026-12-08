@@ -52,10 +52,14 @@ fi
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
 export NEXUS_LIBGHOSTTY_VT=1
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
 
 rm -rf "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp target/release/nexus-terminal "$CONTENTS/MacOS/nexus-terminal"
+# The GUI looks for `nexus-daemon` next to its own executable, so the daemon ships inside
+# Contents/MacOS. It is a separate process and must be signed with the bundle.
+cp target/release/nexus-daemon "$CONTENTS/MacOS/nexus-daemon"
 cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
@@ -83,6 +87,7 @@ mkdir -p "$CONTENTS/Resources/licenses"
 cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
 cp third_party/needle/LICENSE-NEEDLE "$CONTENTS/Resources/licenses/Needle-LICENSE.txt"
 
+codesign --force --sign - "$CONTENTS/MacOS/nexus-daemon"
 codesign --force --deep --sign - "$BUNDLE"
 mkdir -p dist
 
