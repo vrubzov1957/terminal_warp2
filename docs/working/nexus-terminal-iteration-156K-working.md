@@ -205,3 +205,22 @@ macOS `Info.plist` files no longer contain a second copy: they use `__NEXUS_VERS
 commit count in both the dev bundle and the package. `scripts/verify-package.py` compares the
 stamped `CFBundleShortVersionString` to `Cargo.toml` and rejects a mismatch. `validate-current.py`
 rejects a crate that hardcodes its version or a plist that loses the placeholders.
+
+## 12. macOS client → real Linux server
+
+A second remote target was verified: the macOS client to `root@95.182.114.99` (Ubuntu 24.04,
+systemd user session). The static x86_64 musl helper was installed with
+`nexus server install ssh://root@95.182.114.99 --daemon-binary dist/linux-helper/x86_64/nexus-daemon`.
+
+- `nexus -S prod-linux status --json` → `0.1.159`, protocol 4, remote endpoint
+  `/root/.local/state/nexus-daemon.sock`;
+- `nexus -S prod-linux new --json v159 -- /tmp/nexus-tick.sh` → remote pane, capture shows the
+  running ticks, `wait` returns 0;
+- a 30-tick pane was captured at ticks 6–8, the client exited, and a second client captured ticks
+  17–20 from the same pane: the remote PTY survived the detach on the real server.
+
+The first `ping` attempt exited 1 because `ping` is not installed on that minimal server; the
+tick script confirmed the transport and the pane, not a Nexus defect.
+
+The remote helper and the user service are removed after the test so the server is left clean;
+`nexus server install ssh://root@95.182.114.99` recreates them when needed.
