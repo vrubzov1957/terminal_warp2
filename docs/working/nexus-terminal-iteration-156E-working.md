@@ -105,7 +105,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | Windows `cargo test --workspace` (fifth run) | 882 passed / 5 failed | `nexus-ui::launch` tests compared a canonical `\\?\C:\...` path with the product's stripped path |
 | 2026-12-09 | `scripts/cargo-nexus.sh test -p nexus-ui launch::tests` | passed | 10 tests; the test helper now strips the Windows verbatim prefix like `validated_directory` |
 | 2026-12-09 | Windows `cargo test --workspace` (sixth run) | 476 passed / 1 failed, then stop | `windows_powershell_completes_a_block_submitted_through_the_composer` raced the prompt: completed-block snapshot is still `InlinePassthrough` by design |
-| 2026-12-09 | Windows `cargo test -p nexus-session --test windows_powershell_integration` | pending | wait for the settled `NativePrompt` snapshot before asserting |
+| 2026-12-09 | Windows `cargo test -p nexus-session --test windows_powershell_integration` | passed | 4 tests after waiting for the settled native prompt |
+| 2026-12-09 | `git ls-files --eol` + `scripts/static-validate.py` | passed | the only CRLF file was `static-validate.py`; normalized to LF and added `.gitattributes` (`* text=auto eol=lf`, `.bat`/`.cmd` CRLF) |
 | 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-app -p nexus-daemon` | passed | target-specific `signal-hook` still compiles on macOS |
 | 2026-12-09 | `NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-vis-smoke --wait 4 --command 'echo harness-ok'` | passed | macOS PTY path unchanged: 11 app captures and `initial.png` |
 | 2026-12-09 | `cargo metadata --offline --config 'resolver.lockfile-path="Cargo.lock"'` | passed | refreshed the tracked root lockfile for the `nexus-skills → nexus-domain` edge |
