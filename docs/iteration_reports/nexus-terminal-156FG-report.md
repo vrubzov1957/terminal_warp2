@@ -147,10 +147,11 @@ scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client
 scripts/cargo-nexus.sh test -p nexus-cli --test cli_daemon
 scripts/cargo-nexus.sh test -p nexus-ui bootstrap
 
-# Windows (Git Bash, not WSL)
-"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && scripts/cargo-nexus.sh test -p nexus-ipc"
-"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client"
-"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && scripts/cargo-nexus.sh test -p nexus-cli --test cli_daemon"
+# Windows: run from the repository root in Git Bash (C:\Program Files\Git\bin\bash.exe),
+# not from WSL, so the Windows-only portable-pty patch is applied.
+scripts/cargo-nexus.sh test -p nexus-ipc
+scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client
+scripts/cargo-nexus.sh test -p nexus-cli --test cli_daemon
 
 # Windows GUI acceptance through the real close/relaunch path
 python scripts/visual_test.py --out tmp/win-daemon-156g \
