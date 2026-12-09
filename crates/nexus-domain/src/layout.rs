@@ -82,6 +82,28 @@ pub struct LayoutTab {
     pub panes: Vec<LayoutPane>,
     #[serde(default)]
     pub split: Option<LayoutSplit>,
+    /// Presentation-only floating card. The leaf stays in `split` so its pane identity, focus and
+    /// terminal state survive; the tiled layout just gives it no slot while it floats.
+    ///
+    /// Optional and additive: an older reader ignores it, and a layout written before floating
+    /// panes restores as a normal tiled tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<LayoutFloatingPane>,
+}
+
+/// A floating pane rectangle in tab-body points.
+///
+/// Points are deliberate: the GUI clamps the card to the current body on restore, so a window
+/// resize or a different display never leaves it unreachable. The rectangle is not a layout
+/// mutation and never changes the split tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutFloatingPane {
+    /// Leaf key in [`LayoutTab::panes`] and [`LayoutTab::split`].
+    pub pane_key: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,6 +259,13 @@ pub enum LayoutCommand {
         #[serde(default)]
         color: Option<String>,
     },
+    /// Set or clear the presentation-only floating card without touching panes or focus.
+    SetFloatingPane {
+        session_id: SessionId,
+        tab_id: TabId,
+        #[serde(default)]
+        floating: Option<LayoutFloatingPane>,
+    },
     /// Replace a tab's split tree, used by divider drags and by the GUI mirror.
     SetTabSplit {
         session_id: SessionId,
@@ -384,6 +413,7 @@ impl WorkspaceLayout {
                     focused_pane: None,
                     panes: Vec::new(),
                     split: None,
+                    floating: None,
                 });
                 if focus || session.active_tab.is_none() {
                     session.active_tab = Some(id);
@@ -702,6 +732,19 @@ impl WorkspaceLayout {
                 if let Some(color) = color {
                     tab.color = color;
                 }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::SetFloatingPane {
+                session_id,
+                tab_id,
+                floating,
+            } => {
+                let tab = self.tab_mut(session_id, tab_id)?;
+                tab.floating = floating;
                 Ok(LayoutCreated {
                     session_id: Some(session_id),
                     tab_id: Some(tab_id),
@@ -1029,6 +1072,17 @@ fn normalize_tab(tab: &mut LayoutTab) {
         .is_none_or(|key| !referenced.contains(key))
     {
         tab.focused_pane = first_leaf(tab.split.as_ref());
+    }
+    if let Some(floating) = &tab.floating
+        && (!valid.contains(&floating.pane_key)
+            || !floating.x.is_finite()
+            || !floating.y.is_finite()
+            || !floating.width.is_finite()
+            || !floating.height.is_finite()
+            || floating.width <= 0.0
+            || floating.height <= 0.0)
+    {
+        tab.floating = None;
     }
 }
 

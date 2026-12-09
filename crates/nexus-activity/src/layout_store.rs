@@ -281,6 +281,7 @@ fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
         focused_pane,
         panes,
         split,
+        floating: tab.floating.clone(),
     }
 }
 
@@ -456,6 +457,7 @@ pub fn persisted_from_layout(
                 split,
                 focused_pane,
                 session_id: Some(session.id.to_string()),
+                floating: tab.floating.clone(),
             });
         }
     }
@@ -676,6 +678,7 @@ mod tests {
             }),
             focused_pane: 1,
             session_id: Some(session.id.clone()),
+            floating: None,
         };
         for index in 0..2 {
             tab.panes.push(crate::PersistedPaneState {

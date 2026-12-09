@@ -80,6 +80,16 @@ pub fn diff_layouts(base: &WorkspaceLayout, current: &WorkspaceLayout) -> Vec<La
                     color: color_changed.then(|| tab.color.clone()),
                 });
             }
+            let floating_changed = previous.map_or(tab.floating.is_some(), |previous| {
+                previous.floating != tab.floating
+            });
+            if floating_changed {
+                commands.push(LayoutCommand::SetFloatingPane {
+                    session_id: session.id,
+                    tab_id: tab.id,
+                    floating: tab.floating.clone(),
+                });
+            }
 
             diff_panes(
                 session.id,
@@ -485,6 +495,7 @@ mod tests {
                 split: Some(LayoutSplit::Leaf {
                     pane_key: "p1".to_owned(),
                 }),
+                floating: None,
             }],
         });
         let commands = diff_layouts(&base, &current);
@@ -495,6 +506,48 @@ mod tests {
         assert_eq!(applied.sessions[0].id, session);
         assert_eq!(applied.sessions[0].tabs[0].id, tab);
         assert_eq!(applied.sessions[0].tabs[0].panes[0].pane_key, "p1");
+    }
+
+    #[test]
+    fn diff_carries_the_floating_card_and_normalize_drops_a_stale_key() {
+        let base = layout_with_two_panes();
+        let session = base.sessions[0].id;
+        let tab = base.sessions[0].tabs[0].id;
+        let mut current = base.clone();
+        current
+            .apply(LayoutCommand::SetFloatingPane {
+                session_id: session,
+                tab_id: tab,
+                floating: Some(crate::layout::LayoutFloatingPane {
+                    pane_key: "right".to_owned(),
+                    x: 40.0,
+                    y: 24.0,
+                    width: 520.0,
+                    height: 340.0,
+                }),
+            })
+            .unwrap();
+        let commands = diff_layouts(&base, &current);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            LayoutCommand::SetFloatingPane { floating: Some(card), .. }
+                if card.pane_key == "right" && (card.width - 520.0).abs() < f32::EPSILON
+        )));
+        let mut applied = base;
+        for command in commands {
+            applied.apply(command).unwrap();
+        }
+        assert_eq!(applied.sessions, current.sessions);
+
+        current.sessions[0].tabs[0].floating = Some(crate::layout::LayoutFloatingPane {
+            pane_key: "missing".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        });
+        current.normalize();
+        assert_eq!(current.sessions[0].tabs[0].floating, None);
     }
 
     #[test]

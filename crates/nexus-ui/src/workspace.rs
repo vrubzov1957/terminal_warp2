@@ -46,10 +46,11 @@ use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
     AiProviderProfile, AiProviderProfileKind, AppConfig, CursorStyle, LayoutAxis, LayoutCommand,
-    LayoutPane, LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit, LayoutTab, PaneKind,
-    RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord, SessionStatus,
-    TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind, WorkspaceLayout,
-    diff_layouts, generated_session_label, parse_terminal_line_height, step_terminal_line_height,
+    LayoutFloatingPane, LayoutPane, LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit,
+    LayoutTab, PaneKind, RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord,
+    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind,
+    WorkspaceLayout, diff_layouts, generated_session_label, parse_terminal_line_height,
+    step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -1083,6 +1084,9 @@ struct Tab {
     color: TabColor,
     dormant: Option<PersistedTabState>,
     maximized: Option<PaneId>,
+    /// Presentation-only floating card for this tab. The leaf stays in `group`, so focus and the
+    /// pane entity remain valid while the tiled layout skips its slot.
+    floating: Option<FloatingPane>,
 }
 
 impl Tab {
@@ -1320,7 +1324,6 @@ pub struct WorkspaceView {
     tab_drag: Option<TabDragState>,
     /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
     /// removes it from the tiled layout and draws it as a card.
-    floating_panes: HashMap<TabId, FloatingPane>,
     floating_drag: Option<FloatingDragState>,
     tab_group_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     last_tab_gap_click: Option<Instant>,
@@ -2319,6 +2322,7 @@ impl WorkspaceView {
                 session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: state.pinned,
                 ssh_host_id,
                 ssh_title: ssh_host_id.map(|_| state.title.clone()),
@@ -2352,6 +2356,7 @@ impl WorkspaceView {
                 session_id: default_session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: false,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -2593,7 +2598,6 @@ impl WorkspaceView {
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
             tab_drag: None,
-            floating_panes: HashMap::new(),
             floating_drag: None,
             tab_group_bounds: Rc::new(Cell::new(None)),
             last_tab_gap_click: None,
@@ -3636,12 +3640,25 @@ impl WorkspaceView {
             .filter(|id| leaf_ids.contains(id))
             .or_else(|| leaf_ids.first().copied())?;
         let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
+        let floating = tab_layout.floating.as_ref().and_then(|floating| {
+            let pane_id = *ids.get(&floating.pane_key)?;
+            Some(FloatingPane {
+                pane_id,
+                rect: FloatingRect {
+                    x: floating.x,
+                    y: floating.y,
+                    width: floating.width,
+                    height: floating.height,
+                },
+            })
+        });
 
         Some(Tab {
             id: tab_layout.id,
             session_id: session.id,
             group: SplitTree::from_parts(root, focused),
             maximized: None,
+            floating,
             pinned: tab_layout.pinned,
             ssh_host_id,
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
@@ -3684,6 +3701,7 @@ impl WorkspaceView {
             session_id: session.id,
             group: SplitTree::new(pane),
             maximized: None,
+            floating: None,
             pinned: tab_layout.pinned,
             ssh_host_id,
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
@@ -3779,6 +3797,16 @@ impl WorkspaceView {
                     .as_ref()
                     .and_then(|previous| previous.tab_lineage_id)
                     .or_else(|| Some(tab.active_pane().read(cx).tab_lineage_id()));
+                let floating = tab.floating.and_then(|floating| {
+                    let pane_key = keys.get(&floating.pane_id)?.clone();
+                    Some(LayoutFloatingPane {
+                        pane_key,
+                        x: floating.rect.x,
+                        y: floating.rect.y,
+                        width: floating.rect.width,
+                        height: floating.rect.height,
+                    })
+                });
                 layout_session.tabs.push(LayoutTab {
                     id: tab.id,
                     title,
@@ -3788,6 +3816,7 @@ impl WorkspaceView {
                     focused_pane,
                     panes,
                     split,
+                    floating,
                 });
             }
             layout.sessions.push(layout_session);
@@ -3853,6 +3882,13 @@ impl WorkspaceView {
             tab.pinned.hash(&mut hasher);
             tab.color.storage_name().hash(&mut hasher);
             tab.ssh_host_id.map(|id| id.to_string()).hash(&mut hasher);
+            if let Some(floating) = tab.floating {
+                floating.pane_id.0.hash(&mut hasher);
+                floating.rect.x.to_bits().hash(&mut hasher);
+                floating.rect.y.to_bits().hash(&mut hasher);
+                floating.rect.width.to_bits().hash(&mut hasher);
+                floating.rect.height.to_bits().hash(&mut hasher);
+            }
             if let Some(dormant) = &tab.dormant {
                 dormant.snapshot.generation.hash(&mut hasher);
                 true.hash(&mut hasher);
@@ -4073,6 +4109,17 @@ impl WorkspaceView {
                     .flatten();
                 let focused = tab.active_pane().read(cx);
                 let primary = panes.get(focused_pane);
+                let floating = tab.floating.and_then(|floating| {
+                    let index = index_of.get(&floating.pane_id).copied()?;
+                    let pane_key = panes.get(index)?.pane_key.clone();
+                    Some(LayoutFloatingPane {
+                        pane_key,
+                        x: floating.rect.x,
+                        y: floating.rect.y,
+                        width: floating.rect.width,
+                        height: floating.rect.height,
+                    })
+                });
                 PersistedTabState {
                     tab_id: tab.id,
                     pane_key: primary.map_or_else(
@@ -4109,6 +4156,7 @@ impl WorkspaceView {
                     split,
                     focused_pane,
                     session_id: Some(tab.session_id.to_string()),
+                    floating,
                 }
             })
             .collect();
@@ -4232,6 +4280,8 @@ impl WorkspaceView {
                             tab.group = SplitTree::from_parts(root, focused);
                             tab.maximized = None;
                             tab.dormant = None;
+                            tab.floating = floating_from_persisted(&state)
+                                .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                         }
                     }
                 } else {
@@ -4264,6 +4314,8 @@ impl WorkspaceView {
                         tab.group = SplitTree::new(pane);
                         tab.maximized = None;
                         tab.dormant = None;
+                        tab.floating = floating_from_persisted(&state)
+                            .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                     }
                 }
                 self.settings_notice = Some(
@@ -4343,6 +4395,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5358,6 +5411,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5372,6 +5426,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5422,6 +5477,8 @@ impl WorkspaceView {
         tab.group = SplitTree::from_parts(root, focused);
         tab.maximized = None;
         tab.dormant = None;
+        tab.floating = floating_from_persisted(&pending.state)
+            .filter(|floating| tab.group.pane(floating.pane_id).is_some());
         Some(focused)
     }
 
@@ -5652,6 +5709,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -5666,6 +5724,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -5912,6 +5971,7 @@ impl WorkspaceView {
                 session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: false,
                 ssh_host_id: None,
                 ssh_title: Some(host.label.clone()),
@@ -6035,6 +6095,8 @@ impl WorkspaceView {
                             tab.group = SplitTree::new(pane);
                             tab.maximized = None;
                             tab.dormant = None;
+                            tab.floating = floating_from_persisted(&state)
+                                .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                         }
                         this.pending_persisted_activation = None;
                         this.activate_tab_index(index);
@@ -6166,6 +6228,7 @@ impl WorkspaceView {
                             session_id,
                             group: SplitTree::new(pane),
                             maximized: None,
+                            floating: None,
                             pinned: closed.pinned,
                             ssh_host_id: None,
                             ssh_title: Some(host.label.clone()),
@@ -7991,7 +8054,6 @@ impl WorkspaceView {
             return;
         }
         let tab = self.tabs.remove(index);
-        self.floating_panes.remove(&tab.id);
         self.floating_drag = None;
         let ghost_width = self
             .tab_widths
@@ -8131,6 +8193,7 @@ impl WorkspaceView {
                     session_id: active_id,
                     group: SplitTree::new(pane),
                     maximized: None,
+                    floating: None,
                     pinned: closed.pinned,
                     ssh_host_id: None,
                     ssh_title: None,
@@ -8979,16 +9042,10 @@ impl WorkspaceView {
         }
         // Closing the floating pane drops its presentation entry first; the leaf itself goes
         // through the normal animated close below.
-        if let Some(tab) = self.tabs.get(self.active_tab) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             let focused = tab.group.focused();
-            let tab_id = tab.id;
-            if self
-                .floating_panes
-                .get(&tab_id)
-                .map(|floating| floating.pane_id)
-                == Some(focused)
-            {
-                self.floating_panes.remove(&tab_id);
+            if tab.floating.map(|floating| floating.pane_id) == Some(focused) {
+                tab.floating = None;
                 self.floating_drag = None;
             }
         }
@@ -13867,7 +13924,22 @@ impl WorkspaceView {
             return div().into_any_element();
         };
         let pane_id = floating.pane_id;
-        let rect = floating.rect;
+        // A card restored from a larger window (or a different display) is clamped into the
+        // current tab body so it can never become unreachable.
+        let bounds = self
+            .tab_group_bounds
+            .get()
+            .map_or(gpui::size(px(900.0), px(600.0)), |bounds| bounds.size);
+        let max_width = f32::from(bounds.width).max(320.0);
+        let max_height = f32::from(bounds.height).max(200.0);
+        let width = floating.rect.width.clamp(320.0, max_width);
+        let height = floating.rect.height.clamp(200.0, max_height);
+        let rect = FloatingRect {
+            x: floating.rect.x.clamp(0.0, (max_width - width).max(0.0)),
+            y: floating.rect.y.clamp(0.0, (max_height - height).max(0.0)),
+            width,
+            height,
+        };
         let zoom = self.config.appearance.zoom;
         let active = pane_id == focused;
         let card = self.render_pane_card(pane_id, pane, active, true, window, cx);
@@ -13970,7 +14042,9 @@ impl WorkspaceView {
             .as_deref()
             .and_then(|connection_id| self.ssh_connection_status.get(connection_id).copied());
         let (title, _) = tail_tab_title(&title, 28);
-        let (cwd, _) = tail_tab_title(&cwd, 40);
+        // Keep the full cwd: the header's `text_ellipsis_start` trims the front and keeps the
+        // visible tail. Pre-truncating the string here removed the ellipsis entirely and made a
+        // long path look like it began with a stray separator.
         let index = self.active_tab;
         let tab_id = self.tabs.get(index).map(|tab| tab.id);
         // Width cascade. The same thresholds drive active, hovered and inactive headers, so a
@@ -14539,16 +14613,19 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab_id) = self.tabs.get(self.active_tab).map(|tab| tab.id) else {
+        if self.tabs.get(self.active_tab).is_none() {
             return;
-        };
+        }
         if self
-            .floating_panes
-            .get(&tab_id)
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.floating)
             .map(|floating| floating.pane_id)
             == Some(pane_id)
         {
-            self.floating_panes.remove(&tab_id);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.floating = None;
+            }
             self.floating_drag = None;
             cx.notify();
             return;
@@ -14567,9 +14644,8 @@ impl WorkspaceView {
             tab.maximized = None;
             let _ = tab.group.set_focused(pane_id);
         }
-        self.floating_panes.insert(
-            tab_id,
-            FloatingPane {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.floating = Some(FloatingPane {
                 pane_id,
                 rect: FloatingRect {
                     x,
@@ -14577,8 +14653,8 @@ impl WorkspaceView {
                     width,
                     height,
                 },
-            },
-        );
+            });
+        }
         self.floating_drag = None;
         self.sync_tab_activity(cx);
         self.focus_active(window, cx);
@@ -14587,15 +14663,14 @@ impl WorkspaceView {
 
     /// Dock the active tab's floating pane before a split/maximize changes the tiled layout.
     fn dock_floating_pane(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            self.floating_panes.remove(&tab.id);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.floating = None;
             self.floating_drag = None;
         }
     }
 
     fn active_floating_pane(&self) -> Option<FloatingPane> {
-        let tab = self.tabs.get(self.active_tab)?;
-        self.floating_panes.get(&tab.id).copied()
+        self.tabs.get(self.active_tab).and_then(|tab| tab.floating)
     }
 
     fn begin_floating_drag(&mut self, pane_id: PaneId, pointer: Point<Pixels>, resizing: bool) {
@@ -14619,9 +14694,6 @@ impl WorkspaceView {
         let Some(drag) = self.floating_drag else {
             return;
         };
-        let Some(tab_id) = self.tabs.get(self.active_tab).map(|tab| tab.id) else {
-            return;
-        };
         let bounds = self
             .tab_group_bounds
             .get()
@@ -14630,7 +14702,11 @@ impl WorkspaceView {
         let max_height = f32::from(bounds.height).max(200.0);
         let delta_x = f32::from(pointer.x - drag.start_pointer.x);
         let delta_y = f32::from(pointer.y - drag.start_pointer.y);
-        let Some(floating) = self.floating_panes.get_mut(&tab_id) else {
+        let Some(floating) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(|tab| tab.floating.as_mut())
+        else {
             return;
         };
         if floating.pane_id != drag.pane_id {
@@ -19979,7 +20055,37 @@ fn persisted_tab_from_layout(session: &LayoutSession, tab: &LayoutTab) -> Persis
             split: None,
             focused_pane: 0,
             session_id: Some(session_id.to_string()),
+            floating: tab.floating.clone(),
         })
+}
+
+/// Rebuild the presentation-only floating card from an archived tab.
+///
+/// Pane ids are assigned by pane index when a dormant tab is materialized (`index + 1`), so the
+/// stored `pane_key` is the only stable reference. A stale key simply restores the tab tiled.
+fn floating_from_persisted(state: &PersistedTabState) -> Option<FloatingPane> {
+    let floating = state.floating.as_ref()?;
+    let index = if state.panes.is_empty() {
+        if floating.pane_key.is_empty() || floating.pane_key == state.pane_key {
+            0
+        } else {
+            return None;
+        }
+    } else {
+        state
+            .panes
+            .iter()
+            .position(|pane| pane.pane_key == floating.pane_key)?
+    };
+    Some(FloatingPane {
+        pane_id: PaneId((index + 1) as u64),
+        rect: FloatingRect {
+            x: floating.x,
+            y: floating.y,
+            width: floating.width,
+            height: floating.height,
+        },
+    })
 }
 
 fn layout_batch_key(revision: u64, commands: &[LayoutCommand]) -> String {
@@ -22892,16 +22998,14 @@ fn ssh_host_platform_color(platform: SshHostPlatform) -> gpui::Rgba {
     if nexus_domain::theme::active_theme().appearance == nexus_domain::theme::ThemeAppearance::Light
     {
         return match platform {
-            SshHostPlatform::Auto => gpui::rgb(0x0047_5569),
+            SshHostPlatform::Auto | SshHostPlatform::Macos => gpui::rgb(0x0047_5569),
             SshHostPlatform::Linux => gpui::rgb(0x00b4_5309),
             SshHostPlatform::Ubuntu => gpui::rgb(0x00c2_410c),
             SshHostPlatform::Debian => gpui::rgb(0x00be_185d),
             SshHostPlatform::Fedora => gpui::rgb(0x001d_4ed8),
             SshHostPlatform::Rhel => gpui::rgb(0x00b9_1c1c),
             SshHostPlatform::Centos => gpui::rgb(0x007e_22ce),
-            SshHostPlatform::Alpine => gpui::rgb(0x000e_7490),
-            SshHostPlatform::Arch => gpui::rgb(0x000e_7490),
-            SshHostPlatform::Macos => gpui::rgb(0x0047_5569),
+            SshHostPlatform::Alpine | SshHostPlatform::Arch => gpui::rgb(0x000e_7490),
             SshHostPlatform::Windows => gpui::rgb(0x0003_69a1),
         };
     }
@@ -23282,13 +23386,14 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
-        closing_divider_factor, displayed_ssh_host_platform, ellipsize_end, ellipsize_middle,
-        ellipsize_tab_title, floating_moved_rect, floating_resized_rect, focused_pane_tab_title,
-        format_bytes, hosts_grid_card_width, hosts_grid_columns, human_bytes,
-        inferred_ssh_host_platform, layout_batch_key, pane_header_fit, parse_ssh_tags,
-        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
-        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
+        FloatingRect, PaneId, SettingsSection, SshTabPresence, TabColor,
+        ai_provider_selection_label, closing_divider_factor, displayed_ssh_host_platform,
+        ellipsize_end, ellipsize_middle, ellipsize_tab_title, floating_from_persisted,
+        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
+        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
+        layout_batch_key, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
+        persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
+        resolved_ssh_host_platform, settings_section_matches,
         side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
         ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
         vertical_tab_drop_index,
@@ -23311,6 +23416,42 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn floating_card_restores_by_pane_key_and_drops_a_stale_one() {
+        let mut state = persisted_tab_with_kinds(
+            PersistedPaneKind::Local {
+                cwd: std::path::PathBuf::from("/tmp"),
+            },
+            vec![
+                PersistedPaneKind::Local {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                },
+                PersistedPaneKind::Local {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                },
+            ],
+        );
+        state.floating = Some(nexus_domain::LayoutFloatingPane {
+            pane_key: "pane-key-2".to_owned(),
+            x: 32.0,
+            y: 18.0,
+            width: 640.0,
+            height: 420.0,
+        });
+        let floating = floating_from_persisted(&state).expect("restored card");
+        assert_eq!(floating.pane_id, PaneId(2));
+        assert!((floating.rect.width - 640.0).abs() < f32::EPSILON);
+
+        state.floating = Some(nexus_domain::LayoutFloatingPane {
+            pane_key: "removed-pane".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        });
+        assert!(floating_from_persisted(&state).is_none());
+    }
 
     #[test]
     fn persisted_tab_from_layout_preserves_split_keys_and_focus() {
@@ -23357,6 +23498,7 @@ mod tests {
                     },
                 ],
             }),
+            floating: None,
         };
 
         let state = persisted_tab_from_layout(&session, &tab);
@@ -23950,6 +24092,7 @@ mod tests {
             split: None,
             focused_pane: 0,
             session_id: None,
+            floating: None,
         }
     }
 
