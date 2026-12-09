@@ -151,7 +151,18 @@ mod windows {
     }
 
     pub fn connect(endpoint: &str) -> io::Result<LocalStream> {
-        UnixStream::connect(Path::new(endpoint))
+        match UnixStream::connect(Path::new(endpoint)) {
+            Ok(stream) => Ok(stream),
+            // A listener that exited without unlinking its AF_UNIX file leaves a stale path.
+            // Unix reports `ECONNREFUSED`/`ENOENT`; Windows reports `WSAENETDOWN` (10050).
+            // Normalize it so the client treats the endpoint as "no daemon", removes the stale
+            // file in the daemon's `remove_stale_endpoint`, and starts a fresh daemon instead of
+            // silently falling back to in-process sessions.
+            Err(error) if error.raw_os_error() == Some(10050) => {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, error))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn try_clone(stream: &LocalStream) -> io::Result<LocalStream> {
@@ -225,6 +236,39 @@ mod tests {
                 Err(error) => panic!("accept failed: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn connecting_to_a_missing_endpoint_reports_not_running() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let endpoint = endpoint(directory.path(), "missing.sock");
+        let error = connect(&endpoint).expect_err("a missing endpoint must not connect");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            "unexpected error for a missing endpoint: {error:?}"
+        );
+    }
+
+    #[test]
+    fn connecting_to_a_stale_endpoint_reports_not_running() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let endpoint = endpoint(directory.path(), "stale.sock");
+        let listener = bind(&endpoint).expect("bind");
+        // Drop the listener without removing the path: this is the state a crashed or
+        // force-killed daemon leaves behind. The client must treat it as "no daemon" and start
+        // one; Windows reports WSAENETDOWN here while Unix reports ECONNREFUSED.
+        drop(listener);
+        let error = connect(&endpoint).expect_err("a stale endpoint must not connect");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            "unexpected error for a stale endpoint: {error:?}"
+        );
     }
 
     #[test]
