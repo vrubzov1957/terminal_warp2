@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,8 @@ use tracing::{debug, info, warn};
 /// with an actionable message instead of hanging a CLI or a GUI task forever.
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const TUNNEL_POLL: Duration = Duration::from_millis(40);
+
+static SSH_CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How a dropped remote link is retried before the UI asks the user.
 ///
@@ -583,13 +585,31 @@ fn ssh_command(ssh: &SshEndpoint) -> Command {
     command
 }
 
-fn output_with_timeout(
+/// Run a child process with a bounded wait and file-backed stdout/stderr.
+///
+/// Windows OpenSSH keeps a pipe open after the remote command exits when the client is spawned
+/// from a non-interactive session, so `Command::output()` can block forever even though `ssh`
+/// itself finished. Temp files avoid that handle leak and also make the timeout deterministic.
+/// The caller supplies stdin (a file for uploads, `Stdio::null()` for commands).
+pub fn capture_command(
     command: &mut Command,
+    stdin: Stdio,
     timeout: Duration,
 ) -> io::Result<std::process::Output> {
+    let unique = format!(
+        "nexus-ssh-{}-{}",
+        std::process::id(),
+        SSH_CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let stdout_path = std::env::temp_dir().join(format!("{unique}.out"));
+    let stderr_path = std::env::temp_dir().join(format!("{unique}.err"));
+    let stdout_file = fs::File::create(&stdout_path)?;
+    let stderr_file = fs::File::create(&stderr_path)?;
+    command
+        .stdin(stdin)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
     let mut child = command.spawn()?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
     let deadline = Instant::now() + timeout;
     loop {
         if child.try_wait()?.is_some() {
@@ -598,34 +618,29 @@ fn output_with_timeout(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let mut error = Vec::new();
-            if let Some(mut pipe) = stderr.take() {
-                let _ = pipe.read_to_end(&mut error);
-            }
+            let stderr = fs::read(&stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "ssh command timed out after {}s: {}",
                     timeout.as_secs(),
-                    String::from_utf8_lossy(&error).trim()
+                    String::from_utf8_lossy(&stderr).trim()
                 ),
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let status = child.wait()?;
-    let mut stdout_bytes = Vec::new();
-    if let Some(mut pipe) = stdout.take() {
-        pipe.read_to_end(&mut stdout_bytes)?;
-    }
-    let mut stderr_bytes = Vec::new();
-    if let Some(mut pipe) = stderr.take() {
-        pipe.read_to_end(&mut stderr_bytes)?;
-    }
+    let stdout = fs::read(&stdout_path)?;
+    let stderr = fs::read(&stderr_path)?;
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
     Ok(std::process::Output {
         status,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        stdout,
+        stderr,
     })
 }
 
@@ -648,21 +663,19 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
              \"$HOME/.local/bin/nexus-daemon\" --print-endpoint; elif command -v \
              nexus-daemon >/dev/null 2>&1; then exec nexus-daemon --print-endpoint; else \
              echo NEXUS_DAEMON_MISSING >&2; exit 127; fi",
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        );
     tunnel_debug(format!(
         "endpoint command: {:?} {:?}",
         command.get_program(),
         command.get_args().collect::<Vec<_>>()
     ));
-    let output = output_with_timeout(&mut command, Duration::from_secs(15)).map_err(|error| {
-        RemoteError::Ssh {
-            target: ssh.destination.clone(),
-            detail: error.to_string(),
-        }
-    })?;
+    let output =
+        capture_command(&mut command, Stdio::null(), Duration::from_secs(15)).map_err(|error| {
+            RemoteError::Ssh {
+                target: ssh.destination.clone(),
+                detail: error.to_string(),
+            }
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("NEXUS_DAEMON_MISSING") || output.status.code() == Some(127) {
@@ -1090,21 +1103,12 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
-        .arg(script)
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    tunnel_debug(format!(
-        "endpoint command: {:?} {:?}",
-        command.get_program(),
-        command.get_args().collect::<Vec<_>>()
-    ));
-    let output = output_with_timeout(&mut command, Duration::from_secs(15)).map_err(|error| {
-        RemoteError::Ssh {
+        .arg(script);
+    let output = capture_command(&mut command, Stdio::from(file), Duration::from_secs(120))
+        .map_err(|error| RemoteError::Ssh {
             target: ssh.destination.clone(),
             detail: error.to_string(),
-        }
-    })?;
+        })?;
     if !output.status.success() {
         return Err(RemoteError::Ssh {
             target: ssh.destination.clone(),
@@ -1146,21 +1150,21 @@ fn remote_daemon_inspection(
 }
 
 fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Vec<u8>, RemoteError> {
-    let output = ssh_command(ssh)
+    let mut command = ssh_command(ssh);
+    command
         .arg("-T")
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| RemoteError::Ssh {
-            target: ssh.destination.clone(),
-            detail: error.to_string(),
+        .arg(script);
+    let output =
+        capture_command(&mut command, Stdio::null(), Duration::from_secs(60)).map_err(|error| {
+            RemoteError::Ssh {
+                target: ssh.destination.clone(),
+                detail: error.to_string(),
+            }
         })?;
     if !output.status.success() {
         return Err(RemoteError::Ssh {

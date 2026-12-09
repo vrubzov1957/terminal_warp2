@@ -8,7 +8,7 @@ pub mod remote;
 
 pub use remote::{
     HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteHost,
-    RemoteHostStore, SshEndpoint, check_hosts, connect_endpoint, connect_remote,
+    RemoteHostStore, SshEndpoint, capture_command, check_hosts, connect_endpoint, connect_remote,
     find_remote_helper, host_matches, linux_helper_candidates, looks_like_endpoint,
     spawn_remote_helper_updater, update_remote_helper,
 };
