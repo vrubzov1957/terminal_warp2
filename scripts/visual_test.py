@@ -574,7 +574,10 @@ class Session:
                 assert self.proc is not None and self.proc.stdout is not None
                 with self.log_path.open("wb") as sink:
                     while True:
-                        chunk = self.proc.stdout.read(65536)
+                        # `read(n)` on a Windows pipe blocks until the buffer is full or the
+                        # process exits, which would hide a startup marker for the whole run.
+                        # `read1` returns as soon as any bytes are available.
+                        chunk = self.proc.stdout.read1(65536)
                         if not chunk:
                             break
                         sink.write(chunk)
