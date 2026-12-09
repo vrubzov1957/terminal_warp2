@@ -633,6 +633,9 @@ fn output_with_timeout(
 /// that never prints or stores credentials.
 fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     let mut command = ssh_command(ssh);
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     command
         .arg("-T")
         .arg("-o")
@@ -649,9 +652,6 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
-        command.arg("-v");
-    }
     tunnel_debug(format!(
         "endpoint command: {:?} {:?}",
         command.get_program(),
@@ -1080,6 +1080,9 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
          chmod 755 {REMOTE_HELPER_NEW} && mv {REMOTE_HELPER_NEW} {REMOTE_HELPER}"
     );
     let mut command = ssh_command(ssh);
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     command
         .arg("-T")
         .arg("-o")
@@ -1091,9 +1094,6 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .stdin(Stdio::from(file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
-        command.arg("-v");
-    }
     tunnel_debug(format!(
         "endpoint command: {:?} {:?}",
         command.get_program(),
