@@ -1,7 +1,7 @@
 //! Connection and output context shared by every command.
 
 use crate::error::{CliError, Result};
-use nexus_client::{DaemonClient, RemoteHostStore, connect_endpoint, looks_like_endpoint};
+use nexus_client::{DaemonClient, RemoteHostStore, looks_like_endpoint};
 use nexus_ipc::paths::DaemonPaths;
 use serde::Serialize;
 use std::{
@@ -57,21 +57,34 @@ impl Context {
     /// Attach to a running daemon. Never starts one: a missing daemon is exit 4 with an
     /// actionable message, which is what scripts and agents need.
     pub fn connect(&self) -> Result<DaemonClient> {
-        connect_endpoint(&self.endpoint, CLIENT_NAME).map_err(|error| {
-            if self.endpoint.starts_with("ssh://") {
-                CliError::Unavailable(format!(
-                    "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
-                     helper with `nexus server install {}`",
-                    self.endpoint, self.endpoint
-                ))
-            } else {
-                CliError::Unavailable(format!(
-                    "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
-                     `nexus server start`",
-                    self.endpoint
-                ))
-            }
-        })
+        self.connect_daemon()
+            .map_err(|error| self.connect_error(error))
+    }
+
+    /// Turn a raw connection failure into an actionable CLI error. Lifecycle mismatches keep
+    /// their own wording; a missing endpoint explains how to start (or install) the daemon.
+    pub fn connect_error(&self, error: nexus_client::DaemonError) -> CliError {
+        match error {
+            nexus_client::DaemonError::Incompatible { .. }
+            | nexus_client::DaemonError::Outdated { .. }
+            | nexus_client::DaemonError::Newer { .. } => CliError::Unavailable(error.to_string()),
+            error if self.endpoint.starts_with("ssh://") => CliError::Unavailable(format!(
+                "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
+                 helper with `nexus server install {}`",
+                self.endpoint, self.endpoint
+            )),
+            error => CliError::Unavailable(format!(
+                "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
+                 `nexus server start`",
+                self.endpoint
+            )),
+        }
+    }
+
+    /// Raw connection used by lifecycle commands that need to distinguish a protocol mismatch
+    /// from a missing daemon.
+    pub fn connect_daemon(&self) -> std::result::Result<DaemonClient, nexus_client::DaemonError> {
+        nexus_client::connect_endpoint(&self.endpoint, CLIENT_NAME)
     }
 
     /// Start a local daemon when none is running. Only `nexus server start` uses this.

@@ -12,6 +12,7 @@ nexus-session = { path = "../nexus-session" }
 nexus-process = { path = "../nexus-process" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 flume.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true

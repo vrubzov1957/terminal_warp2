@@ -27,6 +27,11 @@ use std::{
 ///
 /// 4 carries `TerminalColor` (tagged indexed/RGB) in every style; a 3 peer cannot decode it.
 /// 3 added the daemon-owned layout reads and mutations.
+///
+/// Lifecycle control is deliberately **outside** this version gate: [`ClientMessage::Control`]
+/// and [`ServerMessage::Control`] are the stable update path. A future bump must keep those two
+/// variants and [`ControlAction`] wire-compatible so a new app can always stop and replace an
+/// old daemon without a manual kill.
 pub const PROTOCOL_VERSION: u32 = 4;
 /// Hard ceiling for one frame. Frames carry bounded pane rows, never the raw PTY stream.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -38,6 +43,52 @@ pub struct ClientInfo {
     pub version: String,
     pub platform: String,
     pub pid: u32,
+}
+
+/// Revision of the version-independent lifecycle API carried by [`ClientMessage::Control`].
+///
+/// This is deliberately separate from [`PROTOCOL_VERSION`]. Terminal frames may need a hard
+/// break when a style or a layout message changes; a new app must still be able to ask an older
+/// daemon to step aside. Rules for future revisions:
+///
+/// * keep `Status` and `Shutdown` semantics forever;
+/// * only add fields to [`ControlReply`] with `#[serde(default)]`, so an older client can decode
+///   a newer reply;
+/// * never reuse an action name with a different meaning.
+pub const CONTROL_API_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ControlAction {
+    /// Report identity and occupancy without attaching to a pane.
+    Status,
+    /// Stop immediately, ending every pane. Used by an explicit restart.
+    Shutdown,
+    /// Stop only when the daemon has no live pane and no other connected client. This is the
+    /// atomic form of `nexus server stop --if-idle` and of automatic update replacement.
+    ShutdownIfIdle,
+}
+
+/// Stable reply to [`ClientMessage::Control`]. New fields must be optional so a client from an
+/// older build can read a newer daemon's answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub control_api: u32,
+    pub protocol: u32,
+    pub product_version: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub panes: usize,
+    #[serde(default)]
+    pub alive_panes: usize,
+    /// Connected data clients, excluding the control connection that asked.
+    #[serde(default)]
+    pub clients: usize,
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// Terminal settings that must match between the daemon's VT model and the client's viewport.
@@ -340,6 +391,12 @@ pub enum ClientMessage {
     DetachPane {
         pane_key: String,
     },
+    /// Version-independent lifecycle request. The daemon handles this before `Hello`, so a
+    /// client can stop a daemon whose terminal protocol it cannot speak. See
+    /// [`CONTROL_API_VERSION`].
+    Control {
+        action: ControlAction,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -401,8 +458,13 @@ pub enum ServerEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // Wire enum: boxing would add an allocation per frame/message.
 pub enum ServerMessage {
-    Response { id: u64, response: Response },
+    Response {
+        id: u64,
+        response: Response,
+    },
     Event(ServerEvent),
+    /// Reply to [`ClientMessage::Control`], outside the versioned `Response` enum.
+    Control(ControlReply),
 }
 
 /// Anything that can carry one framed message. Both halves of a socket implement it.
@@ -504,6 +566,46 @@ mod tests {
         write_client_message(&mut bytes, &message).unwrap();
         bytes.truncate(bytes.len() - 1);
         assert!(read_frame::<ClientMessage>(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn lifecycle_control_round_trips_outside_the_versioned_response() {
+        let message = ClientMessage::Control {
+            action: ControlAction::ShutdownIfIdle,
+        };
+        let mut bytes = Vec::new();
+        write_client_message(&mut bytes, &message).unwrap();
+        let decoded: ClientMessage = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        assert!(matches!(
+            decoded,
+            ClientMessage::Control {
+                action: ControlAction::ShutdownIfIdle
+            }
+        ));
+
+        let reply = ServerMessage::Control(ControlReply {
+            ok: false,
+            control_api: CONTROL_API_VERSION,
+            protocol: PROTOCOL_VERSION,
+            product_version: "0.3.0".to_owned(),
+            pid: 7,
+            panes: 1,
+            alive_panes: 1,
+            clients: 0,
+            idle_timeout_secs: 15,
+            message: "not idle".to_owned(),
+        });
+        let mut bytes = Vec::new();
+        write_server_message(&mut bytes, &reply).unwrap();
+        let decoded: ServerMessage = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        match decoded {
+            ServerMessage::Control(reply) => {
+                assert_eq!(reply.control_api, CONTROL_API_VERSION);
+                assert!(!reply.ok);
+                assert_eq!(reply.alive_panes, 1);
+            }
+            _ => panic!("expected a control reply"),
+        }
     }
 
     #[test]

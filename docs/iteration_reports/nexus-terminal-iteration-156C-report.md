@@ -5,12 +5,17 @@
 
 ## Status
 
-**PARTIAL — 156C-1 landed; 156C-2 (GUI adoption + CLI) is not started.**
+**PARTIAL — 156C-1 landed; 156C-2 (GUI adoption + CLI `new|run|split`) is not started.
+The 156C lifecycle stage (local daemon update, remote helper update, GUI/CLI switch) is
+delivered.**
 
 The lean layout model, the atomic daemon store, the one-time schema-4 import and protocol 3 are
 implemented and tested. The GUI still owns and writes `open-sessions.json`, and
 `nexus new|run|split` are deliberately not registered: shipping them before the GUI can adopt a
-daemon-created leaf would produce an invisible pane or a second layout writer.
+daemon-created leaf would produce an invisible pane or a second layout writer. Separately, 156C now
+also owns the update path that was blocking real installs: an app speaking protocol 4 no longer
+gets stuck behind a running protocol-2 daemon, and a remote Linux helper follows the installed app
+automatically when its digest differs.
 
 ## What was done
 
@@ -31,7 +36,8 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
    the file. Five unit tests.
 4. **Protocol 3 and client API** — **done**. `nexus-ipc` adds `GetLayout` and
    `MutateLayout { expected_revision, idempotency_key, command }` plus `Response::Layout`.
-   `DaemonClient::layout()` and `mutate_layout()` expose both. `PROTOCOL_VERSION` is 3.
+   `DaemonClient::layout()` and `mutate_layout()` expose both. The protocol was 3 at this stage;
+   156D later raised it to 4 for client-resolved colors.
 5. **End-to-end restart test** — **done**. A real daemon creates session/tab/pane, splits, rejects
    a stale revision, replays an idempotent create, then reloads revision 4 with the same pane keys
    after a process restart.
@@ -41,6 +47,27 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
    daemon-created pane cannot be invisible.
 8. **Layout events** — **not done**. C4 needs `layout_changed` with a revision to let an open GUI
    adopt external changes without polling or a second writer.
+9. **Version-independent lifecycle channel** — **done**. `ClientMessage::Control { action }` and
+   `ServerMessage::Control(ControlReply)` are handled before `Hello`, with
+   `CONTROL_API_VERSION = 1` and `Status`/`Shutdown`/`ShutdownIfIdle`. A terminal-protocol bump can
+   no longer make the daemon impossible to stop.
+10. **Legacy daemon retirement** — **done**. Protocols 1–4 keep the same
+    `Hello`/`ServerStatus`/`Shutdown` shape, so a protocol-4 client inspects and stops the installed
+    protocol-2 daemon over the socket. No PID from a record is ever signalled. The client waits for
+    the endpoint to close before spawning the new daemon.
+11. **Automatic local replacement and idle semantics** — **done**. GUI startup uses
+    `ReplaceOutdated` and can restore layout/archive after retiring a busy old daemon; the CLI and
+    explicit Start use `IdleOnly` and return `Outdated` instead of killing shells. Same-protocol
+    older product versions are also replaced. `--exit-empty` gives Rex's immediate empty stop;
+    `--idle-timeout 0` still means never for the remote service.
+12. **Remote helper update** — **done**. The bundled Linux helper is compared by SHA-256 with the
+    remote `nexus-daemon`; a difference is uploaded atomically and the user service restarts only
+    when the remote daemon is idle. `nexus server update HOST|--all [--force]` is the explicit
+    form, and the app starts a background updater that retries every five minutes. Deferred updates
+    never touch a daemon with live panes.
+13. **GUI/CLI switch surface** — **done**. `nexus server status` reports an old daemon's real
+    protocol and occupancy instead of "cannot connect"; `nexus server restart` replaces the local
+    daemon; Background Sessions Status explains an outdated daemon and points to Restart.
 
 ## Changed and new files
 
@@ -57,8 +84,18 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
 | `crates/nexus-client/src/lib.rs` | modified | `layout()` and `mutate_layout()`. |
 | `crates/nexus-daemon/tests/daemon_client.rs` | modified | Layout create/split/conflict/idempotency/restart e2e. |
 | `crates/nexus-cli/tests/cli_daemon.rs` | modified | Status protocol expectation 3. |
+| `crates/nexus-ipc/src/lib.rs` | modified | `CONTROL_API_VERSION`, `ControlAction`, `ControlReply`, `Control` client/server messages, round-trip test. |
+| `crates/nexus-daemon/src/main.rs` | modified | Control handler before `Hello`, same-uid gate, `--exit-empty`, debug-only protocol override for replacement tests. |
+| `crates/nexus-client/src/lib.rs` | modified | `DaemonInspection`, `inspect_daemon`, `control_daemon`, `stop_daemon`, legacy session, `StalePolicy`, app-start replacement, new error variants, tests. |
+| `crates/nexus-client/src/remote.rs` | modified | Digest-based helper check, atomic upload, idle gate, service restart, background updater, helper lookup. |
+| `crates/nexus-client/tests/lifecycle.rs` | new | Fake legacy/control daemons: inspect, stop, busy refusal, missing endpoint. |
+| `crates/nexus-daemon/tests/daemon_client.rs` | modified | Real control status/shutdown and idle old-protocol auto-replacement. |
+| `crates/nexus-cli/src/main.rs`, `context.rs`, `error.rs`, `commands/server.rs`, `commands/status.rs` | modified | `stop --if-idle`, `restart`, `update`, old-protocol status, lifecycle errors. |
+| `crates/nexus-app/src/main.rs` | modified | App-start daemon replacement and background helper updater. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Background Sessions reports an outdated/newer daemon and the restart path. |
+| `docs/adr/0055-daemon-and-helper-updates.md` | new | Lifecycle/control/update decision and rejected alternatives. |
 | `docs/adr/0053-lean-daemon-owned-layout.md` | new | Model/store/protocol decision and alternatives. |
-| `docs/working/nexus-terminal-iteration-156C-working.md` | modified | C0 revalidation, C1–C3 status, implementation log, gaps. |
+| `docs/working/nexus-terminal-iteration-156C-working.md` | modified | C0 revalidation, C1–C3 status, C-lifecycle decisions C-D11–C-D20, gaps. |
 | `docs/working/nexus-terminal-roadmap-152-158.md` | modified | 156C-1 partial, 156C-2 next. |
 | `CHANGELOG.md` | modified | 156C-1 entry and the deliberate C2 boundary. |
 
@@ -74,8 +111,19 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
   replacing the user's sessions with an empty layout.
 - **CLI stays blocked until the GUI can adopt** — 156C-2. The alternative (registering the
   commands now) would create panes no window shows, which is exactly the failure ADR-0050 forbids.
-- **Protocol bump is explicit** — 3. A 2 peer is rejected with an actionable message; remote
-  helpers from 157 must be rebuilt/reinstalled before a 3 client uses them.
+- **Protocol bump is explicit** — 3 in this stage, then 4 from 156D. A mismatched terminal peer is
+  rejected with an actionable message.
+- **Lifecycle control is not versioned by `PROTOCOL_VERSION`** — ADR-0055. `Control` v1 runs
+  before `Hello` so a new app can always report and stop an old daemon; additive reply fields must
+  stay optional.
+- **No PID signalling** — ADR-0055. Stop always goes through the socket (stable control, then the
+  protocol-1..4 handshake). A stale record cannot kill a reused PID.
+- **Two replacement policies** — ADR-0055. GUI startup may retire a busy old daemon because it
+  restores layout/output; the CLI refuses (`Outdated`) and offers `nexus server restart`.
+- **Remote helper identity is the digest** — ADR-0055. Version strings miss local rebuilds; an
+  atomic upload plus SHA-256 comparison also avoids versioned helper directories.
+- **Remote updates are deferred while busy** — ADR-0055. The background updater waits for an idle
+  remote daemon and retries every five minutes instead of ending someone's remote work.
 
 ## Architecture review (156C-1)
 
@@ -99,6 +147,11 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
   them in an open app. Nexus has the model, store and protocol calls, but no layout event, no GUI
   reconciler and no `nexus new|run|split`. Those are C4/C5, and the report must stay PARTIAL until
   they land.
+- **Update path is now real.** A protocol-4 app no longer falls back to in-process sessions behind a
+  protocol-2 daemon. The stable control channel is a small, permanent contract (three actions, one
+  reply), and the legacy path is deliberately limited to the three messages whose shape did not
+  change. Remote helpers use the same idea with a digest instead of a protocol number, so a local
+  rebuild is detected even when the version string is unchanged.
 - **Next risks.** Live adoption in C4 is the hard part: map daemon leaves to existing pane entities
   by `pane_key`, preserve split/close animation and drafts, and ignore the echo of a GUI-originated
   command. Pane creation must be ordered with the layout write so a crash cannot orphan a leaf.
@@ -111,8 +164,11 @@ daemon-created leaf would produce an invisible pane or a second layout writer.
 | `cargo test -p nexus-activity layout_store` | passed | 4 tests: round-trip/missing, newer schema, topology import/keys, no reimport. |
 | `cargo test -p nexus-daemon layout` | passed | 5 tests: persist/reload, conflict, idempotency, split/close, corrupt store. |
 | `cargo test -p nexus-daemon --test daemon_client layout_mutations` | passed | Real daemon; revision 4 and pane keys survive a restart; stale write rejected. |
+| `cargo test -p nexus-client --test lifecycle` | passed | 4 tests: legacy inspect/stop, stable control on a newer protocol, busy old daemon refused without spawning, missing endpoint. |
+| `cargo test -p nexus-daemon --test daemon_client` | passed | 5 tests: reattach, idle exit, layout restart, real control status/shutdown, idle protocol-2 daemon replaced by protocol 4. |
+| `cargo test -p nexus-ipc lifecycle_control` | passed | `Control` request and reply round-trip outside `Response`. |
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | passed | No warnings. |
-| `cargo test --workspace` | passed | 867 tests / 76 suites, 0 failed. |
+| `cargo test --workspace` | passed | 889 tests / 78 suites, 0 failed (includes the lifecycle and CLI e2e tests). |
 | `scripts/static-validate.py` | passed | Static contract checks. |
 | Protocol-3 helper rebuild + install on `root@203.0.113.10` | passed | 6.8 MB musl helper (`68ec5248…`), `-S nexus157 status` → `protocol: 3`, remote pane detach/reattach e2e passed. |
 | GUI visual run | not run | No GUI-visible change in 156C-1; the existing 152/155/156/157 tests are the gate for C4. |
@@ -161,7 +217,8 @@ scripts/static-validate.py
 | `nexus new|run|split` | Blocked on GUI adoption; otherwise invisible panes | working doc C5, ADR-0053 |
 | Layout change events | C4 needs them; no consumer before the adapter | `nexus-ipc` has no `ServerEvent::LayoutChanged` |
 | Pane spawn ordering | C5 must create layout + `CreateOrAttachPane` idempotently | working doc C6 |
-| Protocol 3 remote helper | Remote helpers installed by 157 speak protocol 2 | `scripts/build-linux-helper.sh` + reinstall |
+| Remote helper live-PTY handoff | Helper replacement ends its panes; layout/output restore, processes do not | ADR-0055 |
+| Remote update UI notification | The updater logs; `server update`/`status` show the result; no toast yet | ADR-0055 |
 | Move/rename UI/CLI surface | Commands exist in the model; no client uses them yet | `LayoutCommand::{MovePane, Rename*}` |
 
 ## Notes for the next iteration

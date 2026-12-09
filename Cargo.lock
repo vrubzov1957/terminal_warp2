@@ -4012,6 +4012,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "migrate-terminal-colors"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "directories",
+ "flate2",
+ "nexus-domain",
+ "nexus-output-store",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4278,6 +4293,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

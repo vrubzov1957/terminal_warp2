@@ -68,6 +68,10 @@ fn main() -> anyhow::Result<()> {
         endpoint = daemon_client.as_ref().map(nexus_client::DaemonClient::endpoint),
         "session backend selected"
     );
+    // Remote hosts carry their own helper binary. Keep it in step with the installed app in the
+    // background; a host with live panes is left alone until it becomes idle. This deliberately
+    // never delays startup and never fails the app.
+    nexus_client::spawn_remote_helper_updater();
     // Durable block output. Installed before any window/session exists so the terminal model can
     // stream rows into it from the first command. The store is fail-open: if the database cannot
     // be opened, sessions keep the previous in-memory behavior. In daemon mode the daemon is the

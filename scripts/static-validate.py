@@ -927,6 +927,96 @@ def iteration_156a_contracts() -> None:
         fail("iteration-156A contract: the PTY e2e test must stay Unix-gated")
 
 
+def iteration_156c_lifecycle_contracts() -> None:
+    """Guard the version-independent lifecycle path and the local/remote update surface."""
+
+    ipc = (ROOT / "crates/nexus-ipc/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "CONTROL_API_VERSION",
+        "pub enum ControlAction",
+        "ShutdownIfIdle",
+        "Control(ControlReply)",
+    ):
+        if marker not in ipc:
+            fail(f"iteration-156C lifecycle contract: IPC marker lost ({marker!r})")
+
+    daemon = (ROOT / "crates/nexus-daemon/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "ClientMessage::Control",
+        "fn handle_control",
+        '"--exit-empty"',
+        "NEXUS_DAEMON_PROTOCOL_OVERRIDE",
+    ):
+        if marker not in daemon:
+            fail(f"iteration-156C lifecycle contract: daemon marker lost ({marker!r})")
+
+    client = (ROOT / "crates/nexus-client/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub fn connect_or_spawn_for_app",
+        "pub fn inspect_daemon",
+        "pub fn stop_daemon",
+        "pub fn control_daemon",
+        "LEGACY_MAX_PROTOCOL",
+        "StalePolicy::ReplaceOutdated",
+    ):
+        if marker not in client:
+            fail(f"iteration-156C lifecycle contract: client marker lost ({marker!r})")
+
+    remote = (ROOT / "crates/nexus-client/src/remote.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "HelperUpdatePolicy",
+        "pub fn update_remote_helper",
+        "pub fn spawn_remote_helper_updater",
+        "fn sha256_file",
+    ):
+        if marker not in remote:
+            fail(f"iteration-156C lifecycle contract: helper update marker lost ({marker!r})")
+
+    cli_main = (ROOT / "crates/nexus-cli/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("ServerCommand::Restart", "if_idle", "ServerCommand::Update"):
+        if marker not in cli_main:
+            fail(f"iteration-156C lifecycle contract: CLI marker lost ({marker!r})")
+
+    server = (ROOT / "crates/nexus-cli/src/commands/server.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("pub fn update(", "nexus_client::update_remote_helper", "pub fn restart("):
+        if marker not in server:
+            fail(f"iteration-156C lifecycle contract: server command marker lost ({marker!r})")
+
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "spawn_remote_helper_updater" not in app:
+        fail("iteration-156C lifecycle contract: the app no longer starts the helper updater")
+
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "inspect_local_daemon" not in workspace:
+        fail("iteration-156C lifecycle contract: Background Sessions stopped reporting old daemons")
+
+    worklog = (ROOT / "docs/working/nexus-terminal-iteration-156C-working.md").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("C-D11", "C-D17", "CONTROL_API_VERSION"):
+        if marker not in worklog:
+            fail(f"iteration-156C lifecycle contract: worklog marker lost ({marker!r})")
+
+    if not (ROOT / "docs/adr/0055-daemon-and-helper-updates.md").is_file():
+        fail("iteration-156C lifecycle contract: missing ADR-0055")
+
+
 def iteration_154_contracts() -> None:
     """Guard the Rex-feel pass: line scrolling, the theme data file, and the settings screens."""
     config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
@@ -2192,6 +2282,7 @@ def main() -> int:
     iteration_155_contracts()
     iteration_156_contracts()
     iteration_156a_contracts()
+    iteration_156c_lifecycle_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

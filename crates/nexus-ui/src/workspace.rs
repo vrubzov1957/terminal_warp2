@@ -1471,17 +1471,25 @@ fn background_sessions_status_notice() -> String {
             }
         };
     }
-    let record = nexus_ipc::paths::DaemonPaths::resolve()
-        .ok()
-        .and_then(|paths| paths.read_record());
-    match record {
-        Some(record) => format!(
-            "This app is using in-process sessions. A daemon record exists (PID {}, protocol {}, {}) but it is not connected. Use Start, or Reconnect after a crash.",
-            record.pid, record.protocol, record.endpoint
+    match nexus_client::inspect_local_daemon() {
+        Ok(Some(info)) if info.is_outdated() => format!(
+            "This app is using in-process sessions. An older background daemon is running (PID {}, version {}, protocol {}); this build needs protocol {}. Restart Background Sessions replaces it, which ends its {} pane(s).",
+            info.pid, info.product_version, info.protocol, info.required_protocol, info.alive_panes,
         ),
-        None => {
+        Ok(Some(info)) if info.is_newer() => format!(
+            "This app is using in-process sessions. The background daemon (PID {}, protocol {}) is newer than this build; update Nexus Terminal instead of replacing it.",
+            info.pid, info.protocol
+        ),
+        Ok(Some(info)) => format!(
+            "A background daemon is running (PID {}, protocol {}) but this app is not attached. Use Start to attach new panes, or Reconnect after a crash.",
+            info.pid, info.protocol
+        ),
+        Ok(None) => {
             "Background sessions are not running; new panes use in-process sessions.".to_owned()
         }
+        Err(error) => format!(
+            "Background sessions are not running and the daemon could not be inspected: {error}"
+        ),
     }
 }
 

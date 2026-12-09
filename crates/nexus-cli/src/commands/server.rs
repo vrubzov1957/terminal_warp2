@@ -39,20 +39,198 @@ pub fn start(context: &Context) -> Result<i32> {
     Ok(0)
 }
 
-pub fn stop(context: &Context) -> Result<i32> {
-    let client = context.connect()?;
-    let status = client.status().ok();
-    client.kill_all()?;
+pub fn stop(context: &Context, if_idle: bool) -> Result<i32> {
+    let Some(info) = nexus_client::inspect_daemon(&context.endpoint)? else {
+        if context.json {
+            context.write_json(&json!({
+                "stopped": false,
+                "running": false,
+                "endpoint": context.endpoint,
+            }))?;
+        } else {
+            context.write_text("No Nexus daemon is running\n")?;
+        }
+        return Ok(0);
+    };
+    if if_idle && (info.alive_panes > 0 || info.clients > 0) {
+        if context.json {
+            context.write_json(&json!({
+                "stopped": false,
+                "running": true,
+                "idle": false,
+                "pid": info.pid,
+                "alive_panes": info.alive_panes,
+                "clients": info.clients,
+            }))?;
+        } else {
+            context.write_text(&format!(
+                "Nexus daemon is not idle ({} live pane(s), {} client(s)); left running\n",
+                info.alive_panes, info.clients
+            ))?;
+        }
+        // Rex treats a refused --if-idle as a command failure so scripts can react.
+        return Ok(1);
+    }
+    let stopped = nexus_client::stop_daemon(&context.endpoint)?;
     if context.json {
         context.write_json(&json!({
-            "stopped": true,
+            "stopped": stopped,
+            "running": false,
             "endpoint": context.endpoint,
-            "pid": status.as_ref().map(|status| status.pid),
+            "pid": info.pid,
+            "protocol": info.protocol,
+            "nexus_version": info.product_version,
         }))?;
     } else {
         context.write_text("Nexus daemon stopped; every pane it owned was terminated\n")?;
     }
     Ok(0)
+}
+
+/// Replace the local daemon with this build, even when an old daemon still owns panes. This is
+/// the explicit form of the GUI's "Restart Background Sessions"; it never touches a remote host.
+pub fn restart(context: &Context) -> Result<i32> {
+    if context.server.is_some() || context.endpoint.starts_with("ssh://") {
+        return Err(CliError::Usage(
+            "`nexus server restart` only manages the local daemon; use `nexus server update` for \
+             a remote helper or stop/start an explicit endpoint"
+                .to_owned(),
+        ));
+    }
+    let previous = nexus_client::inspect_local_daemon().ok().flatten();
+    let client = nexus_client::restart_global()?;
+    let status = client.status()?;
+    if context.json {
+        context.write_json(&json!({
+            "restarted": true,
+            "pid": status.pid,
+            "endpoint": status.socket,
+            "protocol": status.protocol,
+            "nexus_version": status.product_version,
+            "previous_pid": previous.as_ref().map(|info| info.pid),
+            "previous_protocol": previous.as_ref().map(|info| info.protocol),
+            "previous_alive_panes": previous.as_ref().map(|info| info.alive_panes),
+        }))?;
+    } else {
+        context.write_text(&format!(
+            "Nexus daemon restarted (PID {}). The previous daemon's panes ended; the app restores \
+             its layout on the next launch.\n",
+            status.pid
+        ))?;
+    }
+    Ok(0)
+}
+
+/// Check (and when idle, replace) the Linux helper on one host or every stored host.
+///
+/// This is the explicit form of the app's background updater. The comparison is the helper
+/// digest, so a local rebuild with an unchanged version string is still deployed. `--force`
+/// replaces the helper even when the remote daemon owns live panes.
+pub fn update(context: &Context, endpoint: Option<&str>, all: bool, force: bool) -> Result<i32> {
+    let policy = if force {
+        nexus_client::HelperUpdatePolicy::Force
+    } else {
+        nexus_client::HelperUpdatePolicy::IdleOnly
+    };
+    let mut targets: Vec<(String, String)> = Vec::new();
+    if all {
+        let store = RemoteHostStore::open_default().map_err(|error| {
+            CliError::Command(format!("cannot open the Nexus host inventory: {error}"))
+        })?;
+        for host in store.load().map_err(|error| {
+            CliError::Command(format!("cannot read the Nexus host inventory: {error}"))
+        })? {
+            if let Some(endpoint) = host.endpoint().map(str::to_owned) {
+                targets.push((host.label, endpoint));
+            }
+        }
+    } else {
+        let target = endpoint.ok_or_else(|| {
+            CliError::Usage(
+                "name a host, an ssh:// endpoint, or pass --all: `nexus server update HOST`"
+                    .to_owned(),
+            )
+        })?;
+        let resolved = if target.starts_with("ssh://") {
+            target.to_owned()
+        } else {
+            RemoteHostStore::open_default()
+                .ok()
+                .and_then(|store| store.resolve(target))
+                .unwrap_or_else(|| target.to_owned())
+        };
+        if !resolved.starts_with("ssh://") {
+            return Err(CliError::Usage(format!(
+                "{target:?} is not a remote ssh:// host; the local helper is the app itself and \
+                 is replaced by installing a new Nexus build"
+            )));
+        }
+        targets.push((target.to_owned(), resolved));
+    }
+    if targets.is_empty() {
+        context.write_text("No remote hosts to update.\n")?;
+        return Ok(0);
+    }
+
+    let mut rows = vec![vec![
+        "HOST".to_owned(),
+        "STATUS".to_owned(),
+        "VERSION".to_owned(),
+        "DETAIL".to_owned(),
+    ]];
+    let mut records = Vec::new();
+    let mut failed = false;
+    for (label, endpoint) in targets {
+        match nexus_client::update_remote_helper(&endpoint, policy) {
+            Ok(update) => {
+                records.push(json!({
+                    "label": label,
+                    "endpoint": endpoint,
+                    "updated": update.updated,
+                    "deferred": update.deferred,
+                    "up_to_date": update.up_to_date,
+                    "protocol": update.protocol,
+                    "version": update.version,
+                    "digest": update.digest,
+                    "previous_digest": update.previous_digest,
+                    "detail": update.detail,
+                }));
+                rows.push(vec![
+                    label,
+                    if update.updated {
+                        "updated".to_owned()
+                    } else if update.deferred {
+                        "deferred".to_owned()
+                    } else {
+                        "current".to_owned()
+                    },
+                    update.version.unwrap_or_default(),
+                    update.detail,
+                ]);
+            }
+            Err(error) => {
+                failed = true;
+                records.push(json!({
+                    "label": label,
+                    "endpoint": endpoint,
+                    "updated": false,
+                    "error": error.to_string(),
+                }));
+                rows.push(vec![
+                    label,
+                    "failed".to_owned(),
+                    String::new(),
+                    error.to_string(),
+                ]);
+            }
+        }
+    }
+    if context.json {
+        context.write_json(&json!({"hosts": records, "all_updated": !failed}))?;
+    } else {
+        crate::context::write_table(&rows);
+    }
+    Ok(i32::from(failed))
 }
 
 #[derive(Debug, Default)]

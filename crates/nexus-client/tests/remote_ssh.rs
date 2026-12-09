@@ -121,18 +121,14 @@ fn remote_pane_survives_detach_and_reattaches() {
     );
 
     let capture = client.capture_pane(&pane_key).expect("capture remote pane");
-    let text = capture
-        .viewport
-        .as_ref()
-        .map(|frame| {
-            frame
-                .lines
-                .iter()
-                .map(nexus_domain::StyledLine::plain_text)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let text = capture.viewport.as_ref().map_or_default(|frame| {
+        frame
+            .lines
+            .iter()
+            .map(nexus_domain::StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     assert!(text.contains("nexus-remote-ok"), "capture was {text:?}");
 
     let _ = second.io.handle.terminate();

@@ -133,8 +133,24 @@ enum ServerCommand {
     Start,
     /// Show daemon status.
     Status,
-    /// Stop the daemon and end every pane it owns.
-    Stop,
+    /// Stop the daemon and end every pane it owns. With --if-idle, leave a busy daemon alone.
+    Stop {
+        #[arg(long)]
+        if_idle: bool,
+    },
+    /// Replace the local daemon with this build, including an older protocol.
+    Restart,
+    /// Check or update the Linux helper on a remote host (background by default in the app).
+    Update {
+        /// Host label or ssh://[user@]host. Omit with --all.
+        endpoint: Option<String>,
+        /// Update every host in the inventory.
+        #[arg(long)]
+        all: bool,
+        /// Replace even when the remote daemon still owns live panes.
+        #[arg(long)]
+        force: bool,
+    },
     /// Install or update the helper on a remote Linux host over ssh.
     Install {
         /// Remote endpoint: ssh://[user@]host[:port].
@@ -264,7 +280,13 @@ fn run(context: &Context, command: Command) -> Result<i32> {
         Command::Server { command } => match command {
             ServerCommand::Start => commands::server::start(context),
             ServerCommand::Status => commands::status::run(context),
-            ServerCommand::Stop => commands::server::stop(context),
+            ServerCommand::Stop { if_idle } => commands::server::stop(context, if_idle),
+            ServerCommand::Restart => commands::server::restart(context),
+            ServerCommand::Update {
+                endpoint,
+                all,
+                force,
+            } => commands::server::update(context, endpoint.as_deref(), all, force),
             ServerCommand::Install {
                 endpoint,
                 label,

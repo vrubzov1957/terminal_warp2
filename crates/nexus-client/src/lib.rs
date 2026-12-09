@@ -7,17 +7,20 @@
 pub mod remote;
 
 pub use remote::{
-    HostCheck, ReconnectPolicy, RemoteError, RemoteHost, RemoteHostStore, SshEndpoint, check_hosts,
-    connect_endpoint, connect_remote, host_matches, looks_like_endpoint,
+    HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteHost,
+    RemoteHostStore, SshEndpoint, check_hosts, connect_endpoint, connect_remote,
+    find_remote_helper, host_matches, looks_like_endpoint, spawn_remote_helper_updater,
+    update_remote_helper,
 };
 
 use flume::{Receiver, Sender};
 use nexus_domain::{BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
 use nexus_ipc::{
-    ClientInfo, ClientMessage, ErrorCode, PaneAttached, PaneCapture, PaneCommand,
-    PaneCommandResult, PaneInfo, PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent,
-    ServerMessage, ServerStatus, SessionInfo, TerminalLaunchSettings, Welcome, paths::DaemonPaths,
-    paths::DaemonRecord, platform, read_server_message, write_client_message,
+    CONTROL_API_VERSION, ClientInfo, ClientMessage, ControlAction, ControlReply, ErrorCode,
+    PaneAttached, PaneCapture, PaneCommand, PaneCommandResult, PaneInfo, PaneMeta, PaneSpawnSpec,
+    Request, Response, ServerEvent, ServerMessage, ServerStatus, SessionInfo,
+    TerminalLaunchSettings, Welcome, paths::DaemonPaths, paths::DaemonRecord, platform,
+    read_server_message, write_client_message,
 };
 use nexus_session::{
     PaneSurface, RemoteResizeOps, RemoteSessionOps, RemoteSurfaceHandle, ResizeHandle,
@@ -57,6 +60,54 @@ pub enum BackendMode {
     Auto,
     /// Attach or spawn the background daemon.
     Daemon,
+}
+
+/// How aggressively an older daemon may be replaced while connecting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StalePolicy {
+    /// Never end a live pane automatically. The CLI and an explicit Start use this; a busy old
+    /// daemon gets an actionable error instead.
+    IdleOnly,
+    /// The GUI is starting and can restore the daemon-owned layout and archive, so an older
+    /// daemon is retired even when it still owns panes. This is the automatic update path.
+    ReplaceOutdated,
+}
+
+/// What a daemon at an endpoint looks like, even when it speaks an older terminal protocol.
+#[derive(Clone, Debug)]
+pub struct DaemonInspection {
+    pub endpoint: String,
+    pub protocol: u32,
+    pub required_protocol: u32,
+    pub product_version: String,
+    pub pid: u32,
+    pub panes: usize,
+    pub alive_panes: usize,
+    /// Connected data clients, excluding the short-lived inspection connection.
+    pub clients: usize,
+    pub idle_timeout_secs: u64,
+}
+
+impl DaemonInspection {
+    #[must_use]
+    pub fn is_compatible(&self) -> bool {
+        self.protocol == self.required_protocol
+    }
+
+    #[must_use]
+    pub fn is_newer(&self) -> bool {
+        self.protocol > self.required_protocol
+    }
+
+    /// An older protocol always needs replacement. A same-protocol daemon from an older semver
+    /// build is also stale: users expect an app update to run the new daemon binary, not only
+    /// when a protocol-breaking release happens.
+    #[must_use]
+    pub fn is_outdated(&self) -> bool {
+        self.protocol < self.required_protocol
+            || (self.protocol == self.required_protocol
+                && version_is_older(&self.product_version, nexus_ipc::paths::product_version()))
+    }
 }
 
 #[must_use]
@@ -101,7 +152,10 @@ pub fn initialize_global() -> Option<DaemonClient> {
         };
         DaemonClient::connect(&paths)
     } else {
-        DaemonClient::connect_or_spawn()
+        // App startup owns the automatic update path: an older local daemon is retired even when
+        // it still owns panes, because the GUI restores the layout/output and spawns fresh
+        // shells. The CLI stays conservative and uses `connect_or_spawn` (idle only).
+        DaemonClient::connect_or_spawn_for_app()
     };
     match result {
         Ok(client) => {
@@ -142,6 +196,7 @@ pub fn stop_global(kill_all: bool) -> Result<(), DaemonError> {
         *global_slot().lock() = None;
         if kill_all {
             wait_for_endpoint_close(&paths, Duration::from_secs(5));
+            paths.remove_record();
             remove_daemon_job(&paths);
         }
         result?;
@@ -150,25 +205,12 @@ pub fn stop_global(kill_all: bool) -> Result<(), DaemonError> {
     *global_slot().lock() = None;
     if kill_all {
         // The app may have fallen back to inproc while an older daemon kept running (for
-        // example after a protocol mismatch). Stop it through the socket, never by signalling a
-        // pid from a stale record: a reused pid would be another user's process.
-        if let Some(record) = paths.read_record() {
-            match DaemonClient::connect_to(&record.endpoint) {
-                Ok(client) => {
-                    let result = client.kill_all();
-                    client.close();
-                    wait_for_endpoint_close(&paths, Duration::from_secs(5));
-                    remove_daemon_job(&paths);
-                    result?;
-                }
-                Err(error) => {
-                    return Err(DaemonError::Unavailable(format!(
-                        "a daemon record exists (pid {}, protocol {}) but it cannot be reached: {error}. Quit that process manually before starting a new one",
-                        record.pid, record.protocol
-                    )));
-                }
-            }
-        }
+        // example after a protocol mismatch). `stop_daemon` uses the socket and the stable
+        // control/legacy handshake; it never signals a pid from a stale record.
+        stop_daemon(&paths.endpoint)?;
+        wait_for_endpoint_close(&paths, Duration::from_secs(5));
+        paths.remove_record();
+        remove_daemon_job(&paths);
     }
     Ok(())
 }
@@ -214,12 +256,449 @@ fn wait_for_endpoint_close(paths: &DaemonPaths, timeout: Duration) {
     }
 }
 
+/// Protocol versions whose `Hello`/`ServerStatus`/`Shutdown` wire shape is identical to the
+/// current one. A new app can therefore ask an old local daemon to flush and exit without a pid
+/// signal. Protocols newer than this use [`control_request`] instead.
+const LEGACY_MIN_PROTOCOL: u32 = 1;
+const LEGACY_MAX_PROTOCOL: u32 = 4;
+
+/// Compare dotted numeric versions. A missing component and a trailing zero are equal
+/// (`0.3` == `0.3.0`); a non-numeric suffix is ignored (`1.2.0-beta` == `1.2.0`).
+fn version_is_older(candidate: &str, reference: &str) -> bool {
+    fn parts(value: &str) -> Vec<u64> {
+        let mut parts: Vec<u64> = value
+            .split(|character: char| !character.is_ascii_digit())
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect();
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        parts
+    }
+    let candidate = parts(candidate);
+    let reference = parts(reference);
+    !candidate.is_empty() && !reference.is_empty() && candidate < reference
+}
+
+/// Read the peer protocol from the daemon's own rejection text:
+/// `protocol 4 is not supported; this daemon speaks 2`.
+fn parse_daemon_protocol(message: &str) -> Option<u32> {
+    let (_, tail) = message.rsplit_once("this daemon speaks ")?;
+    tail.split_whitespace().next()?.parse().ok()
+}
+
+fn is_not_running(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn normalize_local_endpoint(endpoint: &str) -> &str {
+    endpoint.strip_prefix("unix://").unwrap_or(endpoint)
+}
+
+fn newer_error(info: &DaemonInspection) -> DaemonError {
+    DaemonError::Newer {
+        pid: info.pid,
+        version: info.product_version.clone(),
+        daemon: info.protocol,
+        required: info.required_protocol,
+    }
+}
+
+fn outdated_error(info: &DaemonInspection) -> DaemonError {
+    DaemonError::Outdated {
+        pid: info.pid,
+        version: info.product_version.clone(),
+        daemon: info.protocol,
+        required: info.required_protocol,
+        alive_panes: info.alive_panes,
+        clients: info.clients,
+    }
+}
+
+/// Inspect a daemon without assuming that it speaks this build's protocol.
+///
+/// Order: the normal handshake, then the stable control API (which future builds keep), then the
+/// protocol-1..4 legacy handshake. Returns `None` when nothing is listening. Never attaches to a
+/// pane and never changes a pane.
+pub fn inspect_daemon(endpoint: &str) -> Result<Option<DaemonInspection>, DaemonError> {
+    let remote = endpoint.starts_with("ssh://");
+    match connect_endpoint(endpoint, "nexus-inspect") {
+        Ok(client) => {
+            let status = client.status().ok();
+            let info = DaemonInspection {
+                endpoint: endpoint.to_owned(),
+                protocol: status
+                    .as_ref()
+                    .map_or_else(|| client.protocol(), |status| status.protocol),
+                required_protocol: nexus_ipc::PROTOCOL_VERSION,
+                product_version: status.as_ref().map_or_else(
+                    || client.product_version().to_owned(),
+                    |status| status.product_version.clone(),
+                ),
+                pid: status
+                    .as_ref()
+                    .map_or_else(|| client.inner.welcome.pid, |status| status.pid),
+                panes: status.as_ref().map_or(0, |status| status.panes),
+                alive_panes: status.as_ref().map_or(0, |status| status.alive_panes),
+                clients: status
+                    .as_ref()
+                    .map_or(0, |status| status.clients.saturating_sub(1)),
+                idle_timeout_secs: status.as_ref().map_or(0, |status| status.idle_timeout_secs),
+            };
+            client.close();
+            Ok(Some(info))
+        }
+        Err(DaemonError::Incompatible { daemon, .. }) if !remote => {
+            inspect_incompatible(endpoint, daemon)
+        }
+        Err(DaemonError::Incompatible { daemon, .. }) => Err(DaemonError::Unavailable(format!(
+            "the remote daemon at {endpoint} speaks protocol {daemon}; this build requires {}. \
+             Reinstall its helper with `nexus server install {endpoint}`",
+            nexus_ipc::PROTOCOL_VERSION
+        ))),
+        Err(DaemonError::Io(error)) if is_not_running(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Inspect the default local daemon. Used by the Background Sessions status command when this
+/// window is running in-process because an older daemon still occupies the socket.
+pub fn inspect_local_daemon() -> Result<Option<DaemonInspection>, DaemonError> {
+    let paths = DaemonPaths::resolve()?;
+    inspect_daemon(&paths.endpoint)
+}
+
+fn inspect_incompatible(
+    endpoint: &str,
+    daemon_protocol: u32,
+) -> Result<Option<DaemonInspection>, DaemonError> {
+    let local = normalize_local_endpoint(endpoint);
+    if let Ok(reply) = control_request(local, ControlAction::Status) {
+        return Ok(Some(inspection_from_control(endpoint, reply)));
+    }
+    let recorded = recorded_daemon(endpoint);
+    let protocol = if daemon_protocol > 0 {
+        daemon_protocol
+    } else {
+        recorded.as_ref().map_or(0, |record| record.protocol)
+    };
+    let version = recorded
+        .as_ref()
+        .map_or_else(String::new, |record| record.product_version.clone());
+    if (LEGACY_MIN_PROTOCOL..=LEGACY_MAX_PROTOCOL).contains(&protocol) {
+        let mut legacy = LegacySession::connect(local, protocol)?;
+        let status = legacy.status()?;
+        legacy.close();
+        return Ok(Some(DaemonInspection {
+            endpoint: endpoint.to_owned(),
+            protocol: status.protocol,
+            required_protocol: nexus_ipc::PROTOCOL_VERSION,
+            product_version: status.product_version,
+            pid: status.pid,
+            panes: status.panes,
+            alive_panes: status.alive_panes,
+            clients: status.clients.saturating_sub(1),
+            idle_timeout_secs: status.idle_timeout_secs,
+        }));
+    }
+    Err(DaemonError::Unavailable(format!(
+        "the daemon at {endpoint} speaks protocol {protocol} (version {version}), which this \
+         build cannot inspect or stop safely. Quit it once, then start Nexus again"
+    )))
+}
+
+fn inspection_from_control(endpoint: &str, reply: ControlReply) -> DaemonInspection {
+    DaemonInspection {
+        endpoint: endpoint.to_owned(),
+        protocol: reply.protocol,
+        required_protocol: nexus_ipc::PROTOCOL_VERSION,
+        product_version: reply.product_version,
+        pid: reply.pid,
+        panes: reply.panes,
+        alive_panes: reply.alive_panes,
+        clients: reply.clients,
+        idle_timeout_secs: reply.idle_timeout_secs,
+    }
+}
+
+fn recorded_daemon(endpoint: &str) -> Option<DaemonRecord> {
+    let paths = DaemonPaths::resolve().ok()?;
+    if paths.endpoint == normalize_local_endpoint(endpoint) {
+        paths.read_record()
+    } else {
+        None
+    }
+}
+
+/// Send one request over the stable lifecycle API. This works before `Hello`, so it remains
+/// usable across a terminal-protocol bump that an older client cannot decode.
+pub fn control_daemon(endpoint: &str, action: ControlAction) -> Result<ControlReply, DaemonError> {
+    control_request(normalize_local_endpoint(endpoint), action)
+}
+
+fn control_request(endpoint: &str, action: ControlAction) -> Result<ControlReply, DaemonError> {
+    let mut stream = platform::connect(endpoint)?;
+    platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+    platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+    write_client_message(&mut stream, &ClientMessage::Control { action })
+        .map_err(|error| DaemonError::Unavailable(error.to_string()))?;
+    let reply = match read_server_message(&mut stream) {
+        Ok(Some(ServerMessage::Control(reply))) => reply,
+        Ok(Some(_)) => return Err(DaemonError::Unexpected),
+        Ok(None) => {
+            return Err(DaemonError::Unavailable(
+                "the daemon closed the control connection".to_owned(),
+            ));
+        }
+        Err(error) => return Err(DaemonError::Unavailable(error.to_string())),
+    };
+    if reply.control_api > CONTROL_API_VERSION {
+        debug!(
+            control_api = reply.control_api,
+            "daemon control API is newer; using the v1 status/shutdown subset"
+        );
+    }
+    Ok(reply)
+}
+
+/// Stop a daemon through the socket, using the stable control API or the legacy handshake when
+/// the process predates this build. Never signals a pid from a record: a reused pid would belong
+/// to another process. A daemon that is already gone is success (`Ok(false)`).
+pub fn stop_daemon(endpoint: &str) -> Result<bool, DaemonError> {
+    if endpoint.starts_with("ssh://") {
+        let client = connect_endpoint(endpoint, "nexus-stop")?;
+        let result = client.kill_all();
+        client.close();
+        result?;
+        return Ok(true);
+    }
+    let local = normalize_local_endpoint(endpoint);
+    match connect_endpoint(local, "nexus-stop") {
+        Ok(client) => {
+            let result = client.kill_all();
+            client.close();
+            result?;
+            Ok(true)
+        }
+        Err(DaemonError::Incompatible { daemon, .. }) => {
+            if let Ok(reply) = control_request(local, ControlAction::Shutdown) {
+                return Ok(reply.ok);
+            }
+            let protocol = if daemon > 0 {
+                daemon
+            } else {
+                recorded_daemon(endpoint).map_or(0, |record| record.protocol)
+            };
+            if (LEGACY_MIN_PROTOCOL..=LEGACY_MAX_PROTOCOL).contains(&protocol) {
+                let mut legacy = LegacySession::connect(local, protocol)?;
+                legacy.shutdown()?;
+                legacy.close();
+                Ok(true)
+            } else {
+                Err(DaemonError::Unavailable(format!(
+                    "the daemon speaks protocol {protocol}; this build cannot stop it safely. \
+                     Quit that process once, then start Nexus again"
+                )))
+            }
+        }
+        Err(DaemonError::Io(error)) if is_not_running(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn retire_outdated_daemon(
+    paths: &DaemonPaths,
+    info: &DaemonInspection,
+    policy: StalePolicy,
+) -> Result<(), DaemonError> {
+    if info.is_newer() {
+        return Err(newer_error(info));
+    }
+    if !info.is_outdated() {
+        return Ok(());
+    }
+    if policy == StalePolicy::IdleOnly {
+        // The daemon checks idleness and shuts down under one lock, so a client cannot attach
+        // between our inspection and the stop.
+        if let Ok(reply) = control_request(&paths.endpoint, ControlAction::ShutdownIfIdle) {
+            if !reply.ok {
+                return Err(outdated_error(info));
+            }
+            return finish_daemon_stop(paths);
+        }
+        if info.alive_panes > 0 || info.clients > 0 {
+            return Err(outdated_error(info));
+        }
+    }
+    match control_request(&paths.endpoint, ControlAction::Shutdown) {
+        Ok(reply) if reply.ok => {}
+        _ => {
+            let protocol = if info.protocol > 0 {
+                info.protocol
+            } else {
+                paths.read_record().map_or(0, |record| record.protocol)
+            };
+            if !(LEGACY_MIN_PROTOCOL..=LEGACY_MAX_PROTOCOL).contains(&protocol) {
+                return Err(DaemonError::Unavailable(format!(
+                    "the daemon speaks protocol {protocol}; this build cannot replace it safely. \
+                     Quit that process once, then start Nexus again"
+                )));
+            }
+            let mut legacy = LegacySession::connect(&paths.endpoint, protocol)?;
+            legacy.shutdown()?;
+            legacy.close();
+        }
+    }
+    finish_daemon_stop(paths)
+}
+
+fn finish_daemon_stop(paths: &DaemonPaths) -> Result<(), DaemonError> {
+    wait_for_endpoint_close(paths, Duration::from_secs(5));
+    if platform::connect(&paths.endpoint).is_ok() {
+        return Err(DaemonError::Unavailable(format!(
+            "the old daemon at {} did not stop; refusing to start a second listener",
+            paths.endpoint
+        )));
+    }
+    paths.remove_record();
+    remove_daemon_job(paths);
+    Ok(())
+}
+
+/// Blocking client for daemons that predate the stable control API. Only the handshake, status
+/// and shutdown are used; those three wire shapes are identical in protocols 1 through 4.
+struct LegacySession {
+    stream: platform::LocalStream,
+    next_id: u64,
+}
+
+impl LegacySession {
+    fn connect(endpoint: &str, protocol: u32) -> Result<Self, DaemonError> {
+        let mut stream = platform::connect(endpoint)?;
+        platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+        platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
+        write_client_message(
+            &mut stream,
+            &ClientMessage::Request {
+                id: 0,
+                request: Request::Hello {
+                    protocol,
+                    client: ClientInfo {
+                        name: "nexus-lifecycle".to_owned(),
+                        version: nexus_ipc::paths::product_version().to_owned(),
+                        platform: env::consts::OS.to_owned(),
+                        pid: std::process::id(),
+                    },
+                },
+            },
+        )
+        .map_err(|error| DaemonError::Unavailable(error.to_string()))?;
+        match read_server_message(&mut stream) {
+            Ok(Some(ServerMessage::Response {
+                response: Response::Welcome(_),
+                ..
+            })) => {}
+            Ok(Some(ServerMessage::Response {
+                response: Response::Error { code, message },
+                ..
+            })) => return Err(DaemonError::Protocol(format!("{code:?}: {message}"))),
+            Ok(_) => return Err(DaemonError::Protocol("expected Welcome".to_owned())),
+            Err(error) => return Err(DaemonError::Unavailable(error.to_string())),
+        }
+        platform::set_read_timeout(&stream, None)?;
+        platform::set_write_timeout(&stream, None)?;
+        Ok(Self { stream, next_id: 1 })
+    }
+
+    fn request(&mut self, request: Request) -> Result<Response, DaemonError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_client_message(&mut self.stream, &ClientMessage::Request { id, request })
+            .map_err(|error| DaemonError::Unavailable(error.to_string()))?;
+        loop {
+            match read_server_message(&mut self.stream) {
+                Ok(Some(ServerMessage::Response {
+                    id: response_id,
+                    response,
+                })) if response_id == id => {
+                    return Ok(response);
+                }
+                // A shutdown broadcasts `ServerShuttingDown` before the `Ok` reply.
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(DaemonError::Unavailable(
+                        "the daemon closed the connection".to_owned(),
+                    ));
+                }
+                Err(error) => return Err(DaemonError::Unavailable(error.to_string())),
+            }
+        }
+    }
+
+    fn status(&mut self) -> Result<ServerStatus, DaemonError> {
+        match self.request(Request::ServerStatus)? {
+            Response::ServerStatus(status) => Ok(status),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<(), DaemonError> {
+        match self.request(Request::Shutdown {
+            mode: nexus_ipc::ShutdownMode::KillAll,
+        })? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    fn close(self) {
+        let _ = platform::shutdown_stream(&self.stream);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("daemon I/O: {0}")]
     Io(#[from] io::Error),
     #[error("daemon protocol: {0}")]
     Protocol(String),
+    /// The daemon answered but speaks a different terminal protocol. Lifecycle control (status,
+    /// stop, replace) is still possible through the stable control API or the legacy handshake.
+    #[error("daemon speaks protocol {daemon} but this client requires {required}")]
+    Incompatible { required: u32, daemon: u32 },
+    /// A local daemon from an older build owns live state, so replacing it would end those panes.
+    #[error(
+        "the background daemon (PID {pid}, version {version}, protocol {daemon}) is older than \
+         this build (protocol {required}) and owns {alive_panes} live pane(s); restart background \
+         sessions to replace it (this ends those panes)"
+    )]
+    Outdated {
+        pid: u32,
+        version: String,
+        daemon: u32,
+        required: u32,
+        alive_panes: usize,
+        clients: usize,
+    },
+    /// Never downgrade a daemon that is newer than the running app or CLI.
+    #[error(
+        "the background daemon (PID {pid}, version {version}, protocol {daemon}) is newer than \
+         this build (protocol {required}); update Nexus Terminal instead of replacing it"
+    )]
+    Newer {
+        pid: u32,
+        version: String,
+        daemon: u32,
+        required: u32,
+    },
     #[error("daemon request timed out")]
     Timeout,
     #[error("daemon rejected the request ({code:?}): {message}")]
@@ -333,25 +812,68 @@ impl PaneSink {
 }
 
 impl DaemonClient {
+    /// Attach or spawn the local daemon, replacing an idle older one. A busy older daemon is
+    /// left alone and reported as [`DaemonError::Outdated`]; the GUI uses
+    /// [`Self::connect_or_spawn_for_app`] so an app update is automatic.
     pub fn connect_or_spawn() -> Result<Self, DaemonError> {
         let paths = DaemonPaths::resolve()?;
-        match Self::connect(&paths) {
-            Ok(client) => return Ok(client),
-            Err(DaemonError::Protocol(message)) => {
-                // A live daemon with a different protocol must not be killed or shadowed.
-                return Err(DaemonError::Unavailable(message));
+        Self::connect_or_spawn_at_with_policy(&paths, StalePolicy::IdleOnly)
+    }
+
+    /// GUI startup: an older daemon is retired even when it still owns panes, because the app
+    /// restores the daemon-owned layout and archive and reattaches fresh shells. A newer daemon
+    /// is never downgraded.
+    pub fn connect_or_spawn_for_app() -> Result<Self, DaemonError> {
+        let paths = DaemonPaths::resolve()?;
+        Self::connect_or_spawn_at_with_policy(&paths, StalePolicy::ReplaceOutdated)
+    }
+
+    /// Attach or spawn using explicit paths. Integration tests and embedders that already
+    /// resolved [`DaemonPaths`] use this; the GUI and CLI use [`Self::connect_or_spawn`].
+    pub fn connect_or_spawn_at(paths: &DaemonPaths) -> Result<Self, DaemonError> {
+        Self::connect_or_spawn_at_with_policy(paths, StalePolicy::IdleOnly)
+    }
+
+    fn connect_or_spawn_at_with_policy(
+        paths: &DaemonPaths,
+        policy: StalePolicy,
+    ) -> Result<Self, DaemonError> {
+        match inspect_daemon(&paths.endpoint)? {
+            Some(info) if info.is_newer() => return Err(newer_error(&info)),
+            Some(info) if info.is_outdated() => {
+                retire_outdated_daemon(paths, &info, policy)?;
             }
-            Err(error) => {
-                debug!(%error, endpoint = %paths.endpoint, "no live daemon; starting one");
+            Some(_) => {
+                // Same build (or same protocol with a newer version): attach, unless it vanished
+                // between the inspection and this connection. A vanished daemon falls through to
+                // the spawn path below.
+                match Self::connect(paths) {
+                    Ok(client) => return Ok(client),
+                    Err(DaemonError::Incompatible { daemon, .. }) => {
+                        debug!(
+                            daemon,
+                            "daemon changed protocol during attach; inspecting again"
+                        );
+                    }
+                    Err(error) => {
+                        debug!(%error, endpoint = %paths.endpoint, "inspection raced; starting one");
+                    }
+                }
             }
+            None => {}
         }
-        spawn_daemon(&paths)?;
+        spawn_daemon(paths)?;
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         loop {
-            match Self::connect(&paths) {
+            match Self::connect(paths) {
                 Ok(client) => return Ok(client),
-                Err(DaemonError::Protocol(message)) => {
-                    return Err(DaemonError::Unavailable(message));
+                Err(DaemonError::Incompatible { daemon, .. }) => {
+                    return Err(DaemonError::Unavailable(format!(
+                        "a daemon that speaks protocol {daemon} is still listening at {}; it did \
+                         not stop and the new daemon could not bind. Run `nexus server restart` \
+                         to replace it explicitly",
+                        paths.endpoint
+                    )));
                 }
                 Err(error) => {
                     if Instant::now() >= deadline {
@@ -416,6 +938,14 @@ impl DaemonClient {
                 response: Response::Error { code, message },
                 ..
             })) => {
+                if code == ErrorCode::Protocol
+                    && let Some(daemon) = parse_daemon_protocol(&message)
+                {
+                    return Err(DaemonError::Incompatible {
+                        required: nexus_ipc::PROTOCOL_VERSION,
+                        daemon,
+                    });
+                }
                 return Err(DaemonError::Protocol(format!("{code:?}: {message}")));
             }
             Ok(_) => return Err(DaemonError::Protocol("expected Welcome".to_owned())),
@@ -469,6 +999,11 @@ impl DaemonClient {
     #[must_use]
     pub fn product_version(&self) -> &str {
         &self.inner.welcome.product_version
+    }
+
+    #[must_use]
+    pub fn protocol(&self) -> u32 {
+        self.inner.welcome.protocol
     }
 
     /// Read the daemon-owned workspace layout. Never attaches, resizes or focuses a pane.
@@ -992,6 +1527,9 @@ fn spawn_reader_thread(
                         let _ = events_tx.try_send(event.clone());
                         dispatch_event(&sinks, event);
                     }
+                    // Control replies only belong to a control-only connection; ignore one on
+                    // a data connection instead of confusing it with a pane response.
+                    Ok(Some(ServerMessage::Control(_))) => {}
                     Ok(None) => break,
                     Err(error) => {
                         warn!(%error, "nexus-daemon client read failed");
@@ -1323,9 +1861,14 @@ fn daemon_binary() -> Option<PathBuf> {
     if let Ok(current) = env::current_exe()
         && let Some(parent) = current.parent()
     {
-        let candidate = parent.join(exe_name("nexus-daemon"));
-        if candidate.is_file() {
-            return Some(candidate);
+        // A packaged app has the daemon next to its executable. Integration-test binaries live
+        // below `target/debug/deps` or `target/debug/build/...`, so walk a few ancestors before
+        // falling back to `PATH`.
+        for directory in parent.ancestors().take(5) {
+            let candidate = directory.join(exe_name("nexus-daemon"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     let path = env::var_os("PATH")?;
@@ -1350,6 +1893,47 @@ pub fn write_daemon_record(paths: &DaemonPaths, record: &DaemonRecord) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_protocol_is_read_from_the_rejection_message() {
+        assert_eq!(
+            parse_daemon_protocol("Protocol: protocol 4 is not supported; this daemon speaks 2"),
+            Some(2)
+        );
+        assert_eq!(parse_daemon_protocol("some other failure"), None);
+    }
+
+    #[test]
+    fn semver_comparison_ignores_missing_or_trailing_zero_parts() {
+        assert!(version_is_older("0.2.9", "0.3.0"));
+        assert!(version_is_older("0.2", "0.2.1"));
+        assert!(!version_is_older("0.3", "0.3.0"));
+        assert!(!version_is_older("0.3.0", "0.3"));
+        assert!(!version_is_older("not a version", "0.3.0"));
+    }
+
+    #[test]
+    fn inspection_marks_an_older_protocol_outdated_and_a_newer_one_not_downgradable() {
+        let mut info = DaemonInspection {
+            endpoint: "/tmp/x".to_owned(),
+            protocol: 3,
+            required_protocol: 4,
+            product_version: "0.3.0".to_owned(),
+            pid: 1,
+            panes: 1,
+            alive_panes: 1,
+            clients: 0,
+            idle_timeout_secs: 15,
+        };
+        assert!(info.is_outdated());
+        assert!(!info.is_newer());
+        info.protocol = 5;
+        assert!(!info.is_outdated());
+        assert!(info.is_newer());
+        info.protocol = 4;
+        info.product_version = "0.2.1".to_owned();
+        assert!(info.is_outdated());
+    }
 
     #[test]
     fn backend_mode_honours_the_environment() {

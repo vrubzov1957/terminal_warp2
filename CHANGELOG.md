@@ -7,6 +7,27 @@
 - **One-off local migration.** `scripts/migrate-terminal-colors` backs up both stores, rewrites `open-sessions.json` color objects, decodes/re-encodes every v1 SQLite chunk, recomputes the CRC and updates the encoding. It supports `--dry-run`; deleting the archive is an acceptable alternative when history is disposable. It never runs automatically.
 - **Deferred:** the extended 256-color theme palette, Rex contrast correction, and protocol-4 helper verification on remote test hosts.
 
+# Iteration 156C — daemon, helper and GUI/CLI lifecycle update
+
+- **An app update no longer gets stuck behind an old daemon.** A new build can inspect, stop and
+  replace a daemon from any protocol 1–4 over the socket. It never signals a PID from a record and
+  never spawns a second listener while the old endpoint is still open. ADR-0055.
+- **Stable lifecycle control.** `ClientMessage::Control { action }` / `ServerMessage::Control`
+  (`Status`, `Shutdown`, `ShutdownIfIdle`) run before `Hello` and are not gated by
+  `PROTOCOL_VERSION`; `CONTROL_API_VERSION = 1`. Future protocol bumps must keep this channel.
+- **Two replacement policies.** GUI startup retires an outdated daemon even with live panes and
+  restores the layout/archive; the CLI and explicit Start use idle-only and return `Outdated`
+  instead of ending shells. Same-protocol older versions are replaced too.
+- **Idle semantics.** `nexus-daemon --exit-empty` stops as soon as no pane and no client remain;
+  `--idle-timeout N` keeps the grace period and `0` still means never for the remote service.
+- **Remote helper auto-update.** The app compares the SHA-256 of its bundled Linux helper with the
+  remote `~/.local/bin/nexus-daemon`, uploads atomically when different and restarts the user
+  service only when the remote daemon is idle. A background updater retries every five minutes;
+  `nexus server update HOST|--all [--force]` is the explicit form.
+- **CLI/GUI switch.** `nexus server status` now reports an old daemon's real protocol and occupancy,
+  `nexus server restart` replaces the local daemon, `server stop --if-idle` leaves a busy daemon
+  alone, and Background Sessions Status explains an outdated daemon and points to Restart.
+
 # Iteration 156C-1 — daemon-owned layout foundation
 
 - **A lean layout model, not the GUI topology.** `nexus_domain::layout::WorkspaceLayout` stores

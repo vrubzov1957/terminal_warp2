@@ -12,10 +12,11 @@
 use crate::{DaemonClient, DaemonError};
 use nexus_ipc::platform;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -24,7 +25,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 /// Handshake and path discovery both go through the user's ssh process. A dead link must fail
 /// with an actionable message instead of hanging a CLI or a GUI task forever.
@@ -300,6 +301,8 @@ pub enum RemoteError {
          install ~/.local/bin/nexus-daemon on that host"
     )]
     HelperMissing(String),
+    #[error("no Linux helper is available for {0}; build one for that architecture")]
+    HelperForArch(String),
     #[error("ssh to {target} failed: {detail}")]
     Ssh { target: String, detail: String },
     #[error("the SSH tunnel to {target} did not become ready within {}s", TUNNEL_READY_TIMEOUT.as_secs())]
@@ -607,6 +610,432 @@ pub struct HostCheck {
     pub detail: String,
 }
 
+/// How the background helper updater treats a remote daemon that still owns sessions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HelperUpdatePolicy {
+    /// Replace the helper only when the remote daemon has no live pane and no other client.
+    IdleOnly,
+    /// Replace even when panes are live. Only an explicit `nexus server update --force` uses it.
+    Force,
+}
+
+/// Outcome of one remote helper check/update. The daemon is identified by protocol and version;
+/// the helper by its SHA-256 because a local rebuild often keeps the same version string.
+#[derive(Clone, Debug, Serialize)]
+pub struct HelperUpdate {
+    pub endpoint: String,
+    pub arch: String,
+    pub updated: bool,
+    pub deferred: bool,
+    pub up_to_date: bool,
+    pub previous_digest: Option<String>,
+    pub digest: String,
+    pub protocol: Option<u32>,
+    pub version: Option<String>,
+    pub detail: String,
+}
+
+const REMOTE_HELPER: &str = "$HOME/.local/bin/nexus-daemon";
+const REMOTE_HELPER_NEW: &str = "$HOME/.local/bin/nexus-daemon.new";
+const REMOTE_HELPER_UNIT: &str = "nexus-daemon.service";
+
+/// Check one remote host and replace its helper when this build's Linux binary differs.
+///
+/// The upload is atomic (`cat > .new`, `chmod`, `mv`) and the service restarts only when the
+/// remote daemon is idle or the caller forced it. The digest decides the update, so a rebuilt
+/// helper with the same version string is still deployed.
+pub fn update_remote_helper(
+    endpoint: &str,
+    policy: HelperUpdatePolicy,
+) -> Result<HelperUpdate, RemoteError> {
+    let ssh = SshEndpoint::parse(endpoint)?;
+    let arch = remote_arch(&ssh)?;
+    let helper = find_remote_helper(&arch)?;
+    let local_digest = sha256_file(&helper)?;
+    let remote_digest = remote_helper_digest(&ssh)?;
+    let inspection = remote_daemon_inspection(&ssh);
+    let protocol = inspection
+        .as_ref()
+        .ok()
+        .and_then(|info| info.as_ref())
+        .map(|info| info.protocol);
+    let version = inspection
+        .as_ref()
+        .ok()
+        .and_then(|info| info.as_ref())
+        .map(|info| info.product_version.clone());
+    // A stopped daemon is not a reason to re-upload an identical helper. Only a *reported*
+    // protocol mismatch makes the installed helper stale.
+    let protocol_matches = match &inspection {
+        Ok(Some(info)) => info.protocol == nexus_ipc::PROTOCOL_VERSION,
+        _ => true,
+    };
+    let up_to_date = remote_digest.as_deref() == Some(local_digest.as_str()) && protocol_matches;
+    if up_to_date {
+        return Ok(HelperUpdate {
+            endpoint: endpoint.to_owned(),
+            arch,
+            updated: false,
+            deferred: false,
+            up_to_date: true,
+            previous_digest: remote_digest,
+            digest: local_digest,
+            protocol,
+            version,
+            detail: "helper already matches this build".to_owned(),
+        });
+    }
+
+    if policy == HelperUpdatePolicy::IdleOnly {
+        match &inspection {
+            Ok(Some(info)) if info.alive_panes > 0 || info.clients > 0 => {
+                return Ok(HelperUpdate {
+                    endpoint: endpoint.to_owned(),
+                    arch,
+                    updated: false,
+                    deferred: true,
+                    up_to_date: false,
+                    previous_digest: remote_digest,
+                    digest: local_digest,
+                    protocol,
+                    version,
+                    detail: format!(
+                        "update deferred: {} live pane(s), {} client(s) on the remote daemon",
+                        info.alive_panes, info.clients
+                    ),
+                });
+            }
+            // A missing helper has no sessions to protect; install it. Any other inspection
+            // failure means we cannot prove the daemon is idle, so do not replace it silently.
+            Err(RemoteError::HelperMissing(_)) => {}
+            Err(error) => {
+                return Ok(HelperUpdate {
+                    endpoint: endpoint.to_owned(),
+                    arch,
+                    updated: false,
+                    deferred: true,
+                    up_to_date: false,
+                    previous_digest: remote_digest,
+                    digest: local_digest,
+                    protocol,
+                    version,
+                    detail: format!(
+                        "update deferred: the remote daemon could not be inspected: {error}"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    upload_remote_helper(&ssh, &helper)?;
+    restart_remote_service(&ssh)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_detail: Option<String>;
+    loop {
+        match remote_daemon_inspection(&ssh) {
+            Ok(Some(info)) if info.protocol == nexus_ipc::PROTOCOL_VERSION => {
+                return Ok(HelperUpdate {
+                    endpoint: endpoint.to_owned(),
+                    arch,
+                    updated: true,
+                    deferred: false,
+                    up_to_date: true,
+                    previous_digest: remote_digest,
+                    digest: local_digest,
+                    protocol: Some(info.protocol),
+                    version: Some(info.product_version),
+                    detail: "helper updated and verified".to_owned(),
+                });
+            }
+            Ok(info) => {
+                last_detail = Some(info.map_or_else(
+                    || "daemon is not listening after restart".to_owned(),
+                    |info| {
+                        format!(
+                            "daemon still reports protocol {} after restart",
+                            info.protocol
+                        )
+                    },
+                ));
+            }
+            Err(error) => last_detail = Some(error.to_string()),
+        }
+        if Instant::now() >= deadline {
+            return Err(RemoteError::Ssh {
+                target: ssh.destination.clone(),
+                detail: format!(
+                    "helper was uploaded but the new daemon did not answer: {}. Check \
+                     `systemctl --user status {REMOTE_HELPER_UNIT}` on the host",
+                    last_detail.unwrap_or_else(|| "no answer".to_owned())
+                ),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn remote_arch(ssh: &SshEndpoint) -> Result<String, RemoteError> {
+    let output = run_ssh(ssh, "uname -sm")?;
+    let line = String::from_utf8_lossy(&output);
+    match line.trim() {
+        "Linux x86_64" => Ok("x86_64".to_owned()),
+        "Linux aarch64" | "Linux arm64" => Ok("aarch64".to_owned()),
+        other => Err(RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: format!(
+                "remote host reports {other:?}; Nexus ships Linux x86_64 and aarch64 helpers"
+            ),
+        }),
+    }
+}
+
+/// Find the Linux helper that matches the app bundle. This intentionally checks the installed
+/// app's `Resources/linux/<arch>` first; a debug tree falls back to the build directories.
+pub fn find_remote_helper(arch: &str) -> Result<PathBuf, RemoteError> {
+    let mut candidates = Vec::new();
+    if let Ok(path) =
+        std::env::var("NEXUS_DAEMON_BINARY").or_else(|_| std::env::var("NEXUS_DAEMON_BIN"))
+    {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            candidates.push(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(directory) = exe.parent()
+    {
+        if let Some(contents) = directory.parent() {
+            candidates.push(
+                contents
+                    .join("Resources/linux")
+                    .join(arch)
+                    .join("nexus-daemon"),
+            );
+        }
+        candidates.push(directory.join("nexus-daemon"));
+    }
+    if let Ok(current) = std::env::current_dir() {
+        candidates.push(
+            current
+                .join("target")
+                .join(format!("{arch}-unknown-linux-musl"))
+                .join("release/nexus-daemon"),
+        );
+        candidates.push(
+            current
+                .join("dist/linux-helper")
+                .join(arch)
+                .join("nexus-daemon"),
+        );
+        candidates.push(current.join("target/release/nexus-daemon"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() && is_linux_elf(&candidate, arch) {
+            return Ok(candidate);
+        }
+    }
+    Err(RemoteError::HelperForArch(format!(
+        "Linux {arch}; build one with `cargo zigbuild --release -p nexus-daemon \
+         --target {arch}-unknown-linux-musl`"
+    )))
+}
+
+fn is_linux_elf(path: &Path, arch: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 20 || &bytes[..4] != b"\x7fELF" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    match arch {
+        "x86_64" => machine == 0x3e,
+        "aarch64" => machine == 0xb7,
+        _ => false,
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String, RemoteError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn remote_helper_digest(ssh: &SshEndpoint) -> Result<Option<String>, RemoteError> {
+    let script = format!(
+        "f={REMOTE_HELPER}; if [ ! -x \"$f\" ]; then echo missing; \
+         elif command -v sha256sum >/dev/null 2>&1; then sha256sum \"$f\"; \
+         else shasum -a 256 \"$f\"; fi"
+    );
+    let output = run_ssh(ssh, &script)?;
+    let text = String::from_utf8_lossy(&output);
+    let line = text.trim();
+    if line == "missing" || line.is_empty() {
+        return Ok(None);
+    }
+    let digest = line.split_whitespace().next().unwrap_or_default();
+    if digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        Ok(Some(digest.to_ascii_lowercase()))
+    } else {
+        Err(RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: format!("could not parse the remote helper digest from {line:?}"),
+        })
+    }
+}
+
+fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteError> {
+    let file = fs::File::open(helper)?;
+    let script = format!(
+        "mkdir -p \"$HOME/.local/bin\" && cat > {REMOTE_HELPER_NEW} && \
+         chmod 755 {REMOTE_HELPER_NEW} && mv {REMOTE_HELPER_NEW} {REMOTE_HELPER}"
+    );
+    let mut command = ssh_command(ssh);
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg(&ssh.destination)
+        .arg(script)
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().map_err(|error| RemoteError::Ssh {
+        target: ssh.destination.clone(),
+        detail: error.to_string(),
+    })?;
+    if !output.status.success() {
+        return Err(RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: format!(
+                "upload failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn restart_remote_service(ssh: &SshEndpoint) -> Result<(), RemoteError> {
+    let script = format!(
+        "systemctl --user restart {REMOTE_HELPER_UNIT} 2>/dev/null || \
+         systemctl --user start {REMOTE_HELPER_UNIT}"
+    );
+    let output = run_ssh(ssh, &script).map_err(|error| RemoteError::Ssh {
+        target: ssh.destination.clone(),
+        detail: format!(
+            "{error}; the helper was replaced but its user service could not restart. Run \
+             `nexus server install {endpoint}` to recreate the unit",
+            endpoint = ssh.display()
+        ),
+    })?;
+    let _ = output;
+    Ok(())
+}
+
+fn remote_daemon_inspection(
+    ssh: &SshEndpoint,
+) -> Result<Option<crate::DaemonInspection>, RemoteError> {
+    let tunnel = SshTunnel::open(&ssh.display())?;
+    let local = tunnel.local_socket.clone();
+    let result = crate::inspect_daemon(&local);
+    drop(tunnel);
+    result.map_err(|error| RemoteError::Ssh {
+        target: ssh.destination.clone(),
+        detail: error.to_string(),
+    })
+}
+
+fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Vec<u8>, RemoteError> {
+    let output = ssh_command(ssh)
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg(&ssh.destination)
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: error.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: format!(
+                "remote command failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// Start the background helper updater used by the app. It waits for startup, then checks every
+/// stored host and retries every five minutes. A daemon with live panes is left alone until it
+/// becomes idle; the next cycle updates it. Set `NEXUS_DISABLE_HELPER_UPDATER=1` to opt out.
+pub fn spawn_remote_helper_updater() {
+    if std::env::var("NEXUS_DISABLE_HELPER_UPDATER").as_deref() == Ok("1") {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("nexus-helper-updater".to_owned())
+        .spawn(|| {
+            // Do not compete with window creation, the first daemon attach or an ssh session.
+            std::thread::sleep(Duration::from_secs(20));
+            loop {
+                match RemoteHostStore::open_default().and_then(|store| store.load()) {
+                    Ok(hosts) => {
+                        for host in hosts {
+                            let Some(endpoint) = host.endpoint() else {
+                                continue;
+                            };
+                            match update_remote_helper(endpoint, HelperUpdatePolicy::IdleOnly) {
+                                Ok(update) if update.updated => info!(
+                                    host = %host.label,
+                                    endpoint = %endpoint,
+                                    protocol = ?update.protocol,
+                                    "updated the remote Nexus helper"
+                                ),
+                                Ok(update) if update.deferred => debug!(
+                                    host = %host.label,
+                                    detail = %update.detail,
+                                    "remote helper update deferred"
+                                ),
+                                Ok(_) => {}
+                                Err(error) => warn!(
+                                    host = %host.label,
+                                    endpoint = %endpoint,
+                                    %error,
+                                    "remote helper update failed; the existing helper is untouched"
+                                ),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        debug!(%error, "remote helper updater cannot read the host inventory");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(300));
+            }
+        });
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -649,6 +1078,14 @@ mod tests {
         assert!(matches!(
             SshEndpoint::parse("https://build.example"),
             Err(RemoteError::UnsupportedTransport(_))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_architecture_has_no_helper_binary() {
+        assert!(matches!(
+            find_remote_helper("mips"),
+            Err(RemoteError::HelperForArch(_))
         ));
     }
 

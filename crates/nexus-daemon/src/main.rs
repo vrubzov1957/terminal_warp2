@@ -12,9 +12,10 @@ use nexus_domain::{
     SessionStatus, TerminalDimensions,
 };
 use nexus_ipc::{
-    ClientMessage, ErrorCode, PaneAttached, PaneCapture, PaneCommand, PaneCommandResult, PaneEvent,
-    PaneInfo, PaneMeta, PaneSpawnSpec, Request, Response, ServerEvent, ServerMessage, ServerStatus,
-    SessionInfo, ShutdownMode, TerminalLaunchSettings, Welcome,
+    CONTROL_API_VERSION, ClientMessage, ControlAction, ControlReply, ErrorCode, PaneAttached,
+    PaneCapture, PaneCommand, PaneCommandResult, PaneEvent, PaneInfo, PaneMeta, PaneSpawnSpec,
+    Request, Response, ServerEvent, ServerMessage, ServerStatus, SessionInfo, ShutdownMode,
+    TerminalLaunchSettings, Welcome,
     paths::{DaemonPaths, DaemonRecord, now_unix_ms, product_version},
     platform, read_client_message, write_server_message,
 };
@@ -36,7 +37,19 @@ use tracing::{debug, info, warn};
 
 mod layout;
 
-const PROTOCOL: u32 = nexus_ipc::PROTOCOL_VERSION;
+/// The daemon's terminal protocol. A debug-only override lets the lifecycle tests run a real
+/// daemon that speaks an older protocol, so replacement is exercised end to end without keeping
+/// an old binary around.
+fn daemon_protocol() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var("NEXUS_DAEMON_PROTOCOL_OVERRIDE")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        return value;
+    }
+    nexus_ipc::PROTOCOL_VERSION
+}
 
 struct PaneHost {
     key: String,
@@ -208,6 +221,7 @@ struct DaemonState {
     paths: DaemonPaths,
     started_unix_ms: i64,
     idle_timeout: Duration,
+    exit_empty: bool,
     config: AppConfig,
     panes: RwLock<HashMap<String, Arc<PaneHost>>>,
     clients: RwLock<HashMap<u64, Arc<ClientConn>>>,
@@ -257,7 +271,7 @@ impl DaemonState {
         ServerStatus {
             pid: std::process::id(),
             socket: self.paths.endpoint.clone(),
-            protocol: PROTOCOL,
+            protocol: daemon_protocol(),
             product_version: product_version().to_owned(),
             started_at_unix_ms: self.started_unix_ms,
             panes: panes.len(),
@@ -427,6 +441,7 @@ fn main() {
         return;
     }
     let mut idle_timeout = Duration::from_secs(15);
+    let mut exit_empty = false;
     let mut data_dir: Option<std::path::PathBuf> = None;
     let mut socket_override: Option<String> = None;
     let mut log_file: Option<std::path::PathBuf> = None;
@@ -461,6 +476,10 @@ fn main() {
                     idle_timeout = Duration::from_secs(seconds);
                 }
             }
+            // Rex calls this `--exit-empty`: stop as soon as no pane and no client remain,
+            // without the grace period that `--idle-timeout` measures. `--idle-timeout 0` still
+            // means "never stop" for an always-on remote service.
+            "--exit-empty" => exit_empty = true,
             "--print-endpoint" => print_endpoint = true,
             "--print-endpoint-file" => {
                 index += 1;
@@ -471,7 +490,7 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "nexus-daemon [run] [--data-dir PATH] [--socket PATH] [--log-file PATH] \
-                     [--idle-timeout SECONDS] [--print-endpoint] \
+                     [--idle-timeout SECONDS] [--exit-empty] [--print-endpoint] \
                      [--print-endpoint-file PATH]"
                 );
                 return;
@@ -527,13 +546,17 @@ fn main() {
             log_file.display()
         );
     }
-    if let Err(error) = run(&paths, idle_timeout) {
+    if let Err(error) = run(&paths, idle_timeout, exit_empty) {
         eprintln!("nexus-daemon: {error}");
         std::process::exit(1);
     }
 }
 
-fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    paths: &DaemonPaths,
+    idle_timeout: Duration,
+    exit_empty: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let paths = paths.clone();
     let config = AppConfig::load_or_default().unwrap_or_else(|error| {
         eprintln!("nexus-daemon: using default configuration: {error}");
@@ -579,6 +602,7 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
         paths: paths.clone(),
         started_unix_ms,
         idle_timeout,
+        exit_empty,
         config,
         panes: RwLock::new(HashMap::new()),
         clients: RwLock::new(HashMap::new()),
@@ -589,7 +613,7 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
     paths.write_record(&DaemonRecord {
         pid: std::process::id(),
         endpoint: paths.endpoint.clone(),
-        protocol: PROTOCOL,
+        protocol: daemon_protocol(),
         product_version: product_version().to_owned(),
         started_at_unix_ms: started_unix_ms,
     })?;
@@ -620,11 +644,17 @@ fn run(paths: &DaemonPaths, idle_timeout: Duration) -> Result<(), Box<dyn std::e
             .read()
             .values()
             .any(|pane| pane.alive.load(Ordering::Acquire));
-        if no_clients && no_alive && state.idle_timeout > Duration::ZERO {
-            let since = idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= state.idle_timeout {
-                info!("idle timeout reached; stopping nexus-daemon");
+        if no_clients && no_alive {
+            if state.exit_empty {
+                info!("no panes or clients remain; stopping nexus-daemon");
                 break;
+            }
+            if state.idle_timeout > Duration::ZERO {
+                let since = idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= state.idle_timeout {
+                    info!("idle timeout reached; stopping nexus-daemon");
+                    break;
+                }
             }
         } else {
             idle_since = None;
@@ -664,6 +694,46 @@ fn remove_stale_endpoint(paths: &DaemonPaths) -> io::Result<()> {
     Ok(())
 }
 
+/// Answer one version-independent lifecycle request. This is the only path a new build may use
+/// against a daemon whose terminal protocol it does not understand; keep it small and stable.
+fn handle_control(state: &DaemonState, stream: &mut platform::LocalStream, action: ControlAction) {
+    let status = state.server_status();
+    let (ok, message) = match action {
+        ControlAction::Status => (true, String::new()),
+        ControlAction::Shutdown => {
+            state.shutdown("control shutdown");
+            (true, String::new())
+        }
+        ControlAction::ShutdownIfIdle => {
+            if status.clients == 0 && status.alive_panes == 0 {
+                state.shutdown("control idle shutdown");
+                (true, String::new())
+            } else {
+                (
+                    false,
+                    format!(
+                        "daemon is not idle ({} live pane(s), {} client(s))",
+                        status.alive_panes, status.clients
+                    ),
+                )
+            }
+        }
+    };
+    let reply = ControlReply {
+        ok,
+        control_api: CONTROL_API_VERSION,
+        protocol: daemon_protocol(),
+        product_version: product_version().to_owned(),
+        pid: std::process::id(),
+        panes: status.panes,
+        alive_panes: status.alive_panes,
+        clients: status.clients,
+        idle_timeout_secs: status.idle_timeout_secs,
+        message,
+    };
+    let _ = write_server_message(stream, &ServerMessage::Control(reply));
+}
+
 #[allow(clippy::needless_pass_by_value)] // Thread entry point owns its state handle.
 fn handle_client(
     state: Arc<DaemonState>,
@@ -674,6 +744,20 @@ fn handle_client(
     let hello = read_client_message(&mut stream);
     let _ = platform::set_read_timeout(&stream, None);
     let hello = match hello {
+        Ok(Some(ClientMessage::Control { action })) => {
+            // The control API deliberately runs before `Hello`, so a new app can retire a daemon
+            // whose terminal protocol it cannot speak. It is still gated by the same-uid socket
+            // policy; a cross-uid caller must not be able to stop another user's shells.
+            #[cfg(unix)]
+            if let (Some(uid), Some(peer)) = (peer_uid, current_uid())
+                && uid != peer
+            {
+                warn!(%uid, %peer, "rejecting a control client from another uid");
+                return;
+            }
+            handle_control(&state, &mut stream, action);
+            return;
+        }
         Ok(Some(ClientMessage::Request {
             id,
             request: Request::Hello { protocol, client },
@@ -697,7 +781,7 @@ fn handle_client(
         }
     };
     let (hello_id, protocol, client_info) = hello;
-    if protocol != PROTOCOL {
+    if protocol != daemon_protocol() {
         let _ = write_server_message(
             &mut stream,
             &ServerMessage::Response {
@@ -705,7 +789,8 @@ fn handle_client(
                 response: Response::Error {
                     code: ErrorCode::Protocol,
                     message: format!(
-                        "protocol {protocol} is not supported; this daemon speaks {PROTOCOL}"
+                        "protocol {protocol} is not supported; this daemon speaks {}",
+                        daemon_protocol()
                     ),
                 },
             },
@@ -752,7 +837,7 @@ fn handle_client(
     let _ = tx.send(ServerMessage::Response {
         id: hello_id,
         response: Response::Welcome(Welcome {
-            protocol: PROTOCOL,
+            protocol: daemon_protocol(),
             product_version: product_version().to_owned(),
             pid: std::process::id(),
             socket: state.paths.endpoint.clone(),
@@ -810,6 +895,10 @@ fn dispatch_client_message(
         ClientMessage::Request { id, request } => {
             let response = handle_request(state, client, request);
             let _ = client.tx.send(ServerMessage::Response { id, response });
+        }
+        ClientMessage::Control { .. } => {
+            // Control is only valid as the first message; `handle_client` consumes it before
+            // `Hello`. Ignore a late one instead of confusing it with a pane request.
         }
         ClientMessage::Input { pane_key, bytes } => {
             if let Some(pane) = state.panes.read().get(&pane_key) {

@@ -2,8 +2,9 @@
 
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
-> 156B (tray) is planned; 156C-1 (lean model, daemon store, protocol 3) landed, while GUI adoption
-> and `nexus new|run|split` remain 156C-2; 156D (client-resolved terminal colors) is delivered
+> 156B (tray) is planned; 156C-1 (lean model, daemon store) and the 156C lifecycle/update stage
+> (ADR-0055) landed, while GUI layout adoption and `nexus new|run|split` remain 156C-2; 156D
+> (client-resolved terminal colors) is delivered
 > (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
 > CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
@@ -189,8 +190,11 @@ Rules:
 - 156C-1 done: lean `WorkspaceLayout`, pure commands/revision, atomic `layout.json` with one-time
   schema-4 import, protocol 3 `GetLayout`/`MutateLayout`, idempotency and tests. No user-visible
   layout command yet.
-- 156C-2 next: layout change events, GUI adoption (single writer), then `nexus new|run|split`;
-  rebuild/reinstall remote helpers for protocol 3.
+- 156C-2 next: layout change events, GUI adoption (single writer), then `nexus new|run|split`.
+- 156C lifecycle stage delivered (`ADR-0055`): stable `Control` API v1, legacy protocol-1..4
+  retirement, GUI startup replacement, `server restart`/`stop --if-idle`, `--exit-empty`, and
+  digest-based background updates for remote Linux helpers. 156C stays PARTIAL only because the
+  layout GUI adapter and `new|run|split` remain open.
 - Exit gate: CLI-created layout survives GUI close/daemon restart; one layout writer; schema-4
   migration; protocol bump; no orphan/duplicate panes; 152 split feel and 155/156 restore tests pass.
 - Effort: 1–2 focused weeks. Recommended before 157 (now landed first; reconcile in C4). Do not

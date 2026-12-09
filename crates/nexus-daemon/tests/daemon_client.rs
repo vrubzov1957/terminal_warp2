@@ -4,12 +4,12 @@
 //! `nexus-client`, proves that output and input cross the socket, closes the client (the GUI
 //! quitting) and reattaches the same `pane_key` to prove the PTY outlived it.
 
-use nexus_client::DaemonClient;
+use nexus_client::{DaemonClient, control_daemon, inspect_daemon};
 use nexus_domain::{
     LayoutAxis, LayoutCommand, LayoutPane, LayoutPaneKind, SessionEndpoint, ShellConfig,
     TerminalDimensions, VtEngineKind,
 };
-use nexus_ipc::{PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
+use nexus_ipc::{ControlAction, PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -352,4 +352,66 @@ fn layout_mutations_persist_and_reload_after_a_daemon_restart() {
     client.close();
     drop(client);
     daemon.child.kill().ok();
+}
+
+#[test]
+fn lifecycle_control_reports_and_stops_a_real_daemon() {
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("control.sock").display().to_string();
+    let mut daemon = start_daemon(&endpoint, home.path(), 60);
+    // Wait for the socket before the control-only connection (it does not retry by itself).
+    connect_with_retry(&endpoint).close();
+
+    let status = control_daemon(&endpoint, ControlAction::Status).expect("control status");
+    assert_eq!(status.protocol, nexus_ipc::PROTOCOL_VERSION);
+    assert_eq!(status.control_api, nexus_ipc::CONTROL_API_VERSION);
+    assert!(status.ok);
+
+    let shutdown = control_daemon(&endpoint, ControlAction::Shutdown).expect("control shutdown");
+    assert!(shutdown.ok);
+    assert!(
+        daemon.wait_for_exit(Duration::from_secs(5)),
+        "the daemon did not exit after a control shutdown"
+    );
+}
+
+#[test]
+fn an_idle_daemon_with_an_old_protocol_is_replaced_automatically() {
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let data_dir = home.path().join("data");
+    let mut old = DaemonProcess {
+        child: Command::new(env!("CARGO_BIN_EXE_nexus-daemon"))
+            .arg("run")
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--idle-timeout")
+            .arg("60")
+            .env("NEXUS_DAEMON_PROTOCOL_OVERRIDE", "2")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("old daemon starts"),
+    };
+    let paths = nexus_ipc::paths::DaemonPaths::under(&data_dir);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match inspect_daemon(&paths.endpoint) {
+            Ok(Some(info)) if info.protocol == 2 => break,
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            other => panic!("the old daemon did not appear: {other:?}"),
+        }
+    }
+
+    // The client finds this test build's daemon via `current_exe`'s parent (`target/debug`),
+    // because integration-test binaries live one level deeper in `deps/`.
+    let client = DaemonClient::connect_or_spawn_at(&paths).expect("replace the old daemon");
+    assert_eq!(client.protocol(), nexus_ipc::PROTOCOL_VERSION);
+    assert_eq!(client.product_version(), env!("CARGO_PKG_VERSION"));
+    assert!(
+        old.wait_for_exit(Duration::from_secs(5)),
+        "the old daemon was not retired"
+    );
+    client.kill_all().expect("stop the replacement");
+    client.close();
 }

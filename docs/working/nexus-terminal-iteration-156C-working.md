@@ -1,10 +1,13 @@
 # Working document: iteration 156C — daemon-owned layout and CLI layout mutation
 
-> **Document status: IN PROGRESS — 156C-1 foundation landed, GUI/CLI not switched.**
+> **Document status: IN PROGRESS — 156C-1 foundation and the 156C lifecycle/update stage landed;
+> GUI layout adoption and `nexus new|run|split` remain 156C-2.**
 > Written 2026-12-09 after 156A (CLI) and before 157 (remote sessions); C0 revalidated after 157.
-> 156C-1 added the lean layout model, the daemon-owned store and protocol 3. GUI adoption and
-> `nexus new|run|split` remain 156C-2. The decision is recorded in
-> `docs/adr/0050-layout-ownership-before-cli-mutation.md` and ADR-0053.
+> 156C-1 added the lean layout model, the daemon-owned store and protocol 3. 156D later raised the
+> protocol to 4. The lifecycle stage in §15 adds update-safe daemon replacement, the stable
+> `Control` API, remote helper auto-update and the GUI/CLI switch. Layout decisions stay in
+> `docs/adr/0050-layout-ownership-before-cli-mutation.md` and ADR-0053; update decisions are
+> ADR-0055.
 >
 > **Numbering decision.** This stays **156C**, not 157. It is the same local daemon and the same
 > protocol; it completes the state-ownership premise of 156 rather than adding a new external
@@ -270,17 +273,20 @@ slips.
 | `cargo test -p nexus-activity layout_store` | 4 passed |
 | `cargo test -p nexus-daemon layout` | 5 passed |
 | `cargo test -p nexus-daemon --test daemon_client layout_mutations` | 1 passed (restart persisted revision 4) |
+| `cargo test -p nexus-client --test lifecycle` | 4 passed (legacy inspect/stop, stable control, busy refusal, missing endpoint) |
+| `cargo test -p nexus-daemon --test daemon_client` | 5 passed (reattach, idle exit, layout restart, control status/shutdown, protocol-2 replacement) |
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | clean |
-| `cargo test --workspace` | 867 passed / 76 suites / 0 failed |
+| `cargo test --workspace` | 889 passed / 78 suites / 0 failed |
 | Protocol-3 remote helper | built 6.8 MB x86_64 musl (`68ec5248…`), installed on `root@203.0.113.10`; `-S nexus157 status` reports `protocol: 3`; remote pane e2e passed |
 
 ### Operational note
 
-Protocol 3 is a hard break. The daemon rejects a protocol-2 peer with a clear message. The 157 test
-host was rebuilt and reinstalled during 156C-1: helper 6.8 MB x86_64 musl, SHA256 `68ec5248…`,
-`nexus -S nexus157 status` reports `protocol: 3`, and the remote pane e2e passes. Any other host
-installed by 157 must run `scripts/build-linux-helper.sh` + `nexus server install` the same way
-before a protocol-3 client uses it.
+A terminal-protocol break is no longer a hard dead end. A new local client retires an installed
+older daemon through the stable control channel or the protocol-1..4 handshake and starts this
+build's daemon; the GUI restores layout/output, the CLI refuses a busy daemon and offers
+`nexus server restart`. A remote helper is updated by digest from the app (or explicitly with
+`nexus server update HOST|--all`), and a busy remote daemon defers the update until it is idle.
+No manual process deletion is part of the supported path.
 
 ### Out of scope: terminal color ownership
 
@@ -290,3 +296,84 @@ frame/archive contract change and is planned as **156D**
 (`docs/working/nexus-terminal-iteration-156D-working.md`). Do not mix it into the layout adapter;
 156D replaces `Option<RgbColor>` with a client-resolved `TerminalColor` and bumps the protocol when
 it ships.
+
+## 15. C-lifecycle: daemon update, remote helper update, GUI/CLI switch (2026-12-09)
+
+> **Status: IN PROGRESS.** This section extends 156C after the 156D protocol bump. 156C-2 (GUI
+> layout adoption and `nexus new|run|split`) is still open; the report must stay **PARTIAL**.
+> Findings here override earlier assumptions that a protocol mismatch is a terminal error.
+
+### 15.1 Why this is 156C work
+
+Installing a new app must not leave the previous daemon in place. Before this stage the packaged
+app spoke protocol 4 while the still-running daemon spoke protocol 2, so `connect_or_spawn`
+returned `Unavailable` and the GUI silently fell back to in-process sessions. The old daemon kept
+the socket and the user had to remove it by hand. That is a lifecycle/ownership bug in the same
+local daemon 156C already owns, not a new iteration.
+
+### 15.2 Rex model observed (reference, not copied blindly)
+
+- Rex installs versioned server bundles under
+  `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/<build>/Rex Server.app`
+  with a `Current` view and saves sessions in `snapshot.db`.
+- `rex server stop` works "with a server of any version"; `--if-idle` stops only with no sessions
+  and no other client; `--discard` also deletes saved sessions.
+- `rex server run --exit-empty` stops when no sessions or control connections remain; `--restore`
+  (default true) restores saved sessions. Stopping the server ends the programs in its sessions,
+  and the next server restores the session/scrollback state.
+- The client-facing control protocol (`rex.control.v1`) and an `api_revision` are versioned
+  separately from the app version.
+
+Nexus does not need Rex's versioned app directories today: the macOS app bundle is the install
+medium, and the Linux helper is one static file. What Nexus does need is the same *contract*: a
+version-independent way to ask a running daemon to report and exit, plus an explicit rule for
+when replacing it is safe.
+
+### 15.3 Decisions added
+
+| ID | Decision | Status |
+|---|---|---|
+| C-D11 | Lifecycle control is a stable wire channel (`ClientMessage::Control { action }` / `ServerMessage::Control(ControlReply)`), handled **before** `Hello` and never gated by `PROTOCOL_VERSION`. `CONTROL_API_VERSION = 1`; `Status`, `Shutdown`, `ShutdownIfIdle`. | implemented |
+| C-D12 | Protocols 1–4 keep the same `Hello`/`ServerStatus`/`Shutdown` shape, so a new client inspects/stops an already-installed old daemon through a legacy handshake instead of signalling a PID. | implemented |
+| C-D13 | Staleness = older terminal protocol, or same protocol with an older product version. A newer daemon is never downgraded; a remote daemon is never auto-killed. | implemented |
+| C-D14 | Policy split: the CLI and an explicit Start use `IdleOnly` (busy old daemon -> actionable `Outdated` error); GUI startup uses `ReplaceOutdated` because it restores the layout/archive and reattaches fresh shells. | implemented |
+| C-D15 | No PID sending from a record. Stop goes through the socket; wait for endpoint close; only then spawn. A daemon that does not close refuses the spawn rather than racing a second listener. | implemented |
+| C-D16 | `--exit-empty` is the Rex-parity immediate stop when no pane and no client remain; `--idle-timeout N` is the grace period and `0` still means "never" for the remote systemd unit. A live pane intentionally keeps the daemon alive. | implemented |
+| C-D17 | Remote helper update is digest-driven, not only semver: SHA-256 of the local Linux helper vs `sha256sum` on the host. Same version, rebuilt binary still updates. Upload is atomic (`.new` + `mv`) and the service restarts only when the remote daemon is idle unless forced. | implemented |
+| C-D18 | Remote helper update runs in the background from the app and is also available as `nexus server update [HOST|--all] [--force]`; `nexus server install` remains the first-install path. No versioned helper directories: one atomic file plus digest is simpler and has no cleanup debt for a 1–2 person team. | implemented |
+| C-D19 | `nexus server stop [--if-idle]`, `nexus server restart`, and `nexus server status` (including an old-protocol status) are the CLI surface; the existing Background Sessions menu is the GUI surface. Both share `nexus-client` lifecycle calls. | implemented |
+| C-D20 | GUI/CLI do not run two local daemons: the app auto-replaces an outdated local daemon at startup; the CLI attaches or starts the same endpoint; remote hosts remain separate endpoints reached over SSH. | implemented |
+
+### 15.4 Implementation map
+
+| Concern | File |
+|---|---|
+| Stable control message + `ControlReply`, `CONTROL_API_VERSION` | `crates/nexus-ipc/src/lib.rs` |
+| Control handler before `Hello`, same-uid check, status/shutdown/idle | `crates/nexus-daemon/src/main.rs` |
+| `--exit-empty`, debug-only protocol override for tests | `crates/nexus-daemon/src/main.rs` |
+| Inspect / stop / retire helpers, legacy session, protocol/version comparison | `crates/nexus-client/src/lib.rs` |
+| Remote digest check, atomic upload, idle gate, service restart, background updater | `crates/nexus-client/src/remote.rs` |
+| `server stop --if-idle`, `server restart`, `server update`, `server status` fallback | `crates/nexus-cli/src/commands/server.rs`, `status.rs` |
+| Background helper updater + app startup replacement | `crates/nexus-app/src/main.rs` |
+| Background Sessions status for an old daemon | `crates/nexus-ui/src/workspace.rs` |
+
+### 15.5 Not in this stage
+
+- Live PTY handoff between daemon versions (Rex snapshots and restarts programs; Nexus restores
+  layout/output and starts fresh shells). No SCM_RIGHTS transfer is attempted.
+- Versioned local server directories. The app bundle already provides rollback; the daemon's
+  executable is replaced by the OS update, and only the running process needs retiring.
+- A remote-update UI progress toast. The updater logs outcomes; `nexus server status`/`hosts check`
+  show the resulting version, and failures keep the old helper running.
+
+### 15.6 Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p nexus-client --test lifecycle` | 4 passed: legacy inspect/stop, stable control on a newer protocol, busy old daemon refused without spawning, missing endpoint. |
+| `cargo test -p nexus-daemon --test daemon_client` | 5 passed: reattach, idle exit, layout restart, real control status/shutdown, idle protocol-2 daemon replaced by protocol 4. |
+| `cargo test -p nexus-ipc lifecycle_control` | passed: `Control` request/reply round-trip outside the versioned `Response`. |
+| `cargo test -p nexus-cli --test cli_daemon` | 3 passed: real daemon/PTY e2e; a missing daemon still exits 4 with the actionable "cannot reach" message. |
+| `cargo test --workspace` | 889 passed / 78 suites / 0 failed. |
+| `cargo clippy ... --all-targets -- -D warnings` | clean on the touched crates. |
+| `python3 scripts/static-validate.py` | passed (including the new lifecycle contract checks). |
