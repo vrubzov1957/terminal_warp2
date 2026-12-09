@@ -19,6 +19,13 @@ RESOURCES="$STAGE/Resources"
 EXE="$ROOT/target/release/nexus-terminal.exe"
 ARCHIVE="$ROOT/dist/Nexus-Terminal-windows-portable.zip"
 
+# Optional app features requested by the packager. Empty by default: the shipped product build has
+# no mascot and no skills runtime, so their payloads must not appear in the folder either.
+BUNDLE_FEATURE_ARGS=()
+if [[ -n "${NEXUS_BUNDLE_EXTRA_FEATURES:-}" ]]; then
+  BUNDLE_FEATURE_ARGS=(--features "$NEXUS_BUNDLE_EXTRA_FEATURES")
+fi
+
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW* | MSYS* | CYGWIN*) ;;
   *)
@@ -51,8 +58,14 @@ for size in 16 32 64 128 256; do
   require_file "assets/icons/nexus-terminal-$size.png" \
     "app icon sources are generated artifacts; regenerate with \`just icons\`"
 done
-for asset in assets/themes assets/shell-integration assets/skills assets/mascot; do
+for asset in assets/themes assets/shell-integration; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    require_dir "assets/$feature" \
+      "the $feature feature is enabled but its payload is missing; restore with \`git restore assets/$feature\`"
+  fi
 done
 require_file "third_party/cactus/LICENSE-CACTUS" \
   "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
@@ -78,7 +91,7 @@ export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
-"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty "${BUNDLE_FEATURE_ARGS[@]}"
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
 # The GUI is only a view over daemon-owned panes: the portable folder must carry the daemon and
 # the thin CLI as well as the app. The daemon uses the same Ghostty DLL as the app.
@@ -96,13 +109,16 @@ cp "$DAEMON" "$STAGE/nexus-daemon.exe"
 cp "$CLI" "$STAGE/nexus.exe"
 cp "$GHOSTTY_VT_DLL" "$STAGE/ghostty-vt.dll"
 
-# Bundle payloads. Themes, shell-integration and the mascot frames are compiled into the
-# executable via include_str!/include_bytes!, but they are staged here as well so the portable
-# folder matches the macOS bundle and so a user can inspect/override them.
+# Bundle payloads. Themes and shell-integration are always part of the product. Skills and mascot
+# are opt-in features; their payloads are staged only when the same feature is compiled in, so the
+# folder never advertises a catalog the binary cannot load.
 cp -R assets/themes "$RESOURCES/themes"
 cp -R assets/shell-integration "$RESOURCES/shell-integration"
-cp -R assets/skills "$RESOURCES/skills"
-cp -R assets/mascot "$RESOURCES/mascot"
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    cp -R "assets/$feature" "$RESOURCES/$feature"
+  fi
+done
 # Remote installs from Windows use the same static x86_64 helper as the macOS app.
 stage_linux_helper "$RESOURCES/linux"
 
@@ -204,10 +220,10 @@ Layout
   nexus-daemon.exe          the background PTY/layout owner (started automatically)
   nexus.exe                 the CLI client (the daemon adds this folder to each shell PATH)
   ghostty-vt.dll            libghostty-vt runtime (required next to the exes)
-  Resources/skills          bundled skill catalog
+  Resources/skills          optional skill catalog (only with the `skills` feature)
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
-  Resources/mascot          mascot frame definitions
+  Resources/mascot          optional mascot frames (only with the `mascot` feature)
   Resources/models          optional local command-tip model (absent unless prepared)
   Resources/cactus          optional Cactus native runtime (absent unless prepared)
   Resources/linux/x86_64/nexus-daemon  static helper uploaded by `nexus server install`
@@ -248,6 +264,7 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(path, f"{folder}/{path.relative_to(stage).as_posix()}")
 PY
 
-python3 "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE"
+python3 "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE" \
+  --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/$APP_NAME/ (runnable folder)"
 echo "Created dist/$(basename "$ARCHIVE")"

@@ -13,6 +13,10 @@ python3 tools/intent-training/evaluate_tip_gate.py
 python3 tools/intent-training/evaluate_tip_policy.py
 python3 tools/intent-training/validate_model_bundle.py
 ./scripts/prepare-gpui-base-semantic-patch.sh >/dev/null
+# `--all-features` enables the optional `nexus-vt-ghostty/libghostty-vt` FFI spike, whose build
+# script needs the staged C library. The wrapper fetches it once into target/nexus-third-party and
+# reuses the cache afterwards; CI runs the same spike in its dedicated `vt-ghostty` job.
+export NEXUS_LIBGHOSTTY_VT=1
 cargo fmt --all -- --check
 # cargo check --workspace --all-targets --all-features (canonical; wrapper supplies patched gpui-base)
 ./scripts/cargo-nexus.sh check --workspace --all-targets --all-features

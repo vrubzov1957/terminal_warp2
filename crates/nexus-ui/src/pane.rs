@@ -6097,14 +6097,13 @@ impl PaneView {
                         session_command,
                         spawn_meta,
                     )
-                    .map(|outcome| {
+                    .inspect(|outcome| {
                         // A local daemon failure may fall back to in-process panes; a remote
                         // failure must stay an error, otherwise a remote session silently becomes
                         // a local shell.
                         if daemon_requested && !outcome.daemon && !backend.is_remote() {
                             spawn_services.set_session_backend(SessionBackend::InProc);
                         }
-                        outcome
                     });
                     tracing::info!(
                         elapsed_ms = worker_started_at.elapsed().as_millis(),
@@ -6120,7 +6119,7 @@ impl PaneView {
                         let _ = this.update_in(cx, |this, window, cx| {
                             match result {
                                 Ok(Ok(outcome)) => {
-                                    this.attach_session_io(outcome.io, outcome.reused, window, cx)
+                                    this.attach_session_io(outcome.io, outcome.reused, window, cx);
                                 }
                                 Ok(Err(error)) => {
                                     this.status_message = Some(error);

@@ -19,7 +19,6 @@ uuid.workspace = true
 time.workspace = true
 directories.workspace = true
 thiserror.workspace = true
-smallvec.workspace = true
 indexmap.workspace = true
 bitflags.workspace = true
 unicode-segmentation.workspace = true

@@ -54,11 +54,18 @@ PE_X86_64 = 0x8664
 PE_ARM64 = 0xAA64
 
 
+def feature_set(value: str) -> set[str]:
+    return {feature for feature in re.split(r"[,\s]+", value) if feature}
+
+
 class Verifier:
-    def __init__(self, platform_name: str, stage: Path, arch: str) -> None:
+    def __init__(
+        self, platform_name: str, stage: Path, arch: str, features: set[str] | None = None
+    ) -> None:
         self.platform = platform_name
         self.stage = stage
         self.arch = arch
+        self.features = features or set()
         self.errors: list[str] = []
         self.checked = 0
 
@@ -104,6 +111,22 @@ class Verifier:
             return
         if not any(child.is_file() for child in path.rglob("*")):
             self.fail(f"empty directory: {relative}")
+
+    def gated_directory(self, relative: str, feature: str) -> None:
+        """Require an optional payload only when its feature is compiled in.
+
+        The opposite is checked too: a build without the feature must not ship its catalog, so the
+        folder cannot advertise a surface the binary cannot load.
+        """
+        path = self.stage / relative
+        self.checked += 1
+        if feature in self.features:
+            self.directory(relative)
+        elif path.exists():
+            self.fail(
+                f"unexpected directory: {relative} "
+                f"(feature {feature!r} is not enabled for this package)"
+            )
 
     def plist(self, relative: str, *, executable: str) -> None:
         path = self.file(relative)
@@ -161,8 +184,10 @@ class Verifier:
         self.file("Contents/Resources/licenses/Cactus-Engine-LICENSE.txt")
         self.file("Contents/Resources/licenses/Needle-LICENSE.txt")
         self.file("Contents/_CodeSignature/CodeResources")
-        for directory in ("themes", "shell-integration", "skills"):
+        for directory in ("themes", "shell-integration"):
             self.directory(f"Contents/Resources/{directory}")
+        self.gated_directory("Contents/Resources/skills", "skills")
+        self.gated_directory("Contents/Resources/mascot", "mascot")
 
     def verify_windows(self) -> None:
         self.file("nexus-terminal.exe", kind="pe-native", executable=True)
@@ -178,8 +203,10 @@ class Verifier:
         )
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
-        for directory in ("themes", "shell-integration", "skills", "mascot"):
+        for directory in ("themes", "shell-integration"):
             self.directory(f"Resources/{directory}")
+        self.gated_directory("Resources/skills", "skills")
+        self.gated_directory("Resources/mascot", "mascot")
 
     def verify_linux(self) -> None:
         self.file("nexus-terminal", kind="elf-native", executable=True)
@@ -195,8 +222,10 @@ class Verifier:
         self.file("share/icons/hicolor/256x256/apps/nexus-terminal.png")
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
-        for directory in ("themes", "shell-integration", "skills", "mascot"):
+        for directory in ("themes", "shell-integration"):
             self.directory(f"Resources/{directory}")
+        self.gated_directory("Resources/skills", "skills")
+        self.gated_directory("Resources/mascot", "mascot")
 
     def verify(self) -> bool:
         if not self.stage.is_dir():
@@ -318,6 +347,11 @@ def main() -> int:
     parser.add_argument("stage", type=Path, help="staged bundle or portable folder")
     parser.add_argument("--archive", type=Path, help="zip/tar.gz produced from the stage")
     parser.add_argument(
+        "--features",
+        default="",
+        help="comma- or space-separated optional app features built into this package",
+    )
+    parser.add_argument(
         "--arch",
         default=native_arch(),
         choices=("x86_64", "aarch64"),
@@ -326,7 +360,7 @@ def main() -> int:
     args = parser.parse_args()
 
     stage = args.stage.expanduser().resolve()
-    verifier = Verifier(args.platform, stage, args.arch)
+    verifier = Verifier(args.platform, stage, args.arch, feature_set(args.features))
     ok = verifier.verify()
     if args.archive is not None:
         archive = args.archive.expanduser().resolve()

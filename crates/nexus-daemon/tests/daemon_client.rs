@@ -4,7 +4,7 @@
 //! `nexus-client`, proves that output and input cross the socket, closes the client (the GUI
 //! quitting) and reattaches the same `pane_key` to prove the PTY outlived it.
 //!
-//! Runs on macOS, Linux and Windows. Windows uses an AF_UNIX socket in the isolated profile's
+//! Runs on macOS, Linux and Windows. Windows uses an `AF_UNIX` socket in the isolated profile's
 //! temp directory; the shell and commands are chosen per platform.
 
 use nexus_client::{DaemonClient, control_daemon, inspect_daemon};

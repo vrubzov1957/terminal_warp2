@@ -1056,7 +1056,7 @@ fn spawn_visual_test_commands(workspace: gpui::WeakEntity<WorkspaceView>, cx: &m
 }
 
 /// Ask the GUI to perform a normal application quit after a delay. This is the visual-test twin
-/// of the Dock/menu Quit path, which closes windows and asks AppKit to terminate the process; it
+/// of the Dock/menu Quit path, which closes windows and asks `AppKit` to terminate the process; it
 /// is deliberately not `SIGTERM`, so the daemon's detached lifetime is exercised for real.
 #[cfg(feature = "visual-test-capture")]
 fn spawn_visual_test_quit(cx: &mut App) {

@@ -7,6 +7,13 @@ APP_NAME="Nexus Terminal"
 BUNDLE="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
 
+# Optional app features; see scripts/lib/package.sh. Off by default so their payloads are not
+# staged unless the binary actually compiles them in.
+BUNDLE_FEATURE_ARGS=()
+if [[ -n "${NEXUS_BUNDLE_EXTRA_FEATURES:-}" ]]; then
+  BUNDLE_FEATURE_ARGS=(--features "$NEXUS_BUNDLE_EXTRA_FEATURES")
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "[package-macos] FAIL: macOS packaging must run on macOS (found $(uname -s))" >&2
   echo "[package-macos] Fix: run on a Mac with Xcode command-line tools installed." >&2
@@ -35,8 +42,14 @@ if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$ROOT/target" ]]; 
 fi
 require_file "assets/icons/NexusTerminal.icns" \
   "app icon is a generated artifact; regenerate with \`just icons\` (or \`make icons\`)"
-for asset in assets/themes assets/shell-integration assets/skills; do
+for asset in assets/themes assets/shell-integration; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    require_dir "assets/$feature" \
+      "the $feature feature is enabled but its payload is missing; restore with \`git restore assets/$feature\`"
+  fi
 done
 require_file "packaging/macos/Info.plist" \
   "tracked bundle metadata is missing; restore with \`git restore packaging/macos/Info.plist\`"
@@ -54,7 +67,7 @@ fi
 # Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
 export NEXUS_LIBGHOSTTY_VT=1
-"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty "${BUNDLE_FEATURE_ARGS[@]}"
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
 # The CLI is a thin client of the daemon; it ships in both bundle locations: next to the GUI (for
 # the stable ~/.local/bin symlink) and next to the daemon (NEXUS_BIN_DIR/PATH inside panes).
@@ -81,7 +94,11 @@ python3 "$ROOT/scripts/stamp-bundle-version.py" \
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
-cp -R assets/skills "$CONTENTS/Resources/skills"
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    cp -R "assets/$feature" "$CONTENTS/Resources/$feature"
+  fi
+done
 
 # The Linux helper is what `nexus server install ssh://...` uploads. The shared helper uses a
 # prebuilt dist/linux-helper (release jobs download it) or builds the x86_64 musl artifact.
@@ -119,5 +136,6 @@ mkdir -p dist
 codesign --verify --deep --strict "$BUNDLE"
 ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "dist/Nexus-Terminal-macos-unsigned.zip"
 python3 "$ROOT/scripts/verify-package.py" macos "$BUNDLE" \
-  --archive "dist/Nexus-Terminal-macos-unsigned.zip"
+  --archive "dist/Nexus-Terminal-macos-unsigned.zip" \
+  --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/Nexus-Terminal-macos-unsigned.zip"

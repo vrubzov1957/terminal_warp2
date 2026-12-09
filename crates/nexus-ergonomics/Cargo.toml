@@ -9,7 +9,6 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-history = { path = "../nexus-history" }
 nexus-intelligence = { path = "../nexus-intelligence" }
-nexus-picker = { path = "../nexus-picker" }
 flume.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true

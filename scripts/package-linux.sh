@@ -25,6 +25,13 @@ STAGE="$ROOT/dist/$APP_NAME"
 RESOURCES="$STAGE/Resources"
 ARCHIVE="$ROOT/dist/Nexus-Terminal-linux-$ARCH.tar.gz"
 
+# Optional app features; see scripts/lib/package.sh. Off by default so their payloads are not
+# staged unless the binary actually compiles them in.
+BUNDLE_FEATURE_ARGS=()
+if [[ -n "${NEXUS_BUNDLE_EXTRA_FEATURES:-}" ]]; then
+  BUNDLE_FEATURE_ARGS=(--features "$NEXUS_BUNDLE_EXTRA_FEATURES")
+fi
+
 if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]]; then
   echo "[package-linux] FAIL: Linux packaging must run on Linux (found $(uname -s))" >&2
   echo "[package-linux] Fix: run this on the Linux machine; use 'just package-macos' or 'just package-windows'." >&2
@@ -53,8 +60,14 @@ for size in 16 32 64 128 256 512; do
   require_file "assets/icons/nexus-terminal-$size.png" \
     "app icon sources are generated artifacts; regenerate with \`just icons\`"
 done
-for asset in assets/themes assets/shell-integration assets/skills assets/mascot; do
+for asset in assets/themes assets/shell-integration; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    require_dir "assets/$feature" \
+      "the $feature feature is enabled but its payload is missing; restore with \`git restore assets/$feature\`"
+  fi
 done
 require_file "third_party/cactus/LICENSE-CACTUS" \
   "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
@@ -77,7 +90,7 @@ GHOSTTY_VT_DIR="$("$ROOT/scripts/prepare-libghostty-vt.sh")"
 export NEXUS_LIBGHOSTTY_VT=1
 export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
-"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty "${BUNDLE_FEATURE_ARGS[@]}"
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-daemon --release --features vt-ghostty
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-cli --release
 
@@ -98,8 +111,11 @@ chmod 755 "$STAGE/nexus-terminal" "$STAGE/nexus-daemon" "$STAGE/nexus"
 
 cp -R assets/themes "$RESOURCES/themes"
 cp -R assets/shell-integration "$RESOURCES/shell-integration"
-cp -R assets/skills "$RESOURCES/skills"
-cp -R assets/mascot "$RESOURCES/mascot"
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    cp -R "assets/$feature" "$RESOURCES/$feature"
+  fi
+done
 
 if [[ -d assets/models/needle-cq4 ]]; then
   mkdir -p "$RESOURCES/models"
@@ -170,8 +186,8 @@ Layout
   nexus                     CLI client
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
-  Resources/skills          bundled skill catalog
-  Resources/mascot          mascot frame definitions
+  Resources/skills          optional skill catalog (only with the `skills` feature)
+  Resources/mascot          optional mascot frames (only with the `mascot` feature)
   Resources/models          optional local command-tip model (absent unless prepared)
   Resources/cactus          optional Cactus native runtime (absent unless prepared)
   Resources/linux/x86_64/nexus-daemon  static helper for remote installs
@@ -184,6 +200,7 @@ TXT
 
 rm -f "$ARCHIVE"
 tar -czf "$ARCHIVE" -C "$ROOT/dist" "$APP_NAME"
-python3 "$ROOT/scripts/verify-package.py" linux "$STAGE" --archive "$ARCHIVE"
+python3 "$ROOT/scripts/verify-package.py" linux "$STAGE" --archive "$ARCHIVE" \
+  --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/$APP_NAME/ (runnable folder)"
 echo "Created dist/$(basename "$ARCHIVE")"

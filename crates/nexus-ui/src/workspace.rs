@@ -6620,30 +6620,6 @@ impl WorkspaceView {
         }
     }
 
-    fn apply_product_theme(
-        &mut self,
-        theme: nexus_domain::theme::ThemeId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = theme.key();
-        match nexus_domain::theme::theme(theme).appearance {
-            nexus_domain::theme::ThemeAppearance::Dark => {
-                key.clone_into(&mut self.config.appearance.dark_theme);
-                self.config.appearance.appearance_mode = nexus_domain::config::AppearanceMode::Dark;
-            }
-            nexus_domain::theme::ThemeAppearance::Light => {
-                key.clone_into(&mut self.config.appearance.light_theme);
-                self.config.appearance.appearance_mode =
-                    nexus_domain::config::AppearanceMode::Light;
-            }
-        }
-        let _ = nexus_domain::theme::set_active_theme_key(key);
-        crate::theme::apply_component_theme(cx);
-        self.save_config(window, cx);
-        cx.notify();
-    }
-
     fn apply_system_appearance(
         &mut self,
         dark: bool,
@@ -11395,8 +11371,7 @@ impl WorkspaceView {
                                 };
                                 let eta = transfer
                                     .eta
-                                    .map(|eta| format!(" · {}s left", eta.as_secs()))
-                                    .unwrap_or_default();
+                                    .map_or_default(|eta| format!(" · {}s left", eta.as_secs()));
                                 let error = transfer.error.clone();
                                 let transfer_id = transfer.id;
                                 let retry = transfer.clone();
@@ -14734,36 +14709,6 @@ impl WorkspaceView {
                 floating_moved_rect(drag.start_rect, delta_x, delta_y, max_width, max_height);
         }
         cx.notify();
-    }
-
-    fn duplicate_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
-            return;
-        };
-        self.seed_maximize_restore_for_split();
-        self.dock_floating_pane();
-        if self.tabs[index].dormant.is_some() {
-            self.settings_notice = Some("Restore this tab before duplicating it.".to_owned());
-            cx.notify();
-            return;
-        }
-        let tab_id = self.tabs[index].id;
-        let target = self.tabs[index].group.focused();
-        let source = self.tabs[index].active_pane().clone();
-        let kind = source.read(cx).pane_kind();
-        if let PaneKind::Ssh { host_id, .. } = kind {
-            self.begin_async_ssh_split(tab_id, target, SplitAxis::Horizontal, &host_id, window, cx);
-            return;
-        }
-        let pane = self.new_pane_like(&source, window, cx);
-        let Some(outcome) =
-            self.tabs[index]
-                .group
-                .split_at(target, SplitAxis::Horizontal, pane, [1.0, 1.0])
-        else {
-            return;
-        };
-        self.apply_split_outcome(index, &outcome, window, cx);
     }
 
     fn session_shortcut_label(index: usize) -> Option<String> {
@@ -21604,36 +21549,6 @@ fn pane_preview(background: gpui::Rgba, line: gpui::Rgba) -> impl IntoElement {
         .child(div().h(px(2.0)).w(px(20.0)).rounded_full().bg(line))
         .child(div().h(px(2.0)).w(px(14.0)).rounded_full().bg(line))
         .child(div().h(px(2.0)).w(px(17.0)).rounded_full().bg(line))
-}
-
-fn theme_preview() -> impl IntoElement {
-    div()
-        .relative()
-        .w(px(132.0))
-        .h(px(62.0))
-        .rounded_md()
-        .bg(Palette::surface_muted())
-        .border_1()
-        .border_color(Palette::border())
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .top(px(13.0))
-                .font_family("Menlo")
-                .text_size(px(8.5))
-                .text_color(Palette::success())
-                .child("❯ cargo run"),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .w(px(2.0))
-                .h(px(12.0))
-                .bg(Palette::accent()),
-        )
 }
 
 /// Language picker row. Rendered only when more than one catalog is available, so a build
