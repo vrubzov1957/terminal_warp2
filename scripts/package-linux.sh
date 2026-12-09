@@ -117,19 +117,21 @@ for feature in skills mascot; do
   fi
 done
 
-if [[ -d assets/models/needle-cq4 ]]; then
-  mkdir -p "$RESOURCES/models"
-  cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
-else
-  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
-fi
-if [[ -d assets/cactus/linux ]]; then
-  mkdir -p "$RESOURCES/cactus"
-  cp -R assets/cactus/linux/. "$RESOURCES/cactus/"
-else
-  echo "Warning: Cactus Linux runtime not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
+if bundle_feature_enabled cactus; then
+  if [[ -d assets/models/needle-cq4 ]]; then
+    mkdir -p "$RESOURCES/models"
+    cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
+  else
+    echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
+  if [[ -d assets/cactus/linux ]]; then
+    mkdir -p "$RESOURCES/cactus"
+    cp -R assets/cactus/linux/. "$RESOURCES/cactus/"
+  else
+    echo "Warning: Cactus Linux runtime not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
 fi
 
 stage_linux_helper "$RESOURCES/linux"
@@ -188,8 +190,8 @@ Layout
   Resources/shell-integration  shell integration scripts
   Resources/skills          optional skill catalog (only with the `skills` feature)
   Resources/mascot          optional mascot frames (only with the `mascot` feature)
-  Resources/models          optional local command-tip model (absent unless prepared)
-  Resources/cactus          optional Cactus native runtime (absent unless prepared)
+  Resources/models          optional command-tip model (only with the `cactus` feature)
+  Resources/cactus          optional Cactus runtime (only with the `cactus` feature)
   Resources/linux/x86_64/nexus-daemon  static helper for remote installs
   share/                    desktop entry and icon
   licenses/                 third-party licenses

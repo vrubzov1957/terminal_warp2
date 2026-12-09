@@ -125,19 +125,21 @@ stage_linux_helper "$RESOURCES/linux"
 # Local command tips are progressive enhancement: if the pinned Cactus/Needle artifacts were
 # prepared, bundle them; otherwise the app stays fully usable and logs that the optional
 # backend is unavailable.
-if [[ -d assets/models/needle-cq4 ]]; then
-  mkdir -p "$RESOURCES/models"
-  cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
-else
-  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
-fi
-if [[ -d assets/cactus/windows ]]; then
-  mkdir -p "$RESOURCES/cactus"
-  cp -R assets/cactus/windows/. "$RESOURCES/cactus/"
-else
-  echo "Warning: Cactus Windows runtime not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
+if bundle_feature_enabled cactus; then
+  if [[ -d assets/models/needle-cq4 ]]; then
+    mkdir -p "$RESOURCES/models"
+    cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
+  else
+    echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
+  if [[ -d assets/cactus/windows ]]; then
+    mkdir -p "$RESOURCES/cactus"
+    cp -R assets/cactus/windows/. "$RESOURCES/cactus/"
+  else
+    echo "Warning: Cactus Windows runtime not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
 fi
 
 cp third_party/cactus/LICENSE-CACTUS "$STAGE/licenses/Cactus-Engine-LICENSE.txt"
@@ -224,8 +226,8 @@ Layout
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
   Resources/mascot          optional mascot frames (only with the `mascot` feature)
-  Resources/models          optional local command-tip model (absent unless prepared)
-  Resources/cactus          optional Cactus native runtime (absent unless prepared)
+  Resources/models          optional command-tip model (only with the `cactus` feature)
+  Resources/cactus          optional Cactus runtime (only with the `cactus` feature)
   Resources/linux/x86_64/nexus-daemon  static helper uploaded by `nexus server install`
   licenses/                 third-party licenses
   nexus-terminal.ico        icon for shortcuts and taskbar pinning
