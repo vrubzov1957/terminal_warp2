@@ -14,7 +14,7 @@
 | 4 | Make hidden resources and helper discoverable in portable layouts | `Resources/...` next to the executable and `Resources/linux/<arch>` are checked by skills, Cactus and both helper resolvers | done (unit/code) | `linux_helper_candidates` plus tests; skills/Cactus portable roots added |
 | 5 | Add a post-package verifier and static contracts | Packaging fails when a required runtime file or archive member is missing; static validation guards the markers | done | `scripts/verify-package.py`; `packaging_contracts()` in `static-validate.py` passed |
 | 6 | Build release automation for all desktop targets | One helper job builds the shared static helper; macOS, Windows and Linux jobs download it, package and upload artifacts | done (workflow) | `.github/workflows/release.yml` |
-| 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | in progress | Two Windows compile regressions fixed locally; full Windows test/package/harness re-run pending |
+| 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | in progress | Windows full test is green (900/79/0); package and visual run pending |
 | 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | in progress | this document; README/report/CHANGELOG pending |
 
 States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
@@ -55,7 +55,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | H1 | The Windows package omits the daemon and CLI | Read `package-windows.sh` and list `dist/Nexus Terminal` | Confirmed: only `nexus-terminal.exe` and `ghostty-vt.dll` were copied | confirmed |
 | H2 | Portable helper lookup only checks the macOS app layout | Read `find_remote_helper` and `find_helper` | Confirmed: both checked `executable_dir.parent()/Resources/linux`, not `executable_dir/Resources/linux` | confirmed |
 | H3 | Portable `Resources` next to the exe is not searched by skills/Cactus | Read `bundled_skill_roots` and `discover_*` | Confirmed: both went to the parent directory first | confirmed |
-| H4 | The visual harness is macOS-only | Read `visual_test.py` for `pty`, `fcntl`, CoreGraphics/Swift | Confirmed: PTY and window discovery are Unix/macOS-specific | confirmed |
+| H4 | The visual harness is macOS-only | Read `visual_test.py` for `pty`, `fcntl`, CoreGraphics/Swift | Confirmed: PTY and window discovery are Unix/macOS-specific; a Windows `Popen`/capture path was added without changing macOS | fixed in 156E |
 
 ## 5. Work plan
 
@@ -82,8 +82,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 
 ## 7. Open questions
 
-- Question: can the Windows runner build the daemon and the CLI with the pinned toolchain? → current Windows full test/build is the evidence; fall back to a smaller daemon-only regression test if the full workspace has unrelated Unix-only failures.
-- Question: does `visual-test-capture` render frames on Windows via GPUI? → test on the Windows host; if not, record the limitation and still package/verify.
+- Answered: the Windows runner builds the daemon and CLI; the full workspace test is green after the MSVC environment and native-prompt fixes.
+- Open: does `visual-test-capture` render frames on Windows via GPUI? → the Windows visual run is the remaining evidence; if it does not, record the limitation.
 
 ## 8. Verification log
 
@@ -106,6 +106,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | `scripts/cargo-nexus.sh test -p nexus-ui launch::tests` | passed | 10 tests; the test helper now strips the Windows verbatim prefix like `validated_directory` |
 | 2026-12-09 | Windows `cargo test --workspace` (sixth run) | 476 passed / 1 failed, then stop | `windows_powershell_completes_a_block_submitted_through_the_composer` raced the prompt: completed-block snapshot is still `InlinePassthrough` by design |
 | 2026-12-09 | Windows `cargo test --workspace` (seventh run) | 476 passed / 1 failed, then stop | the verified-integration test also asserted NativePrompt before the prompt marker; all PowerShell waits now require both |
+| 2026-12-09 | Windows `cargo test --workspace` (eighth run) | passed | 900 passed / 79 suites / 0 failed; after the native-prompt wait fix |
+| 2026-12-09 | `scripts/cargo-nexus.sh test --workspace` (macOS, final) | passed | 904 passed / 78 suites / 0 failed after all 156E code changes |
 | 2026-12-09 | Windows `cargo test -p nexus-session --test windows_powershell_integration` | passed | 4 tests after waiting for the settled native prompt |
 | 2026-12-09 | `git ls-files --eol` + `scripts/static-validate.py` | passed | the only CRLF file was `static-validate.py`; normalized to LF and added `.gitattributes` (`* text=auto eol=lf`, `.bat`/`.cmd` CRLF) |
 | 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-app -p nexus-daemon` | passed | target-specific `signal-hook` still compiles on macOS |
