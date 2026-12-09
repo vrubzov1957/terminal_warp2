@@ -1436,18 +1436,39 @@ This section is the resume point if the context is handed to another session.
   `/tmp/nexus-visual-159g-winssh/result.png`. The typed command was sent before the pane was ready,
   so it did not execute; this is a harness timing limitation, not a connection failure.
 
-### 20.3 Still open
+### 20.3 Status after `ee2fbb5`
 
-1. Clippy is running after fixing `manual_is_multiple_of` in `history_repair.rs`; confirm EXIT=0.
-2. Re-run the macOS gates (`nexus-ui` tests, fmt, i18n audit, static validation) after the final
-   code tip.
-3. Commit and push the changes, then pull `packaging/windows-linux` on the bench and rebuild with
-   `bash scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture`.
-4. Re-run the Windows hosts screen (mono 10.5, imported badge, new-host button) and the five-run
-   separator matrix on the new tip. The Windows UI has not seen the hosts changes yet.
-5. Re-run macOS → Linux enhanced after the hosts changes only if the binary changed; SSH itself is
-   unchanged. The synthetic Ctrl+C on the SSH pane still needs a late screenshot or the header
-   Interrupt action as the reliable evidence; the action path is verified.
-6. Update the 159 report with the new sections, rebuild the macOS package if the UI changes should
-   ship, and reinstall `/Applications/Nexus Terminal.app` for a final manual pass.
-7. `156G` is a plan only; do not claim Windows daemon parity in the 159 report.
+Done:
+
+1. Clippy: full workspace `--all-targets -- -D warnings` passed (`/tmp/clippy-159j.log`, EXIT=0).
+2. macOS gates: fmt, static validation (177532 files), i18n audit (65/68), `just icons-check`
+   (18 artifacts), and `nexus-domain`/`nexus-ergonomics`/`nexus-history`/`nexus-ui` tests
+   (101/34/19/278) all pass.
+3. Changes committed and pushed as `ee2fbb5`.
+4. The Windows bench and the WSL Ubuntu clone pulled `ee2fbb5`.
+5. WSL at `ee2fbb5`: `check -p nexus-session -p nexus-i18n -p nexus-output-store` passed;
+   `test -p nexus-session --lib` 78 passed; `check -p nexus-ui -p nexus-app` passed in 39.4 s.
+
+6. Windows `.exe` rebuilt from `ee2fbb5` with
+   `"C:\Program Files\Git\bin\bash.exe" -lc "… cargo-nexus.sh build -p nexus-app --features
+   visual-test-capture"` (1 m 51 s, EXIT=0). Plain `bash` in a remote cmd resolves to WSL and
+   produces a Linux ELF at `target/debug/nexus-terminal`; that pitfall is documented above.
+7. Windows hosts screen at `ee2fbb5`: `/tmp/nexus-win-hosts159/hosts.png` shows “Filter hosts”,
+   the mono 10.5 pt inventory, the visible `import.svg` + `imported` badge and the bordered
+   accent-text “New host”; `editor.png` shows the compact 372 pt drawer with the
+   `imported-ssh-config` folder.
+8. Windows five-run separator matrix at `ee2fbb5`: all five runs captured `result.png`; the
+   montage `/tmp/nexus-win-sep159/montage.png` shows clean separators and no duplicated
+   `PS C:\…>` row.
+9. Windows scroll-to-current-block: after scrolling up, the button is visible at
+   `(920,525)` (`/tmp/nexus-win-scroll159/montage.png`); the click jump was verified earlier at
+   `113202b`, this round only re-confirmed the button is rendered in the scrolled state.
+10. macOS release package: `scripts/package-macos.sh` finished with 15 checks; the bundle was
+    installed to `/Applications/Nexus Terminal.app`, `codesign --verify --deep --strict` passed
+    and the app launches. The notification click was already confirmed manually.
+
+Still open:
+
+1. `156G` is a plan only; do not claim Windows daemon parity in the 159 report.
+2. Floating-pane restore on Windows was verified at `113202b`; the hosts/autocomplete changes do
+   not touch the persistence path, so it was not repeated on `ee2fbb5`.
