@@ -148,3 +148,24 @@ Same commit (`e652c42`), Ubuntu WSL2, shallow clone on ext4, Rust 1.99.1:
 loader/sandbox, then floating-pane persistence in the daemon layout schema. The 160 worklog already
 contains the layer order, stage breakdown, test plan and risks. Do not write the Lua ADR before the
 loader exists.
+
+
+## Follow-up after checkpoint 5
+
+The hosts manager is now a row-first responsive grid (1 column below 900 pt, 2 from 900 pt, 3 from
+1400 pt) with unit-tested width math. Platform squares became vivid Oklab gradient tiles with
+bundled white Simple Icons SVGs; no icon-pack dependency was added. Classic SSH panes show a
+static grey `Classic` badge instead of a dead Blocks toggle, and the SSH closed state is a
+bottom-right alert rather than a centered yellow modal.
+
+The Windows SSH fallback was fixed at the root: the Bash probe is now POSIX-guarded with
+`unset NEXUS_WINDOWS &&`, so cmd/PowerShell short-circuits before `bash` and the pane opens the
+default remote shell. This was confirmed live from macOS against `192.168.3.60`. Enhanced Linux
+exit codes and Ctrl+C were confirmed on a local Ubuntu container and on `95.182.114.99` (`false`
+→ red `exit 1`; `sleep 30` + Ctrl+C → orange `interrupted`). The zsh OSC 7 `#` escaping bug has a
+contract test. The icon generator now produces thirteen candidates and a new review sheet; the mascots are
+smooth and use a top-opaque/bottom-translucent glyph gradient.
+
+macOS after the follow-up: fmt, clippy and i18n audits pass; `nexus-ui` 277 tests and `nexus-ssh`
+tests pass; the icon check reports 45 files. Windows native tests/clippy are rerun from the pushed
+commit. The only remaining GUI checks need an interactive Windows session; SSH lands in session 0.

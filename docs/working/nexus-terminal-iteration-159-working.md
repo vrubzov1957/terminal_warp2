@@ -1170,7 +1170,7 @@ Same commit (`e652c42`), shallow clone on ext4 (not `/mnt/d`), Rust 1.99.1:
 
 ### 17.5 Icon candidates (low priority)
 
-Four bright candidates were generated next to the shipping icon; `assets/icons/NexusTerminal.icns`
+Five bright candidates were generated next to the shipping icon; `assets/icons/NexusTerminal.icns`
 and the current PNG/SVG are untouched. Stops are authored in OKLCH and converted to sRGB by
 `tools/icons/generate_icon_variants.py`, which emits SVG plus 1024/512/256 PNGs and a contact sheet.
 Variants: Aurora (pink→violet→cyan→mint), Solar Flare (lime→amber→coral→pink), Electric
@@ -1187,3 +1187,100 @@ sheen, low-opacity grain and the macOS squircle radius. Regenerate with `just ic
 4. Bundled-`.app` notification click test.
 5. Widen the Russian catalog beyond 28/68 ids.
 6. Report/CHANGELOG/roadmap are written; icon selection is deferred.
+
+
+## 18. Follow-up fixes after checkpoint 5
+
+### 18.1 Hosts manager responsive grid
+
+The hosts manager is now a row-first wrapping grid instead of a stacked list. Breakpoints are
+derived from the window width: one full-width card below 900 pt, two columns from 900 pt, three
+from 1400 pt. Cards keep normal 8 pt gaps, the grid starts at the content edge, and the page
+budget subtracts the scrollbar gutter so two cards never wrap into one column. The math lives in
+`hosts_grid_columns` / `hosts_grid_card_width` and is covered by two unit tests
+(`hosts_grid_uses_one_two_and_three_columns_at_the_documented_breakpoints`,
+`hosts_grid_cards_fit_one_row_without_wrapping`).
+
+Visual evidence: `/tmp/nexus-visual-159-hostgrid10` (960 pt, two columns), `-hostgrid14` (1450 pt,
+three columns), `-hostgrid-narrow` (700 pt, one column). All fill horizontally before wrapping.
+
+The hosts-screen text was harmonized: host name 11.5, search input 11.5, toolbar buttons 10.5,
+saved count 10.0, status 9.5, address 10.0, section title 13.0, empty-state title 11.5.
+
+### 18.2 Vivid platform tiles
+
+The solid dark platform square became a 135-degree Oklab gradient tile with a white platform SVG,
+matching the settings section icons. Glyphs are individual Simple Icons SVGs (CC0) compiled in
+with `include_bytes!`; no icon-pack dependency was added. `server.svg` and `windows.svg` are local
+drawings. The label next to the tile uses a brighter companion accent so it stays readable on the
+dark chrome.
+
+Evidence: `/tmp/nexus-visual-159-platforms/platforms.png` shows all eleven platforms (server,
+Linux, Ubuntu, Debian, Fedora, RHEL, CentOS, Alpine, Arch, macOS, Windows).
+
+### 18.3 Classic SSH presentation
+
+A classic SSH pane now shows a static grey `Classic` badge in the pane header: no pointer cursor,
+no hover, no click handler, and a tooltip explaining that block mode needs Bash integration on the
+remote host. Enhanced/local panes keep the working `Blocks`/`Classic` toggle. Evidence:
+`/tmp/nexus-visual-159-classic-badge/classic.png`.
+
+### 18.4 SSH closed state is a bottom-right alert
+
+The centered yellow modal was replaced by a bottom-right alert built like the reconnect toast:
+`surface_raised`, tinted border, rounded-xl, shadow, icon circle, title, host, detail and a hint.
+It no longer blanks the tab and stays visible on direct (classic) SSH tabs. Evidence:
+`/tmp/nexus-visual-159-ssh-alert/connected.png`.
+
+### 18.5 Windows SSH fallback actually opens the default shell
+
+The earlier Windows guard only covered hosts explicitly marked `platform = "windows"`. An
+auto-detected Windows host with Git Bash or WSL `bash` on PATH answered the Bash probe with
+`uname = Linux`, so the POSIX launcher was injected into cmd and died on `true`. The probe now
+starts with `unset NEXUS_WINDOWS &&`; cmd/PowerShell short-circuits before `bash`, the probe
+fails, and the pane falls back to a live classic shell. Unit tests:
+`enhanced_probe_is_guarded_against_non_posix_shells`,
+`bash_probe_rejects_git_bash_behind_a_windows_openssh_server`,
+`bash_probe_accepts_linux_uname`.
+
+Live evidence: `/tmp/nexus-visual-159-ssh-win2/output.png` and
+`/tmp/nexus-visual-159-classic-badge/classic.png` show the Windows banner and `C:\Users\User>`
+prompt in a Classic pane, with no injected-command error.
+
+### 18.6 Enhanced Linux exit codes and signals
+
+Against a local Ubuntu 24.04 sshd container and the real host `95.182.114.99`:
+
+| Case | Result |
+|---|---|
+| `false` | red dot, `exit 1`, faint red block fill (`/tmp/nexus-visual-159-enhanced2/failed.png`) |
+| `sleep 30` + Ctrl+C | orange dot, `3.00 s`, `interrupted` (`/tmp/nexus-visual-159-enhanced/running.png`) |
+| real host `95.182.114.99` | Enhanced connection + `false` → `exit 1` (`/tmp/nexus-visual-159-95/failed.png`) |
+
+### 18.7 Icon candidates expanded
+
+`tools/icons/generate_icon_variants.py` now draws fox, cat, owl, whale, rocket, ghost, jellyfish
+and Nexus orb marks on new OKLCH gradients. The mascots use curves and round caps, and their main
+fill is a vertical gradient: opaque white at the top, about 62 % opaque at the bottom, so the
+background shows through the lower body like the Rex dinosaur. The preview is a 4-column review
+sheet with a blurred colour halo behind each tile. Thirteen candidates plus the shipping icon are
+in `assets/icons/candidates/preview.png`; the shipping ICNS is unchanged.
+
+### 18.8 macOS checks after the follow-up
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | passed |
+| `clippy -p nexus-ssh -p nexus-ui --all-targets -- -D warnings` | passed |
+| `test -p nexus-ui` | 277 passed, 0 failed |
+| `test -p nexus-ssh` | passed |
+| `test -p nexus-session --test shell_integration_zsh` | 1 passed |
+| `i18n_catalog.py --check --report` | 28/68 (41.2 %), no dead keys |
+| `generate_icon_variants.py --check` | 45 files |
+
+### 18.9 Remaining for a Windows GUI session
+
+The SSH bench is headless (session 0), so the Windows-local GUI checks still need an interactive
+session: the scroll-to-current-block click, block separators and the duplicated prompt row. The
+ConPTY integration suite already covers prompt leakage and one-line output; the GUI click itself
+is not observable from SSH.
