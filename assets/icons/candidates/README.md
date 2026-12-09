@@ -15,12 +15,18 @@ shipping icon until a winner is chosen.
 | `nexus-cat.*` | indigo → violet → amber | Night-cat mascot with whiskers. |
 | `nexus-owl.*` | teal → blue → violet | Owl mascot with accent eyes. |
 | `nexus-whale.*` | ocean blue → deep violet | Whale mascot with a water spout. |
-| `nexus-rocket.*` | lime → amber → coral → magenta | Launch mark for the "new session" idea. |
-| `nexus-cube.*` | mint → cyan → indigo → violet | Abstract Nexus cube. |
+| `nexus-rocket.*` | lime → amber → coral → magenta | Rounded launch mark for "new session". |
+| `nexus-ghost.*` | cyan → blue → violet → pink | Friendly ghost with a wavy hem. |
+| `nexus-jellyfish.*` | aqua → blue → violet | Jellyfish with four round tentacles. |
+| `nexus-orb.*` | mint → cyan → indigo → violet | Smooth Nexus orb with two orbit rings. |
 
-`preview.png` is a 4-column review sheet: the shipping icon, five prompt variants, and six
+`preview.png` is a 4-column review sheet: the shipping icon, five prompt variants, and eight
 mascot/abstract experiments. Each candidate exists as an SVG plus 1024/512/256 PNGs. The sheet
 adds a blurred colour halo behind every tile so the OKLCH gradients read on a dark desktop.
+
+Mascot silhouettes are drawn with curves and round caps, not sharp polygons. Their main fill is
+`url(#glyph)`: opaque white at the top and about 62 % opaque at the bottom, so the gradient shows
+through the lower body like the Rex dinosaur.
 
 Regenerate with:
 

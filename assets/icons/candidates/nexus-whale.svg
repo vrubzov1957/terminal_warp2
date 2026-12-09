@@ -7,6 +7,11 @@
       <stop offset="0.82" stop-color="#7d72ff"/>
       <stop offset="1.00" stop-color="#a454d7"/>
     </linearGradient>
+    <linearGradient id="glyph" x1="0.5" y1="0.04" x2="0.5" y2="0.96">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.90"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.62"/>
+    </linearGradient>
     <radialGradient id="sheen" cx="0.27" cy="0.16" r="0.82">
       <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
       <stop offset="0.46" stop-color="#ffffff" stop-opacity="0.09"/>
@@ -41,11 +46,10 @@
       </g>
 
   <g filter="url(#glyph-shadow)">
-    <path d="M246 566Q298 420 500 420 704 420 760 544 792 596 748 626 648 704 478 704 300 704 248 604Z" fill="#ffffff"/>
-    <path d="M724 512Q806 452 814 368 858 470 798 570Z" fill="#ffffff"/>
-    <path d="M306 626Q512 706 722 626" fill="none" stroke="#b8f7ff" stroke-width="22" stroke-linecap="round"/>
-    <circle cx="612" cy="516" r="21" fill="#062a3a"/>
-    <path d="M414 406Q436 320 502 300M414 406Q456 356 472 326"
-          fill="none" stroke="#b8f7ff" stroke-width="18" stroke-linecap="round"/>
+    <path d="M250 560C270 460 360 408 500 408 640 408 736 470 762 552 778 600 748 632 700 644 620 664 400 664 320 644 272 632 242 600 250 560Z" fill="url(#glyph)"/>
+    <path d="M744 552C802 520 822 450 814 380 854 460 852 548 792 596 772 610 752 606 744 592Z" fill="url(#glyph)"/>
+    <path d="M306 620C420 666 604 666 718 620" fill="none" stroke="#b8f7ff" stroke-width="20" stroke-linecap="round" opacity="0.9"/>
+    <circle cx="612" cy="516" r="20" fill="#062a3a"/>
+    <path d="M414 406C436 320 502 300 520 300M414 406C456 356 472 326 486 310" fill="none" stroke="#b8f7ff" stroke-width="18" stroke-linecap="round"/>
   </g>
 </svg>

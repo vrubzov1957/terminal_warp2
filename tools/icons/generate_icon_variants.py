@@ -199,19 +199,49 @@ VARIANTS = (
         mark="rocket",
     ),
     Variant(
-        name="cube",
-        label="Nexus Cube",
+        name="ghost",
+        label="Ghost",
         stops=(
-            (0.00, 0.86, 0.15, 162.0),
-            (0.28, 0.82, 0.16, 190.0),
-            (0.56, 0.76, 0.18, 220.0),
-            (0.80, 0.70, 0.21, 260.0),
-            (1.00, 0.66, 0.22, 300.0),
+            (0.00, 0.84, 0.15, 196.0),
+            (0.28, 0.80, 0.17, 224.0),
+            (0.56, 0.76, 0.19, 258.0),
+            (0.80, 0.72, 0.20, 292.0),
+            (1.00, 0.78, 0.18, 326.0),
+        ),
+        glyph="#ffffff",
+        accent="#ffd166",
+        glyph_shadow="#0b1030",
+        mark="ghost",
+    ),
+    Variant(
+        name="jellyfish",
+        label="Jellyfish",
+        stops=(
+            (0.00, 0.88, 0.14, 178.0),
+            (0.28, 0.82, 0.16, 204.0),
+            (0.56, 0.76, 0.19, 236.0),
+            (0.80, 0.70, 0.21, 272.0),
+            (1.00, 0.66, 0.21, 310.0),
         ),
         glyph="#ffffff",
         accent="#ffe08a",
         glyph_shadow="#061a2c",
-        mark="cube",
+        mark="jellyfish",
+    ),
+    Variant(
+        name="orb",
+        label="Nexus Orb",
+        stops=(
+            (0.00, 0.90, 0.14, 120.0),
+            (0.28, 0.84, 0.16, 158.0),
+            (0.56, 0.78, 0.18, 198.0),
+            (0.80, 0.72, 0.20, 244.0),
+            (1.00, 0.68, 0.21, 292.0),
+        ),
+        glyph="#ffffff",
+        accent="#ffe08a",
+        glyph_shadow="#061a2c",
+        mark="orb",
     ),
 )
 
@@ -265,78 +295,94 @@ def glass_panel(variant: Variant) -> str:
 
 
 def render_mark(variant: Variant) -> str:
-    """Return the glyph group for a candidate. White carries the silhouette; the accent is a
-    small identity detail (muzzle, eye ring, flame) and the shadow keeps it legible on light
-    gradient stops."""
-    glyph = variant.glyph
+    """Return the glyph group for a candidate.
+
+    Main silhouettes use ``url(#glyph)``: opaque white at the top and slightly translucent at the
+    bottom, so the gradient background shows through the lower body like the Rex mascot. Shapes
+    use curves and round caps rather than sharp polygons, and the accent only carries a small
+    identity detail (muzzle, beak, tentacle glow, orbit ring)."""
     accent = variant.accent
     shadow = variant.glyph_shadow
     marks = {
         "prompt": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M302 336 470 512 302 688" fill="none" stroke="{glyph}"
+    <path d="M302 336 470 512 302 688" fill="none" stroke="url(#glyph)"
           stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M534 690h206" fill="none" stroke="{glyph}"
+    <path d="M534 690h206" fill="none" stroke="url(#glyph)"
           stroke-width="64" stroke-linecap="round"/>
     <circle cx="758" cy="292" r="38" fill="{accent}" opacity="0.92"/>
   </g>""",
         "fox": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M322 382 392 236 456 378Z" fill="{accent}"/>
-    <path d="M702 382 632 236 568 378Z" fill="{accent}"/>
-    <path d="M322 372Q512 306 702 372L674 648Q512 796 350 648Z" fill="{glyph}"/>
-    <path d="M402 548Q512 674 622 548Q512 720 402 548Z" fill="{accent}"/>
-    <circle cx="434" cy="494" r="27" fill="{shadow}"/>
-    <circle cx="590" cy="494" r="27" fill="{shadow}"/>
-    <circle cx="512" cy="584" r="20" fill="{shadow}"/>
+    <path d="M306 398C290 312 318 250 366 230 424 284 452 342 464 402Z" fill="url(#glyph)"/>
+    <path d="M718 398C734 312 706 250 658 230 600 284 572 342 560 402Z" fill="url(#glyph)"/>
+    <path d="M330 390C420 354 604 354 694 390 712 502 686 612 620 678 560 738 464 738 404 678 338 612 312 502 330 390Z" fill="url(#glyph)"/>
+    <path d="M424 566C470 618 554 618 600 566 588 666 548 704 512 704 476 704 436 666 424 566Z" fill="{accent}" opacity="0.92"/>
+    <circle cx="432" cy="492" r="26" fill="{shadow}"/>
+    <circle cx="592" cy="492" r="26" fill="{shadow}"/>
+    <circle cx="512" cy="590" r="17" fill="{shadow}"/>
   </g>""",
         "cat": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M330 408 356 218 486 350Z" fill="{glyph}"/>
-    <path d="M694 408 668 218 538 350Z" fill="{glyph}"/>
-    <circle cx="512" cy="520" r="228" fill="{glyph}"/>
-    <circle cx="430" cy="500" r="27" fill="{shadow}"/>
-    <circle cx="594" cy="500" r="27" fill="{shadow}"/>
-    <path d="M490 566h44l-22 24Z" fill="{accent}"/>
-    <path d="M338 584h118M338 626h108M686 584H568M686 626H578"
-          stroke="{accent}" stroke-width="12" stroke-linecap="round" opacity="0.9"/>
+    <path d="M326 420C316 332 340 258 384 232 440 278 470 342 480 410Z" fill="url(#glyph)"/>
+    <path d="M698 420C708 332 684 258 640 232 584 278 554 342 544 410Z" fill="url(#glyph)"/>
+    <path d="M512 296C648 296 736 396 736 528 736 662 646 744 512 744 378 744 288 662 288 528 288 396 376 296 512 296Z" fill="url(#glyph)"/>
+    <circle cx="430" cy="512" r="27" fill="{shadow}"/>
+    <circle cx="594" cy="512" r="27" fill="{shadow}"/>
+    <path d="M490 574C500 566 524 566 534 574 530 590 520 600 512 606 504 600 494 590 490 574Z" fill="{accent}"/>
+    <path d="M340 590C380 604 408 608 432 608M340 636C380 642 408 640 430 636M684 590C644 604 616 608 592 608M684 636C644 642 616 640 594 636" fill="none" stroke="{accent}" stroke-width="12" stroke-linecap="round" opacity="0.9"/>
   </g>""",
         "owl": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M342 386 302 244 456 336Z" fill="{glyph}"/>
-    <path d="M682 386 722 244 568 336Z" fill="{glyph}"/>
-    <path d="M512 318C660 318 742 438 742 558 742 700 640 766 512 766 384 766 282 700 282 558 282 438 364 318 512 318Z" fill="{glyph}"/>
-    <circle cx="430" cy="520" r="82" fill="{shadow}"/>
-    <circle cx="594" cy="520" r="82" fill="{shadow}"/>
+    <path d="M332 360C302 292 306 244 332 224 378 260 410 300 432 344Z" fill="url(#glyph)"/>
+    <path d="M692 360C722 292 718 244 692 224 646 260 614 300 592 344Z" fill="url(#glyph)"/>
+    <path d="M512 300C660 300 748 420 748 548 748 692 648 766 512 766 376 766 276 692 276 548 276 420 364 300 512 300Z" fill="url(#glyph)"/>
+    <circle cx="430" cy="520" r="84" fill="{shadow}"/>
+    <circle cx="594" cy="520" r="84" fill="{shadow}"/>
     <circle cx="430" cy="520" r="38" fill="{accent}"/>
     <circle cx="594" cy="520" r="38" fill="{accent}"/>
-    <path d="M512 566 472 628 552 628Z" fill="{accent}"/>
+    <path d="M512 556C530 556 542 572 538 590L512 640 486 590C482 572 494 556 512 556Z" fill="{accent}"/>
   </g>""",
         "whale": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M246 566Q298 420 500 420 704 420 760 544 792 596 748 626 648 704 478 704 300 704 248 604Z" fill="{glyph}"/>
-    <path d="M724 512Q806 452 814 368 858 470 798 570Z" fill="{glyph}"/>
-    <path d="M306 626Q512 706 722 626" fill="none" stroke="{accent}" stroke-width="22" stroke-linecap="round"/>
-    <circle cx="612" cy="516" r="21" fill="{shadow}"/>
-    <path d="M414 406Q436 320 502 300M414 406Q456 356 472 326"
-          fill="none" stroke="{accent}" stroke-width="18" stroke-linecap="round"/>
+    <path d="M250 560C270 460 360 408 500 408 640 408 736 470 762 552 778 600 748 632 700 644 620 664 400 664 320 644 272 632 242 600 250 560Z" fill="url(#glyph)"/>
+    <path d="M744 552C802 520 822 450 814 380 854 460 852 548 792 596 772 610 752 606 744 592Z" fill="url(#glyph)"/>
+    <path d="M306 620C420 666 604 666 718 620" fill="none" stroke="{accent}" stroke-width="20" stroke-linecap="round" opacity="0.9"/>
+    <circle cx="612" cy="516" r="20" fill="{shadow}"/>
+    <path d="M414 406C436 320 502 300 520 300M414 406C456 356 472 326 486 310" fill="none" stroke="{accent}" stroke-width="18" stroke-linecap="round"/>
   </g>""",
         "rocket": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M512 238C642 352 684 498 642 662L382 662C340 498 382 352 512 238Z" fill="{glyph}"/>
-    <circle cx="512" cy="472" r="72" fill="{accent}"/>
-    <path d="M386 596 292 726 418 684Z" fill="{glyph}"/>
-    <path d="M638 596 732 726 606 684Z" fill="{glyph}"/>
-    <path d="M462 700Q512 812 562 700" fill="{accent}"/>
-    <path d="M512 742Q512 780 512 806" stroke="{accent}" stroke-width="20" stroke-linecap="round"/>
+    <path d="M512 238C640 350 682 496 640 660L384 660C342 496 384 350 512 238Z" fill="url(#glyph)"/>
+    <circle cx="512" cy="470" r="72" fill="{accent}"/>
+    <path d="M388 600C348 636 322 684 300 728 360 712 402 688 424 672Z" fill="url(#glyph)"/>
+    <path d="M636 600C676 636 702 684 724 728 664 712 622 688 600 672Z" fill="url(#glyph)"/>
+    <path d="M462 700C484 764 540 764 562 700 540 690 484 690 462 700Z" fill="{accent}"/>
   </g>""",
-        "cube": f"""
+        "ghost": f"""
   <g filter="url(#glyph-shadow)">
-    <path d="M512 242 748 378 748 648 512 784 276 648 276 378Z"
-          fill="none" stroke="{glyph}" stroke-width="46" stroke-linejoin="round"/>
-    <path d="M512 242V510M276 378 512 510 748 378" fill="none"
-          stroke="{accent}" stroke-width="28" stroke-linejoin="round"/>
-    <circle cx="512" cy="510" r="30" fill="{accent}"/>
+    <path d="M512 240C630 240 700 340 700 470L700 712C670 692 640 732 610 712 580 692 550 732 520 712 490 692 460 732 430 712 400 692 370 732 340 712L340 470C340 340 394 240 512 240Z" fill="url(#glyph)"/>
+    <ellipse cx="450" cy="466" rx="27" ry="34" fill="{shadow}"/>
+    <ellipse cx="574" cy="466" rx="27" ry="34" fill="{shadow}"/>
+    <circle cx="398" cy="540" r="22" fill="{accent}" opacity="0.8"/>
+    <circle cx="626" cy="540" r="22" fill="{accent}" opacity="0.8"/>
+  </g>""",
+        "jellyfish": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M300 520C300 360 400 280 512 280 624 280 724 360 724 520 660 548 364 548 300 520Z" fill="url(#glyph)"/>
+    <path d="M372 534C350 620 392 682 370 744M452 540C430 626 472 688 450 750M532 540C554 626 512 688 534 750M612 534C634 620 592 682 614 744" fill="none" stroke="url(#glyph)" stroke-width="30" stroke-linecap="round"/>
+    <circle cx="452" cy="438" r="22" fill="{shadow}"/>
+    <circle cx="572" cy="438" r="22" fill="{shadow}"/>
+    <path d="M492 492C500 500 524 500 532 492" fill="none" stroke="{shadow}" stroke-width="12" stroke-linecap="round"/>
+    <circle cx="512" cy="360" r="18" fill="{accent}" opacity="0.8"/>
+  </g>""",
+        "orb": f"""
+  <g filter="url(#glyph-shadow)">
+    <circle cx="512" cy="512" r="206" fill="none" stroke="url(#glyph)" stroke-width="48"/>
+    <ellipse cx="512" cy="512" rx="330" ry="128" fill="none" stroke="{accent}" stroke-width="30" transform="rotate(-24 512 512)"/>
+    <ellipse cx="512" cy="512" rx="330" ry="128" fill="none" stroke="{accent}" stroke-width="30" transform="rotate(58 512 512)" opacity="0.75"/>
+    <circle cx="512" cy="512" r="72" fill="url(#glyph)"/>
+    <circle cx="512" cy="512" r="26" fill="{accent}"/>
   </g>""",
     }
     return marks[variant.mark]
@@ -347,6 +393,11 @@ def render_svg(variant: Variant) -> str:
   <defs>
     <linearGradient id="bg" x1="0.06" y1="0.00" x2="0.94" y2="1.00">
 {gradient_stops(variant)}
+    </linearGradient>
+    <linearGradient id="glyph" x1="0.5" y1="0.04" x2="0.5" y2="0.96">
+      <stop offset="0" stop-color="{variant.glyph}" stop-opacity="1"/>
+      <stop offset="0.55" stop-color="{variant.glyph}" stop-opacity="0.90"/>
+      <stop offset="1" stop-color="{variant.glyph}" stop-opacity="0.62"/>
     </linearGradient>
     <radialGradient id="sheen" cx="0.27" cy="0.16" r="0.82">
       <stop offset="0" stop-color="#ffffff" stop-opacity="{variant.sheen:.2f}"/>

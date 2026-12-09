@@ -1,11 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <linearGradient id="bg" x1="0.06" y1="0.00" x2="0.94" y2="1.00">
-      <stop offset="0.00" stop-color="#63efb3"/>
-      <stop offset="0.28" stop-color="#00e4db"/>
-      <stop offset="0.56" stop-color="#00c9ff"/>
-      <stop offset="0.80" stop-color="#4899ff"/>
-      <stop offset="1.00" stop-color="#a968ff"/>
+      <stop offset="0.00" stop-color="#54f5d7"/>
+      <stop offset="0.28" stop-color="#00e1f3"/>
+      <stop offset="0.56" stop-color="#00c0ff"/>
+      <stop offset="0.80" stop-color="#748eff"/>
+      <stop offset="1.00" stop-color="#b964f0"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0.5" y1="0.04" x2="0.5" y2="0.96">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.90"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.62"/>
     </linearGradient>
     <radialGradient id="sheen" cx="0.27" cy="0.16" r="0.82">
       <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
@@ -41,10 +46,11 @@
       </g>
 
   <g filter="url(#glyph-shadow)">
-    <path d="M512 242 748 378 748 648 512 784 276 648 276 378Z"
-          fill="none" stroke="#ffffff" stroke-width="46" stroke-linejoin="round"/>
-    <path d="M512 242V510M276 378 512 510 748 378" fill="none"
-          stroke="#ffe08a" stroke-width="28" stroke-linejoin="round"/>
-    <circle cx="512" cy="510" r="30" fill="#ffe08a"/>
+    <path d="M300 520C300 360 400 280 512 280 624 280 724 360 724 520 660 548 364 548 300 520Z" fill="url(#glyph)"/>
+    <path d="M372 534C350 620 392 682 370 744M452 540C430 626 472 688 450 750M532 540C554 626 512 688 534 750M612 534C634 620 592 682 614 744" fill="none" stroke="url(#glyph)" stroke-width="30" stroke-linecap="round"/>
+    <circle cx="452" cy="438" r="22" fill="#061a2c"/>
+    <circle cx="572" cy="438" r="22" fill="#061a2c"/>
+    <path d="M492 492C500 500 524 500 532 492" fill="none" stroke="#061a2c" stroke-width="12" stroke-linecap="round"/>
+    <circle cx="512" cy="360" r="18" fill="#ffe08a" opacity="0.8"/>
   </g>
 </svg>

@@ -7,6 +7,11 @@
       <stop offset="0.82" stop-color="#4ef2aa"/>
       <stop offset="1.00" stop-color="#aaf06a"/>
     </linearGradient>
+    <linearGradient id="glyph" x1="0.5" y1="0.04" x2="0.5" y2="0.96">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.90"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.62"/>
+    </linearGradient>
     <radialGradient id="sheen" cx="0.27" cy="0.16" r="0.82">
       <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
       <stop offset="0.46" stop-color="#ffffff" stop-opacity="0.09"/>
@@ -41,9 +46,9 @@
       </g>
 
   <g filter="url(#glyph-shadow)">
-    <path d="M302 336 470 512 302 688" fill="none" stroke="#ffffff"
+    <path d="M302 336 470 512 302 688" fill="none" stroke="url(#glyph)"
           stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M534 690h206" fill="none" stroke="#ffffff"
+    <path d="M534 690h206" fill="none" stroke="url(#glyph)"
           stroke-width="64" stroke-linecap="round"/>
     <circle cx="758" cy="292" r="38" fill="#ffd166" opacity="0.92"/>
   </g>
