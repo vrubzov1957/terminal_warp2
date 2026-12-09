@@ -183,8 +183,9 @@ from the system kernel32.dll only.
 Where things live
 -----------------
 Settings, session history and logs are kept per user, outside this folder, under the
-standard app-data locations (%APPDATA%\NexusTerminal and %LOCALAPPDATA%\NexusTerminal),
-so you can delete or move this folder at any time.
+standard app-data locations (%APPDATA%\nexus\NexusTerminal and
+%LOCALAPPDATA%\nexus\NexusTerminal), so you can delete or move this folder at any time.
+Set NEXUS_DATA_DIR, NEXUS_CONFIG_DIR and NEXUS_CACHE_DIR to relocate them explicitly.
 
 Layout
 ------
@@ -206,12 +207,9 @@ CLI
 ---
 The daemon prepends this folder to PATH inside every pane, so `nexus` works immediately:
 
-    .
-exus.exe version
-    .
-exus.exe new work
-    .
-exus.exe split
+    .\nexus.exe version
+    .\nexus.exe new work
+    .\nexus.exe split
 
 From a normal PowerShell window, use the full path or add this folder to PATH.
 
