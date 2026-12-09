@@ -1,7 +1,8 @@
 # Working document: iteration 156F — cross-platform daemon and multiplexer parity
 
-> **Document status: PLANNED — no implementation in this revision.**
-> Started: 2026-12-09 · Last updated: 2026-12-09
+> **Document status: IN PROGRESS — the local Windows/Linux slice is implemented on
+> `feature/156fg-cross-platform-daemon`; see the 156G implementation log and ADR-0064.**
+> Started: 2026-12-09 · Last updated: 2026-12-10
 > Depends on 156C-2 (daemon-owned layout), 156E (desktop packaging) and 157 (remote transport).
 > This document is the implementation plan and the handoff. It describes the target, the gaps,
 > the work breakdown and the exact verification hosts. It does not change product code.

@@ -1,10 +1,13 @@
 # Working document: iteration 156G — Windows client/server and daemon lifecycle
 
-> **Document status: PLANNED — no product code in this revision.**
-> Started: 2026-12-09 · Last updated: 2026-12-09
+> **Document status: IN PROGRESS — implementation started 2026-12-10.**
+> Started: 2026-12-09 · Last updated: 2026-12-10
 > Parent plan: `docs/working/nexus-terminal-iteration-156F-working.md` (cross-platform parity).
 > This document narrows 156F to the Windows transport and lifecycle slice that iteration 159
-> could not verify.
+> could not verify. 156F and 156G share one implementation branch and one verification matrix;
+> the remote Windows-client-to-Linux-daemon slice stays a separate decision.
+>
+> Branch: `feature/156fg-cross-platform-daemon` (from `packaging/windows-linux`).
 
 ## 1. Why this iteration exists
 
@@ -237,3 +240,43 @@ Total: roughly five to six working days on the existing bench, assuming no named
 The critical path is G1; G2–G4 can overlap once a single client can connect and run one command.
 The interactive Windows session is required for G3 and the final visual evidence; the transport and
 CLI tests run over the existing SSH bench.
+
+## 11. Implementation log (2026-12-10)
+
+### 11.1 Scope merge with 156F
+
+156F and 156G are the same architectural slice: a real multiplatform local client/server. This
+branch implements the local Windows and Linux path plus the shared test/CI surface; the Windows
+client-to-Linux-daemon remote transport (156F Stage 5) is a separate decision and is not claimed
+here.
+
+### 11.2 Transport decision — AF_UNIX, not named pipes
+
+The plan assumed `CreateNamedPipeW`. The workspace forbids unsafe code, and the daemon needs a
+nonblocking `accept` that returns `WouldBlock` plus read/write timeouts, cloning and shutdown.
+Windows 10 1803+ has AF_UNIX sockets, and `uds_windows` (already in the dependency graph) exposes
+the same std-shaped API. The Windows `nexus-ipc::platform` module therefore mirrors the Unix module.
+The full decision is ADR-0064; ADR-0048 was updated to point at it.
+
+### 11.3 Done on the branch
+
+- `crates/nexus-ipc`: Windows `LocalStream`/`LocalListener` over `uds_windows`; nonblocking accept,
+  timeouts, `try_clone`, `shutdown`, endpoint removal.
+- `crates/nexus-ipc/src/paths.rs`: Windows endpoint is
+  `%TEMP%\nexus-<account>-<fnv1a(data_dir)>\d.sock`; `ensure_directory` creates the runtime
+  directory; isolated data dirs get distinct endpoints.
+- `crates/nexus-ipc/src/platform.rs`: transport round-trip, two-client, read-timeout and
+  peer-shutdown tests that run on both Unix and Windows.
+- `crates/nexus-daemon/tests/daemon_client.rs` and `crates/nexus-cli/tests/cli_daemon.rs`: removed
+  `#![cfg(unix)]`, isolated `NEXUS_DATA_DIR`/`NEXUS_CONFIG_DIR`/`NEXUS_CACHE_DIR`, and added
+  platform shell/command helpers (cmd.exe for the daemon echo pane, PowerShell for the CLI e2e).
+- Windows `nexus-ipc` test run: 8/8 passed, including both Windows path tests.
+- macOS `nexus-daemon --test daemon_client` 7/7 and `nexus-cli --test cli_daemon` 4/4 still pass.
+
+### 11.4 Next
+
+1. Run the un-gated daemon and CLI tests on Windows; fix platform assumptions.
+2. Prove the GUI daemon path: `NEXUS_SESSION_BACKEND=daemon`, close the window, reopen, same pane.
+3. Add the acceptance profile to `scripts/visual_test.py` and capture the evidence.
+4. Run the Windows workspace gates and the package verifier; then re-run the macOS regression.
+5. Update the Windows README, 156F status, report and CHANGELOG.

@@ -234,9 +234,12 @@ fn daemon_survives_client_close_and_reattaches_the_same_pane() {
         "the shell's startup output never crossed the daemon socket"
     );
 
-    io.handle
-        .write_raw(b"echo nexus-input-test\n".to_vec())
-        .expect("input write");
+    // cmd.exe needs a carriage return to submit an interactive line; the Unix shell accepts LF.
+    #[cfg(unix)]
+    let input = b"echo nexus-input-test\n".to_vec();
+    #[cfg(windows)]
+    let input = b"echo nexus-input-test\r\n".to_vec();
+    io.handle.write_raw(input).expect("input write");
     assert!(
         wait_for_text(&io, "nexus-input-test"),
         "input written by the client never reached the pane and came back as a frame"

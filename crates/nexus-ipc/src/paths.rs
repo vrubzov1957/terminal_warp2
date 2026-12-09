@@ -106,6 +106,12 @@ impl DaemonPaths {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
         }
+        // Windows `rename` refuses to replace an existing file. A crashed daemon can leave a
+        // record behind; the replacement daemon must be able to overwrite it.
+        #[cfg(windows)]
+        if self.record.exists() {
+            fs::remove_file(&self.record)?;
+        }
         fs::rename(temporary, &self.record)
     }
 

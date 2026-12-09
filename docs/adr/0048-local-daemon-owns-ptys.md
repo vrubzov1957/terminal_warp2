@@ -237,9 +237,10 @@ client.
   directory hash (`$TMPDIR/nexus-<uid>-<hash>/d.sock`), because `sockaddr_un` is limited to about
   104 bytes on macOS and the Application Support path is already close to that for long user names
   or an isolated test `HOME`. The record, log, lock and archive stay in Application Support.
-- Windows has a named-pipe API behind the same `nexus-ipc::platform` functions. It is compile-gated
-  and currently returns `Unsupported`, so the GUI falls back to inproc. Live Windows verification
-  is deferred; the report records this explicitly.
+- Windows has the same local-socket contract behind the same `nexus-ipc::platform` functions. 156G
+  implemented it with AF_UNIX sockets through `uds_windows` (Windows 10 1803+), not named pipes;
+  the decision and its consequences are recorded in ADR-0064. The endpoint is a short per-user temp
+  path derived from the data-directory hash.
 - No TCP listener exists in 156. The same framed protocol is the planned SSH `stdio-bridge`
   contract in 157.
 

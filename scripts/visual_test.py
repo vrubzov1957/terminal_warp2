@@ -1572,21 +1572,13 @@ def main() -> int:
         print(f"[visual-test] restored screenshot: {restored['screenshot']['path']}")
 
     if args.daemon and session.daemon_pid is None:
-        # Windows has no named-pipe transport yet (ADR-0048), so the app legitimately falls back
-        # to in-process sessions there. Every other platform must exercise the daemon.
-        if sys.platform == "win32":
-            print(
-                "[visual-test] WARNING: daemon backend unavailable on Windows; "
-                "the run used in-process sessions"
-            )
-        else:
-            print(
-                "[visual-test] FAIL: --daemon requested but the app stayed in-process",
-                file=sys.stderr,
-            )
+        print(
+            "[visual-test] FAIL: --daemon requested but the app stayed in-process",
+            file=sys.stderr,
+        )
     if (sys.platform == "darwin" and window is None) or not captures:
         status = 3
-    elif args.daemon and sys.platform != "win32" and session.daemon_pid is None:
+    elif args.daemon and session.daemon_pid is None:
         status = 6
     elif args.relaunch and not (
         restored
