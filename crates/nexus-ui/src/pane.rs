@@ -6930,6 +6930,11 @@ impl PaneView {
                         {
                             let tag =
                                 format!("nexus-completion:{}:{}", this.session_id, this.pane_key());
+                            tracing::info!(
+                                target: "nexus::notifications",
+                                %tag,
+                                "posting macOS completion notification"
+                            );
                             cx.show_system_notification(gpui::SystemNotification {
                                 tag: tag.into(),
                                 title: notification.title.into(),

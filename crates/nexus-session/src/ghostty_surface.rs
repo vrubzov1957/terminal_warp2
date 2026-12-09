@@ -834,6 +834,7 @@ impl GhosttySurfaceState {
                 min_absolute_line: absolute,
                 floor_absolute_line: floor,
                 confirmed,
+                prompt_absolute_line: None,
             },
         };
         self.anchors.insert(block_id, anchor);

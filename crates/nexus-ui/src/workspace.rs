@@ -21268,6 +21268,11 @@ fn notification_tag_target(tag: &str) -> Option<(&str, &str)> {
 /// forward. Returns `false` when there is no live workspace or no window, so the caller can
 /// reopen a window before retrying.
 pub fn focus_notification_target(tag: &str, cx: &mut gpui::App) -> bool {
+    tracing::info!(
+        target: "nexus::notifications",
+        %tag,
+        "macOS notification click received"
+    );
     let workspace = NOTIFICATION_WORKSPACE
         .with(|slot| slot.borrow().as_ref().and_then(gpui::WeakEntity::upgrade));
     let Some(workspace) = workspace else {
