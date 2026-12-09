@@ -188,3 +188,20 @@ since iteration 58. `scripts/validate-current.py` now checks the invariants that
 product, and the historical scripts remain in `scripts/` for evidence. ADR-0066 records the
 decision. This is a gate repair, not a reduction of the product contract: `static-validate.py`
 still holds the architecture and the Rust checks still hold the code.
+
+## 11. Versioning
+
+The product version is centralized in `Cargo.toml` (`[workspace.package].version = "0.1.159"`).
+Every crate uses `version.workspace = true`; the daemon, CLI and GUI report the same value through
+`nexus_ipc::paths::product_version()`.
+
+The scheme follows Rex's split: a semver product version plus a separate protocol revision. Nexus
+uses `0.1.<iteration>` (pre-1.0, the patch is the highest delivered iteration) and keeps
+`PROTOCOL_VERSION` as the wire revision (currently 4). 156K is a follow-up slice of 156 and does
+not advance the product iteration, so the version stays `0.1.159`.
+
+macOS `Info.plist` files no longer contain a second copy: they use `__NEXUS_VERSION__` and
+`__NEXUS_BUILD__`, and `scripts/stamp-bundle-version.py` fills them from `Cargo.toml` and the git
+commit count in both the dev bundle and the package. `scripts/verify-package.py` compares the
+stamped `CFBundleShortVersionString` to `Cargo.toml` and rejects a mismatch. `validate-current.py`
+rejects a crate that hardcodes its version or a plist that loses the placeholders.
