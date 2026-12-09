@@ -1205,7 +1205,9 @@ Visual evidence: `/tmp/nexus-visual-159-hostgrid10` (960 pt, two columns), `-hos
 three columns), `-hostgrid-narrow` (700 pt, one column). All fill horizontally before wrapping.
 
 The hosts-screen text was harmonized: host name 11.5, search input 11.5, toolbar buttons 10.5,
-saved count 10.0, status 9.5, address 10.0, section title 13.0, empty-state title 11.5.
+saved count 10.0, status 9.5, address 10.0, section title 13.0, empty-state title 11.5. The
+toolbar wraps at narrow widths so "+ New host" is never clipped (evidence:
+`/tmp/nexus-visual-159-narrow-toolbar/narrow.png`).
 
 ### 18.2 Vivid platform tiles
 
