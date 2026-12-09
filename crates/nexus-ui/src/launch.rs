@@ -223,14 +223,17 @@ mod tests {
         values.iter().map(OsString::from).collect()
     }
 
-    /// A real directory as the **product** will see it: `validated_directory` canonicalises, and on
-    /// macOS a temp directory under `/var` canonicalises to `/private/var`. Returning the raw path
-    /// here made every assertion below compare two spellings of the same folder on that host only.
+    /// A real directory exactly as the **product** will see it: `validated_directory`
+    /// canonicalises and then strips the Windows verbatim prefix. On macOS a temp directory under
+    /// `/var` canonicalises to `/private/var`. Returning the raw canonical path here made every
+    /// assertion below compare two spellings of the same folder on those hosts only.
     fn temporary_directory(label: &str) -> PathBuf {
         let directory =
             std::env::temp_dir().join(format!("nexus-launch-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create test directory");
-        std::fs::canonicalize(&directory).expect("canonicalise test directory")
+        strip_verbatim_prefix(
+            std::fs::canonicalize(&directory).expect("canonicalise test directory"),
+        )
     }
 
     #[test]
