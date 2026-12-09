@@ -1666,6 +1666,13 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
             "nexus-daemon binary not found next to the app or on PATH".to_owned(),
         )
     })?;
+    // Windows locks a running executable, so a portable package update cannot replace the daemon
+    // that is already serving panes. Spawn from a versioned copy under the data directory instead:
+    // the new GUI can install and start the new build while the old daemon still owns its file.
+    let binary = prepare_daemon_binary(paths, &binary).unwrap_or_else(|error| {
+        warn!(%error, binary = %binary.display(), "cannot stage a versioned daemon; using the package binary");
+        binary
+    });
     paths.ensure_directory()?;
     rotate_daemon_log(&paths.log);
     launch_daemon(paths, &binary)?;
@@ -1954,6 +1961,116 @@ fn exe_name(stem: &str) -> String {
         format!("{stem}.exe")
     } else {
         stem.to_owned()
+    }
+}
+
+/// Unix can replace a running executable in place, so the package binary is the daemon binary.
+#[cfg(not(windows))]
+fn prepare_daemon_binary(_paths: &DaemonPaths, binary: &Path) -> io::Result<PathBuf> {
+    Ok(binary.to_path_buf())
+}
+
+/// Stage the Windows daemon in `<data>/daemon/bin/<version>-<build-hash>/`.
+///
+/// A running `.exe` is locked on Windows, so extracting a new portable package over the old folder
+/// would fail while the daemon is alive. Rex solves the same problem with a versioned server
+/// bundle; Nexus needs only the daemon executable and its sibling DLLs, so it stages those.
+///
+/// Debug builds and `target/` binaries keep the direct path (fast iteration). Release package
+/// builds are staged; `NEXUS_DAEMON_VERSIONED=1|0` overrides the heuristic for tests.
+#[cfg(windows)]
+fn prepare_daemon_binary(paths: &DaemonPaths, binary: &Path) -> io::Result<PathBuf> {
+    if env::var_os("NEXUS_DAEMON_BIN").is_some() {
+        return Ok(binary.to_path_buf());
+    }
+    let in_cargo_target = binary.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("target")
+    });
+    let enabled = match env::var("NEXUS_DAEMON_VERSIONED").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !in_cargo_target && !cfg!(debug_assertions),
+    };
+    if !enabled {
+        return Ok(binary.to_path_buf());
+    }
+
+    let key = daemon_build_key(binary)?;
+    let root = paths.directory.join("bin");
+    let directory = root.join(&key);
+    let target = directory.join(exe_name("nexus-daemon"));
+    if target.is_file() {
+        prune_versioned_daemons(&root, &directory);
+        return Ok(target);
+    }
+
+    fs::create_dir_all(&directory)?;
+    let temporary = directory.join(format!("{}.tmp", exe_name("nexus-daemon")));
+    fs::copy(binary, &temporary)?;
+    if let Some(parent) = binary.parent() {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_dll = path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+            if is_dll {
+                // The daemon loads Ghostty (and any future runtime DLL) from its own directory.
+                let _ = fs::copy(&path, directory.join(entry.file_name()));
+            }
+        }
+    }
+    if target.exists() {
+        fs::remove_file(&target)?;
+    }
+    fs::rename(&temporary, &target)?;
+    info!(binary = %target.display(), key = %key, "staged a versioned nexus-daemon");
+    prune_versioned_daemons(&root, &directory);
+    Ok(target)
+}
+
+/// Stable per-build key: the semver plus the executable size and modification time. A rebuild
+/// with the same semver still gets a fresh directory, so a running old daemon never blocks it.
+#[cfg(windows)]
+fn daemon_build_key(binary: &Path) -> io::Result<String> {
+    let metadata = fs::metadata(binary)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in metadata
+        .len()
+        .to_le_bytes()
+        .iter()
+        .chain(modified.to_le_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!(
+        "{}-{hash:016x}",
+        nexus_ipc::paths::product_version()
+    ))
+}
+
+/// Best-effort cleanup of older staged daemons. A directory whose executable is still running
+/// cannot be removed on Windows; it is retried on the next start after that daemon exits.
+#[cfg(windows)]
+fn prune_versioned_daemons(root: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != current {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
