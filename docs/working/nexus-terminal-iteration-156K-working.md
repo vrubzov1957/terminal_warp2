@@ -143,3 +143,48 @@ discovery, helper upload, the systemd unit writer and generic remote commands al
 
 This is a Windows client workaround, not a protocol change. On macOS/Linux the same helper is used
 for deterministic timeouts.
+
+## 9. Remote Windows → Linux: verified
+
+The test host is the Windows bench (`D:\Xeon\dev\terminal_warp2`) with Ubuntu 22.04 under WSL2
+(`172.24.244.10`, sshd on port 22). The Windows SSH config uses `wsl-nexus` as the host alias and
+a dedicated key. The helper is the Linux x86_64 `nexus-daemon`, installed with
+`nexus server install ssh://wsl-nexus`; the user service runs with `--idle-timeout 0`.
+
+Verified from the Windows CLI:
+
+- `nexus -S ssh://wsl-nexus status --json` → remote PID, endpoint
+  `/home/user/.local/state/nexus-daemon.sock`, protocol 4;
+- `nexus -S ssh://wsl-nexus new --json remote-e2e -- ping -c 20 127.0.0.1` → remote session and
+  pane;
+- the first client exits, then a second CLI invocation captures the same pane: `icmp_seq` goes
+  from 1–3 to 1–8, so the remote PTY and scrollback survived the detach;
+- `nexus -S ssh://wsl-nexus wait --json <pane>` → `{"alive":false,"exit_code":0,...}`;
+- `nexus -S ssh://wsl-nexus run --json -p <pane> -- ping -c 3 127.0.0.1` → new remote tab;
+- `nexus -S ssh://wsl-nexus split --json -p <pane> -- ping -c 3 127.0.0.1` → remote split.
+
+Measured with `Measure-Command` on the Windows client (each CLI invocation opens a new tunnel):
+
+| Operation | Time |
+|---|---:|
+| `status` (tunnel + handshake + status) | 830 ms |
+| `ls` | 879 ms |
+| `new` | 858 ms |
+| `capture` | 845 ms |
+
+The GUI keeps one tunnel per host, so interactive panes do not pay this cost per frame; the CLI
+pays it once per process, which is the expected trade-off for a stateless command.
+
+The remote layout uses `SessionEndpoint::RemoteDaemon` and the remote daemon's own shell and home.
+`new` with no `--cwd` sends an empty path, which the daemon interprets as its home; a local Windows
+path is never sent to Linux. `run` and `split` reuse the remote layout revision and retry on a
+conflict exactly like local commands.
+
+## 10. Gate decision
+
+The 156K gate no longer runs the iteration-58..127 validators. They were point-in-time checks and
+most of them assert markers that later iterations deliberately replaced; the gate had been red
+since iteration 58. `scripts/validate-current.py` now checks the invariants that still define the
+product, and the historical scripts remain in `scripts/` for evidence. ADR-0066 records the
+decision. This is a gate repair, not a reduction of the product contract: `static-validate.py`
+still holds the architecture and the Rust checks still hold the code.
