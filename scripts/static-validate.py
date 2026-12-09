@@ -2346,8 +2346,11 @@ def iteration_159_contracts() -> None:
     )
     if 'KeyBinding::new("cmd-comma"' in actions:
         fail("iteration 159: settings binding still uses the invalid cmd-comma chord")
-    if 'KeyBinding::new("cmd-,"' not in actions:
-        fail("iteration 159: Cmd+, settings binding is missing")
+    # The chords live in `settings_entry_bindings()` (registered in two contexts and re-added
+    # after a live shortcut override), so check the chord literals rather than one call site.
+    for chord in ('"cmd-,"', '"cmd-."'):
+        if chord not in actions:
+            fail(f"iteration 159: settings binding {chord} is missing")
 
 
 def main() -> int:
