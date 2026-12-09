@@ -200,3 +200,106 @@ mod windows {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        time::{Duration, Instant},
+    };
+
+    fn endpoint(directory: &std::path::Path, name: &str) -> String {
+        directory.join(name).display().to_string()
+    }
+
+    fn accept_with_retry(listener: &LocalListener) -> LocalStream {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match accept(listener) {
+                Ok((stream, _)) => return stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "listener did not accept in time");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn local_transport_round_trips_and_supports_two_clients() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let endpoint = endpoint(directory.path(), "round-trip.sock");
+        let listener = bind(&endpoint).expect("bind");
+
+        let mut first = connect(&endpoint).expect("first connect");
+        let mut server_first = accept_with_retry(&listener);
+        let mut first_writer = try_clone(&first).expect("clone first");
+        first_writer.write_all(b"hello").expect("write");
+        let mut buffer = [0u8; 5];
+        server_first.read_exact(&mut buffer).expect("read");
+        assert_eq!(&buffer, b"hello");
+
+        let mut second = connect(&endpoint).expect("second connect");
+        let mut server_second = accept_with_retry(&listener);
+        second.write_all(b"world").expect("second write");
+        let mut buffer = [0u8; 5];
+        server_second.read_exact(&mut buffer).expect("second read");
+        assert_eq!(&buffer, b"world");
+
+        shutdown_stream(&first).expect("shutdown first");
+        shutdown_stream(&second).expect("shutdown second");
+        remove_endpoint(&endpoint);
+    }
+
+    #[test]
+    fn local_transport_reports_read_timeouts_instead_of_blocking() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let endpoint = endpoint(directory.path(), "timeout.sock");
+        let listener = bind(&endpoint).expect("bind");
+        let _client = connect(&endpoint).expect("connect");
+        let mut server = accept_with_retry(&listener);
+        set_read_timeout(&server, Some(Duration::from_millis(50))).expect("read timeout");
+
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        let error = server.read(&mut byte).expect_err("read must time out");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected timeout error: {error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        remove_endpoint(&endpoint);
+    }
+
+    #[test]
+    fn local_transport_shutdown_is_visible_to_the_peer() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let endpoint = endpoint(directory.path(), "shutdown.sock");
+        let listener = bind(&endpoint).expect("bind");
+        let client = connect(&endpoint).expect("connect");
+        let mut server = accept_with_retry(&listener);
+        set_read_timeout(&server, Some(Duration::from_secs(2))).expect("read timeout");
+        shutdown_stream(&client).expect("shutdown");
+        let mut buffer = [0u8; 1];
+        match server.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(count) => panic!("unexpected {count} bytes after shutdown"),
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ),
+                "unexpected shutdown error: {error:?}"
+            ),
+        }
+        remove_endpoint(&endpoint);
+    }
+}

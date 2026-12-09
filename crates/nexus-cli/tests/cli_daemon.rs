@@ -3,9 +3,7 @@
 //! `cargo test -p nexus-cli` alone may not have built `nexus-daemon`, so the test skips with a
 //! diagnostic in that case. The full workspace gate builds every binary and runs it.
 //!
-//! Unix only: the test uses `/bin/sh`, and the Windows named-pipe transport is still
-//! `Unsupported` (see `nexus-ipc::platform`). The portable unit tests still run on every target.
-#![cfg(unix)]
+//! Runs on macOS, Linux and Windows. The shell and a few commands are chosen per platform.
 
 use nexus_client::DaemonClient;
 use nexus_domain::{ShellConfig, TerminalDimensions, VtEngineKind};
@@ -36,21 +34,72 @@ fn daemon_binary() -> Option<PathBuf> {
     daemon.is_file().then_some(daemon)
 }
 
+fn isolate_home(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("NEXUS_DATA_DIR", home.join("data"))
+        .env("NEXUS_CONFIG_DIR", home.join("config"))
+        .env("NEXUS_CACHE_DIR", home.join("cache"))
+        .env_remove("XDG_DATA_HOME");
+}
+
 fn start_daemon(binary: &Path, endpoint: &Path, home: &Path) -> Daemon {
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("run")
         .arg("--socket")
         .arg(endpoint)
         .arg("--idle-timeout")
         .arg("60")
-        .env("HOME", home)
-        .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("daemon starts");
+        .stderr(Stdio::null());
+    isolate_home(&mut command, home);
+    let child = command.spawn().expect("daemon starts");
     Daemon { child }
+}
+
+#[cfg(unix)]
+fn shell_config() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("/bin/sh")),
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(windows)]
+fn shell_config() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("powershell.exe")),
+        args: vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(unix)]
+fn ok_command() -> &'static str {
+    "true"
+}
+
+#[cfg(windows)]
+fn ok_command() -> &'static str {
+    "Write-Output ok"
+}
+
+#[cfg(unix)]
+fn echo_command(text: &str) -> String {
+    format!("printf '{text}\\n'")
+}
+
+#[cfg(windows)]
+fn echo_command(text: &str) -> String {
+    format!("Write-Output '{text}'")
 }
 
 fn connect_with_retry(endpoint: &Path) -> DaemonClient {
@@ -71,13 +120,7 @@ fn connect_with_retry(endpoint: &Path) -> DaemonClient {
 
 fn shell_spec(home: &Path) -> PaneSpawnSpec {
     PaneSpawnSpec::LocalShell {
-        shell: ShellConfig {
-            executable: Some(PathBuf::from("/bin/sh")),
-            login: false,
-            integration_enabled: false,
-            integration_timeout_ms: 1_000,
-            ..ShellConfig::default()
-        },
+        shell: shell_config(),
         cwd: home.to_path_buf(),
         environment: Vec::new(),
         environment_remove: Vec::new(),
@@ -181,16 +224,8 @@ fn cli_reads_types_and_waits_without_a_gui() {
     assert_eq!(sessions["sessions"][0]["label"], "E2E");
     assert_eq!(sessions["sessions"][0]["panes"], 1);
 
-    let sent = nexus(
-        &endpoint,
-        &[
-            "send",
-            "--pane",
-            PANE_KEY,
-            "--submit",
-            "printf 'CLI-E2E-OK\\n'",
-        ],
-    );
+    let echo = echo_command("CLI-E2E-OK");
+    let sent = nexus(&endpoint, &["send", "--pane", PANE_KEY, "--submit", &echo]);
     assert!(
         sent.status.success(),
         "send failed: {}",
@@ -312,7 +347,7 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
     let endpoint = home.path().join("layout.sock");
     let daemon = start_daemon(&daemon_binary, &endpoint, home.path());
 
-    let new = nexus(&endpoint, &["new", "--json", "studio", "--", "true"]);
+    let new = nexus(&endpoint, &["new", "--json", "studio", "--", ok_command()]);
     assert!(
         new.status.success(),
         "new failed: {}",
@@ -325,7 +360,7 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
 
     let run = nexus(
         &endpoint,
-        &["run", "--json", "-p", &first_pane, "--", "true"],
+        &["run", "--json", "-p", &first_pane, "--", ok_command()],
     );
     assert!(
         run.status.success(),
@@ -345,7 +380,7 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
             "--direction",
             "down",
             "--",
-            "true",
+            ok_command(),
         ],
     );
     assert!(
