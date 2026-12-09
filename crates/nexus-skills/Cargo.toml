@@ -12,9 +12,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
+nexus-domain = { path = "../nexus-domain" }
 nexus-process = { path = "../nexus-process" }
 uuid.workspace = true
-directories.workspace = true
 tracing.workspace = true
 regex.workspace = true
 wait-timeout.workspace = true

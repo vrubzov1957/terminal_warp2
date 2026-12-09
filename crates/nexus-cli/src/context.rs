@@ -68,17 +68,36 @@ impl Context {
             nexus_client::DaemonError::Incompatible { .. }
             | nexus_client::DaemonError::Outdated { .. }
             | nexus_client::DaemonError::Newer { .. } => CliError::Unavailable(error.to_string()),
-            error if self.endpoint.starts_with("ssh://") => CliError::Unavailable(format!(
-                "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
+            error if self.endpoint.starts_with("ssh://") || self.endpoint.starts_with("tcp://") => {
+                CliError::Unavailable(format!(
+                    "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
                  helper with `nexus server install {}`",
-                self.endpoint, self.endpoint
-            )),
+                    self.endpoint, self.endpoint
+                ))
+            }
             error => CliError::Unavailable(format!(
                 "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
                  `nexus server start`",
                 self.endpoint
             )),
         }
+    }
+
+    /// True when this command targets a daemon reached through a tunnel rather than the local
+    /// socket. Layout commands use the remote daemon's own shell and home instead of the client's.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.endpoint.starts_with("ssh://") || self.endpoint.starts_with("tcp://")
+    }
+
+    /// Stable host id for `SessionEndpoint::RemoteDaemon`; falls back to the endpoint when the
+    /// host was passed directly instead of through the inventory.
+    #[must_use]
+    pub fn remote_host_id(&self) -> String {
+        RemoteHostStore::open_default()
+            .ok()
+            .and_then(|store| store.find(&self.endpoint))
+            .map_or_else(|| self.endpoint.clone(), |host| host.id)
     }
 
     /// Raw connection used by lifecycle commands that need to distinguish a protocol mismatch
@@ -89,7 +108,10 @@ impl Context {
 
     /// Start a local daemon when none is running. Only `nexus server start` uses this.
     pub fn connect_or_start(&self) -> Result<DaemonClient> {
-        if self.server.is_some() || self.endpoint.starts_with("ssh://") {
+        if self.server.is_some()
+            || self.endpoint.starts_with("ssh://")
+            || self.endpoint.starts_with("tcp://")
+        {
             return self.connect();
         }
         DaemonClient::connect_or_spawn().map_err(|error| {

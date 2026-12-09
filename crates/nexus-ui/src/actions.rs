@@ -107,9 +107,6 @@ actions!(
         ResetComposerHeight,
         ToggleNotifications,
         ToggleVerticalTabs,
-        SetThemeHorizon,
-        SetThemeHorizonBright,
-        SetThemeLegacy,
         OpenSessionSwitcher,
         NewSession,
         RenameSession,
@@ -214,24 +211,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Toggle Classic / Blocks",
         ["mode", "classic", "blocks"],
         ToggleClassicTerminal
-    ),
-    command!(
-        "set-theme-horizon",
-        "Theme: Horizon",
-        ["appearance", "colors", "theme"],
-        SetThemeHorizon
-    ),
-    command!(
-        "set-theme-horizon-bright",
-        "Theme: Horizon Bright",
-        ["appearance", "colors", "theme", "light"],
-        SetThemeHorizonBright
-    ),
-    command!(
-        "set-theme-legacy",
-        "Theme: Legacy",
-        ["appearance", "colors", "theme", "eva"],
-        SetThemeLegacy
     ),
     command!(
         "toggle-vertical-tabs",
@@ -423,6 +402,420 @@ pub fn command_for(id: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|command| command.id == id)
 }
 
+/// One rebindable shortcut: the stable action id, its Rex-style group, the default chord for this
+/// platform, the GPUI context it lives in, and the factory that turns a chord into a binding.
+///
+/// This table is the single source of truth for user-rebindable shortcuts. The default `init`
+/// array still owns every non-rebindable and context-specific alias; this table is layered on top
+/// and replaced wholesale when the user records a chord. A future Lua config layer compiles into
+/// the same `action id -> chord` map instead of introducing a second keymap model.
+pub struct ShortcutSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub context: &'static str,
+    pub default_chord: &'static str,
+    action_name: fn() -> &'static str,
+    make: fn(&str) -> KeyBinding,
+}
+
+impl ShortcutSpec {
+    /// GPUI's fully-qualified action name, used to remove the previous binding before re-adding.
+    #[must_use]
+    pub fn action_name(&self) -> &'static str {
+        (self.action_name)()
+    }
+
+    #[must_use]
+    pub fn binding(&self, chord: &str) -> KeyBinding {
+        (self.make)(chord)
+    }
+}
+
+macro_rules! shortcut {
+    ($id:literal, $label:literal, $group:literal, $context:literal, $chord:expr, $action:ty) => {
+        ShortcutSpec {
+            id: $id,
+            label: $label,
+            group: $group,
+            context: $context,
+            default_chord: $chord,
+            action_name: <$action as gpui::Action>::name_for_type,
+            make: |chord: &str| KeyBinding::new(chord, <$action>::default(), Some($context)),
+        }
+    };
+}
+
+/// Shortcuts shown in Settings → Keyboard shortcuts.
+///
+/// Only actions that have a single primary binding are listed. Actions with several context
+/// aliases (history, quick open) stay on their built-in bindings so a rebind cannot silently
+/// remove the alias used inside an overlay.
+pub const SHORTCUTS: &[ShortcutSpec] = &[
+    shortcut!(
+        "new-session",
+        "New Session",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-n", "ctrl-n"),
+        NewSession
+    ),
+    shortcut!(
+        "new-tab",
+        "New Tab",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-alt-n", "ctrl-alt-n"),
+        NewTab
+    ),
+    shortcut!(
+        "close-tab",
+        "Close Tab",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-w", "ctrl-w"),
+        CloseTab
+    ),
+    shortcut!(
+        "reopen-closed-tab",
+        "Reopen Closed Tab",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-shift-t", "ctrl-shift-t"),
+        ReopenClosedTab
+    ),
+    shortcut!(
+        "command-palette",
+        "Command Palette",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-p", "ctrl-p"),
+        OpenCommandPalette
+    ),
+    shortcut!(
+        "session-switcher",
+        "Switch Session",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-k", "ctrl-k"),
+        OpenSessionSwitcher
+    ),
+    shortcut!(
+        "open-settings",
+        "Settings",
+        "Workspace",
+        "NexusWorkspace",
+        platform_chord("cmd-,", "ctrl-,"),
+        OpenSettings
+    ),
+    shortcut!(
+        "next-tab",
+        "Next Tab",
+        "Tabs",
+        "NexusWorkspace",
+        "ctrl-tab",
+        NextTab
+    ),
+    shortcut!(
+        "previous-tab",
+        "Previous Tab",
+        "Tabs",
+        "NexusWorkspace",
+        "ctrl-shift-tab",
+        PreviousTab
+    ),
+    shortcut!(
+        "duplicate-tab",
+        "Duplicate Tab",
+        "Tabs",
+        "NexusWorkspace",
+        platform_chord("cmd-alt-d", "ctrl-alt-d"),
+        DuplicateTab
+    ),
+    shortcut!(
+        "toggle-pin-tab",
+        "Pin / Unpin Tab",
+        "Tabs",
+        "NexusWorkspace",
+        platform_chord("cmd-shift-p", "ctrl-shift-p"),
+        TogglePinTab
+    ),
+    shortcut!(
+        "move-tab-left",
+        "Move Tab Left",
+        "Tabs",
+        "NexusWorkspace",
+        platform_chord("cmd-alt-left", "ctrl-alt-left"),
+        MoveTabLeft
+    ),
+    shortcut!(
+        "move-tab-right",
+        "Move Tab Right",
+        "Tabs",
+        "NexusWorkspace",
+        platform_chord("cmd-alt-right", "ctrl-alt-right"),
+        MoveTabRight
+    ),
+    shortcut!(
+        "split-right",
+        "Split Right",
+        "Panes",
+        "NexusWorkspace",
+        platform_chord("cmd-d", "ctrl-d"),
+        SplitRight
+    ),
+    shortcut!(
+        "split-down",
+        "Split Down",
+        "Panes",
+        "NexusWorkspace",
+        platform_chord("cmd-shift-d", "ctrl-shift-d"),
+        SplitDown
+    ),
+    shortcut!(
+        "maximize-pane",
+        "Maximize Pane",
+        "Panes",
+        "NexusWorkspace",
+        platform_chord("cmd-shift-enter", "ctrl-shift-enter"),
+        ToggleMaximizePane
+    ),
+    shortcut!(
+        "focus-pane-left",
+        "Focus Pane Left",
+        "Panes",
+        "NexusWorkspace",
+        "ctrl-cmd-left",
+        FocusPaneLeft
+    ),
+    shortcut!(
+        "focus-pane-right",
+        "Focus Pane Right",
+        "Panes",
+        "NexusWorkspace",
+        "ctrl-cmd-right",
+        FocusPaneRight
+    ),
+    shortcut!(
+        "focus-pane-up",
+        "Focus Pane Up",
+        "Panes",
+        "NexusWorkspace",
+        "ctrl-cmd-up",
+        FocusPaneUp
+    ),
+    shortcut!(
+        "focus-pane-down",
+        "Focus Pane Down",
+        "Panes",
+        "NexusWorkspace",
+        "ctrl-cmd-down",
+        FocusPaneDown
+    ),
+    shortcut!(
+        "previous-block",
+        "Previous Block",
+        "Panes",
+        "NexusWorkspace",
+        platform_chord("cmd-up", "ctrl-up"),
+        PreviousBlock
+    ),
+    shortcut!(
+        "next-block",
+        "Next Block",
+        "Panes",
+        "NexusWorkspace",
+        platform_chord("cmd-down", "ctrl-down"),
+        NextBlock
+    ),
+    shortcut!(
+        "increase-text-size",
+        "Increase Text Size",
+        "View",
+        "NexusWorkspace",
+        platform_chord("cmd-=", "ctrl-="),
+        IncreaseTextSize
+    ),
+    shortcut!(
+        "decrease-text-size",
+        "Decrease Text Size",
+        "View",
+        "NexusWorkspace",
+        platform_chord("cmd--", "ctrl--"),
+        DecreaseTextSize
+    ),
+    shortcut!(
+        "reset-text-size",
+        "Reset Text Size",
+        "View",
+        "NexusWorkspace",
+        platform_chord("cmd-0", "ctrl-0"),
+        ResetTextSize
+    ),
+    shortcut!(
+        "toggle-full-screen",
+        "Toggle Full Screen",
+        "View",
+        "NexusWorkspace",
+        platform_chord("ctrl-cmd-f", "f11"),
+        ToggleFullScreen
+    ),
+];
+
+/// The default chord for the current platform. Kept as a small helper so the table reads like
+/// Rex's keymap documentation instead of repeating `cfg!` at every entry.
+#[must_use]
+pub const fn platform_chord(macos: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        other
+    }
+}
+
+#[must_use]
+pub fn shortcut_spec(id: &str) -> Option<&'static ShortcutSpec> {
+    SHORTCUTS.iter().find(|spec| spec.id == id)
+}
+
+/// The chord the user actually gets: the recorded override when present, otherwise the default.
+#[must_use]
+pub fn effective_shortcut<'a>(
+    overrides: &'a std::collections::BTreeMap<String, String>,
+    spec: &'a ShortcutSpec,
+) -> &'a str {
+    overrides
+        .get(spec.id)
+        .map(String::as_str)
+        .filter(|chord| !chord.trim().is_empty())
+        .unwrap_or(spec.default_chord)
+}
+
+/// Rebuild every rebindable shortcut from `overrides`, keeping every other binding untouched.
+///
+/// GPUI has no per-action keymap removal, but it can expose the current table and clear it. We
+/// snapshot the table, drop only the actions this module owns, restore the rest (component and
+/// non-rebindable defaults included) and re-add one binding per shortcut. This keeps live rebinds
+/// predictable without re-running component registration.
+pub fn apply_shortcut_overrides(
+    cx: &mut App,
+    overrides: &std::collections::BTreeMap<String, String>,
+) {
+    let owned = SHORTCUTS
+        .iter()
+        .map(ShortcutSpec::action_name)
+        .collect::<std::collections::HashSet<_>>();
+    let retained = {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap
+            .bindings()
+            .filter(|binding| !owned.contains(binding.action().name()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    cx.clear_key_bindings();
+    cx.bind_keys(retained);
+    cx.bind_keys(
+        SHORTCUTS
+            .iter()
+            .map(|spec| spec.binding(effective_shortcut(overrides, spec)))
+            .collect::<Vec<_>>(),
+    );
+    // The clearing pass above drops every `OpenSettings` binding, including the punctuation
+    // chords that must outrank an input-scoped binding. Add them back last so they keep the
+    // highest precedence after a live shortcut change too.
+    cx.bind_keys(settings_entry_bindings());
+}
+
+/// Validate a recorded chord before it is written to the config.
+pub fn validate_shortcut(
+    overrides: &std::collections::BTreeMap<String, String>,
+    id: &str,
+    chord: &str,
+) -> Result<(), String> {
+    let spec = shortcut_spec(id).ok_or_else(|| format!("Unknown shortcut action “{id}”."))?;
+    let keystroke = gpui::Keystroke::parse(chord)
+        .map_err(|_| format!("“{chord}” is not a key combination GPUI understands."))?;
+    let key = keystroke.key.as_str();
+    if matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "fn" | "super" | "win"
+    ) {
+        return Err("Press a key together with its modifiers.".to_owned());
+    }
+    let function_key = key.len() > 1 && key.starts_with('f') && key[1..].parse::<u8>().is_ok();
+    if !function_key
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.platform
+    {
+        return Err("A shortcut needs Ctrl, Alt or Cmd, unless it is a function key.".to_owned());
+    }
+    if keystroke.modifiers.platform && is_macos_reserved(key) {
+        return Err(format!("{chord} is reserved by macOS."));
+    }
+    if let Some(other) = SHORTCUTS.iter().find(|other| {
+        other.id != id
+            && other.context == spec.context
+            && chords_equal(effective_shortcut(overrides, other), chord)
+    }) {
+        return Err(format!("{} already uses {chord}.", other.label));
+    }
+    Ok(())
+}
+
+/// Compare chords by parsed key and modifiers, not by modifier spelling order.
+#[must_use]
+pub fn chords_equal(left: &str, right: &str) -> bool {
+    match (gpui::Keystroke::parse(left), gpui::Keystroke::parse(right)) {
+        (Ok(left), Ok(right)) => left.key == right.key && left.modifiers == right.modifiers,
+        _ => left == right,
+    }
+}
+
+fn is_macos_reserved(key: &str) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(
+            key,
+            "q" | "h" | "m" | "space" | "tab" | "`" | "3" | "4" | "5"
+        )
+}
+
+/// Turn a key event into the canonical `ctrl-alt-cmd-shift-key` spelling stored in the config.
+#[must_use]
+pub fn chord_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String> {
+    let key = keystroke.key.as_str();
+    if matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "fn" | "super" | "win"
+    ) {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(5);
+    if keystroke.modifiers.control {
+        parts.push("ctrl");
+    }
+    if keystroke.modifiers.alt {
+        parts.push("alt");
+    }
+    if keystroke.modifiers.platform {
+        parts.push("cmd");
+    }
+    if keystroke.modifiers.shift {
+        parts.push("shift");
+    }
+    parts.push(key);
+    Some(parts.join("-"))
+}
+
+/// Human-readable chord for the settings UI: `⌘⇧D` on macOS, `ctrl-shift-d` elsewhere.
+#[must_use]
+pub fn shortcut_display(chord: &str) -> String {
+    gpui::Keystroke::parse(chord)
+        .map_or_else(|_| chord.to_owned(), |keystroke| keystroke.to_string())
+}
+
 /// Dispatch one of the workspace/prompt actions by a stable harness name.
 ///
 /// This is the deterministic interaction path for `scripts/visual-test.sh`: it exercises the
@@ -450,6 +843,26 @@ pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> b
         _ => return false,
     }
     true
+}
+
+/// The two documented settings entry points, registered at the deepest matching context.
+///
+/// `gpui-base` binds `cmd-.` to a code-action command in the bare `Input` context. Because GPUI
+/// prefers the deepest matching context (and then the most recently added binding), a
+/// workspace-only chord would be shadowed while the composer has focus. Registering the same
+/// chord under `NexusWorkspace && Input` keeps the documented settings shortcut reachable from
+/// the prompt and the overlay inputs.
+pub(crate) fn settings_entry_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::with_capacity(4);
+    for chord in ["cmd-,", "cmd-."] {
+        bindings.push(KeyBinding::new(chord, OpenSettings, Some("NexusWorkspace")));
+        bindings.push(KeyBinding::new(
+            chord,
+            OpenSettings,
+            Some("NexusWorkspace > Input"),
+        ));
+    }
+    bindings
 }
 
 #[allow(clippy::large_stack_arrays)]
@@ -572,7 +985,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-delete", DeleteHistoryEntry, Some("NexusOverlay")),
         KeyBinding::new("ctrl-f", ToggleCwdFilter, Some("NexusOverlay")),
         KeyBinding::new("ctrl-g", ToggleRepositoryFilter, Some("NexusOverlay")),
-        KeyBinding::new("cmd-n", NewTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-w", CloseTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("NexusWorkspace")),
@@ -593,7 +1005,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-p", TogglePinTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-left", MoveTabLeft, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-right", MoveTabRight, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-comma", OpenSettings, Some("NexusWorkspace")),
         // Iteration 155 moves Rex's `Go to Session` onto Cmd+K. The old clear-terminal chord is
         // kept, one modifier up, instead of disappearing.
         KeyBinding::new("cmd-k", OpenSessionSwitcher, Some("NexusWorkspace")),
@@ -745,6 +1156,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
         KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);
+    // Rebindable shortcuts are layered on top of the built-in table. The config is read here
+    // (before the first window exists) so a recorded chord is active from the first frame; the
+    // Settings screen later calls the same function to apply a change live.
+    let overrides = nexus_domain::config::AppConfig::load_or_default()
+        .map_or_default(|config| config.shortcuts);
+    apply_shortcut_overrides(cx, &overrides);
 }
 
 #[cfg(test)]
@@ -800,16 +1217,86 @@ mod tests {
     }
 
     #[test]
-    fn iteration_148_has_theme_and_vertical_tab_commands() {
+    fn iteration_148_has_vertical_tab_and_layout_commands() {
         for id in [
             "toggle-vertical-tabs",
-            "set-theme-horizon",
-            "set-theme-legacy",
             "reset-composer-height",
             "toggle-notifications",
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == id), "{id}");
         }
+    }
+
+    /// Iteration 159 moved themes to Settings only. A palette command that silently changes
+    /// the theme is a legacy leftover and must not come back.
+    #[test]
+    fn iteration_159_removes_theme_commands_from_the_palette() {
+        for id in [
+            "set-theme-horizon",
+            "set-theme-horizon-bright",
+            "set-theme-legacy",
+        ] {
+            assert!(
+                command_for(id).is_none(),
+                "{id} must not be a palette command"
+            );
+        }
+    }
+
+    /// Both settings chords must parse. `cmd-comma` was the historical bug: GPUI treats the
+    /// text after the modifiers as a key name, and there is no key named `comma`.
+    #[test]
+    fn iteration_159_settings_chords_parse_and_dispatch() {
+        for (chord, expected_key) in [("cmd-,", ","), ("cmd-.", ".")] {
+            let keystroke = gpui::Keystroke::parse(chord)
+                .unwrap_or_else(|error| panic!("{chord} must parse: {error}"));
+            assert_eq!(keystroke.key, expected_key);
+            assert!(keystroke.modifiers.platform);
+        }
+        // The old spelling must not be a key name GPUI would ever produce.
+        let legacy = gpui::Keystroke::parse("cmd-comma").expect("named keys parse");
+        assert_eq!(legacy.key, "comma");
+        assert_ne!(legacy.key, ",");
+    }
+
+    /// `gpui-base` shadows `cmd-.` with an `Input`-scoped code-action binding. The settings
+    /// chord must still win when the composer (an `Input`) has focus.
+    #[test]
+    fn iteration_159_dot_settings_chord_outranks_an_input_scoped_binding() {
+        let mut bindings = vec![
+            // Simulate the extension binding registered before the workspace table.
+            KeyBinding::new("cmd-.", SplitRight, Some("Input")),
+        ];
+        bindings.extend(settings_entry_bindings());
+        let keymap = gpui::Keymap::new(bindings);
+        let context = [
+            gpui::KeyContext::parse("NexusWorkspace").expect("context"),
+            gpui::KeyContext::parse("Input").expect("context"),
+        ];
+        let (matched, pending) = keymap.bindings_for_input(
+            &[gpui::Keystroke::parse("cmd-.").expect("keystroke")],
+            &context,
+        );
+        assert!(!pending);
+        let first = matched.first().expect("cmd-. must resolve to a binding");
+        assert!(
+            first
+                .action()
+                .as_any()
+                .downcast_ref::<OpenSettings>()
+                .is_some(),
+            "the deepest context must put OpenSettings first; matched: {matched:?}"
+        );
+        // GPUI still reports the weaker `Input` binding as a second candidate; the settings
+        // action only has to run first, before that binding can stop propagation.
+        assert!(
+            matched.iter().any(|binding| binding
+                .action()
+                .as_any()
+                .downcast_ref::<SplitRight>()
+                .is_some()),
+            "the simulation must include the shadowing binding"
+        );
     }
 
     #[cfg(not(feature = "side-panel"))]
@@ -837,5 +1324,64 @@ mod tests {
         ] {
             assert!(command_for(id).is_some(), "{id}");
         }
+    }
+
+    #[test]
+    fn iteration_159_shortcut_specs_are_unique_and_parse() {
+        let mut ids = std::collections::HashSet::new();
+        let mut actions = std::collections::HashSet::new();
+        for spec in SHORTCUTS {
+            assert!(ids.insert(spec.id), "duplicate shortcut id {}", spec.id);
+            assert!(
+                actions.insert(spec.action_name()),
+                "action {} is listed twice",
+                spec.action_name()
+            );
+            let keystroke = gpui::Keystroke::parse(spec.default_chord)
+                .unwrap_or_else(|error| panic!("{} must parse: {error}", spec.default_chord));
+            let round_trip = chord_from_keystroke(&keystroke)
+                .unwrap_or_else(|| panic!("{} is not a recordable chord", spec.default_chord));
+            assert!(
+                chords_equal(&round_trip, spec.default_chord),
+                "{} and {round_trip} must describe the same chord",
+                spec.default_chord
+            );
+        }
+    }
+
+    #[test]
+    fn iteration_159_shortcut_conflicts_are_rejected() {
+        let overrides = std::collections::BTreeMap::new();
+        let split_down = shortcut_spec("split-down").expect("split-down spec");
+        let error = validate_shortcut(&overrides, "split-right", split_down.default_chord)
+            .expect_err("two actions cannot share a chord");
+        assert!(error.contains("Split Down"), "{error}");
+        assert!(
+            validate_shortcut(&overrides, "split-right", "ctrl-shift-y").is_ok(),
+            "a free chord must be accepted"
+        );
+        assert!(
+            validate_shortcut(&overrides, "split-right", "y").is_err(),
+            "a bare key must be rejected"
+        );
+        assert!(
+            validate_shortcut(&overrides, "split-right", "ctrl").is_err(),
+            "a modifier alone must be rejected"
+        );
+    }
+
+    #[test]
+    fn iteration_159_shortcut_chords_normalize() {
+        let keystroke = gpui::Keystroke::parse("shift-cmd-k").expect("parse");
+        assert_eq!(
+            chord_from_keystroke(&keystroke).as_deref(),
+            Some("cmd-shift-k")
+        );
+        let keystroke = gpui::Keystroke::parse("ctrl-alt-=").expect("parse");
+        assert_eq!(
+            chord_from_keystroke(&keystroke).as_deref(),
+            Some("ctrl-alt-=")
+        );
+        assert!(chord_from_keystroke(&gpui::Keystroke::parse("shift").expect("parse")).is_none());
     }
 }

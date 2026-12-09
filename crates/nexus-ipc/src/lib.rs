@@ -662,7 +662,7 @@ mod tests {
             ok: false,
             control_api: CONTROL_API_VERSION,
             protocol: PROTOCOL_VERSION,
-            product_version: "0.3.0".to_owned(),
+            product_version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: 7,
             panes: 1,
             alive_panes: 1,

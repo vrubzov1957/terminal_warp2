@@ -3,6 +3,9 @@
 //! Spawns a real `nexus-daemon` against an isolated `HOME`, attaches a pane through
 //! `nexus-client`, proves that output and input cross the socket, closes the client (the GUI
 //! quitting) and reattaches the same `pane_key` to prove the PTY outlived it.
+//!
+//! Runs on macOS, Linux and Windows. Windows uses an `AF_UNIX` socket in the isolated profile's
+//! temp directory; the shell and commands are chosen per platform.
 
 use nexus_client::{DaemonClient, control_daemon, inspect_daemon};
 use nexus_domain::{
@@ -11,7 +14,7 @@ use nexus_domain::{
 };
 use nexus_ipc::{ControlAction, PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -43,20 +46,30 @@ impl Drop for DaemonProcess {
     }
 }
 
+/// Keep the daemon's record, config, cache and runtime endpoint inside the test profile. On
+/// Windows `HOME` alone is not enough because the path resolver prefers `NEXUS_*`/`LOCALAPPDATA`.
+fn isolate_home(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("NEXUS_DATA_DIR", home.join("data"))
+        .env("NEXUS_CONFIG_DIR", home.join("config"))
+        .env("NEXUS_CACHE_DIR", home.join("cache"))
+        .env_remove("XDG_DATA_HOME");
+}
+
 fn start_daemon(endpoint: &str, home: &std::path::Path, idle_timeout_secs: u64) -> DaemonProcess {
-    let child = Command::new(env!("CARGO_BIN_EXE_nexus-daemon"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nexus-daemon"));
+    command
         .arg("run")
         .arg("--socket")
         .arg(endpoint)
         .arg("--idle-timeout")
         .arg(idle_timeout_secs.to_string())
-        .env("HOME", home)
-        .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the daemon test binary must start");
+        .stderr(Stdio::null());
+    isolate_home(&mut command, home);
+    let child = command.spawn().expect("the daemon test binary must start");
     DaemonProcess { child }
 }
 
@@ -104,19 +117,70 @@ fn launch_settings() -> TerminalLaunchSettings {
     }
 }
 
+#[cfg(unix)]
+fn persistent_shell() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("/bin/sh")),
+        args: vec![
+            "-c".to_owned(),
+            "printf 'nexus-daemon-test\\n'; cat".to_owned(),
+        ],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(windows)]
+fn persistent_shell() -> ShellConfig {
+    let executable = std::env::var_os("COMSPEC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    ShellConfig {
+        executable: Some(executable),
+        args: vec![
+            "/Q".to_owned(),
+            "/K".to_owned(),
+            "echo nexus-daemon-test".to_owned(),
+        ],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(unix)]
+fn exiting_shell() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("/bin/sh")),
+        args: vec!["-c".to_owned(), "exit 0".to_owned()],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(windows)]
+fn exiting_shell() -> ShellConfig {
+    let executable = std::env::var_os("COMSPEC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    ShellConfig {
+        executable: Some(executable),
+        args: vec!["/Q".to_owned(), "/C".to_owned(), "exit 0".to_owned()],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
 fn shell_spec(home: &std::path::Path) -> PaneSpawnSpec {
     PaneSpawnSpec::LocalShell {
-        shell: ShellConfig {
-            executable: Some(PathBuf::from("/bin/sh")),
-            args: vec![
-                "-c".to_owned(),
-                "printf 'nexus-daemon-test\\n'; cat".to_owned(),
-            ],
-            login: false,
-            integration_enabled: false,
-            integration_timeout_ms: 1_000,
-            ..ShellConfig::default()
-        },
+        shell: persistent_shell(),
         cwd: home.to_path_buf(),
         environment: Vec::new(),
         environment_remove: Vec::new(),
@@ -125,14 +189,7 @@ fn shell_spec(home: &std::path::Path) -> PaneSpawnSpec {
 
 fn exiting_shell_spec(home: &std::path::Path) -> PaneSpawnSpec {
     PaneSpawnSpec::LocalShell {
-        shell: ShellConfig {
-            executable: Some(PathBuf::from("/bin/sh")),
-            args: vec!["-c".to_owned(), "exit 0".to_owned()],
-            login: false,
-            integration_enabled: false,
-            integration_timeout_ms: 1_000,
-            ..ShellConfig::default()
-        },
+        shell: exiting_shell(),
         cwd: home.to_path_buf(),
         environment: Vec::new(),
         environment_remove: Vec::new(),
@@ -177,9 +234,12 @@ fn daemon_survives_client_close_and_reattaches_the_same_pane() {
         "the shell's startup output never crossed the daemon socket"
     );
 
-    io.handle
-        .write_raw(b"echo nexus-input-test\n".to_vec())
-        .expect("input write");
+    // cmd.exe needs a carriage return to submit an interactive line; the Unix shell accepts LF.
+    #[cfg(unix)]
+    let input = b"echo nexus-input-test\n".to_vec();
+    #[cfg(windows)]
+    let input = b"echo nexus-input-test\r\n".to_vec();
+    io.handle.write_raw(input).expect("input write");
     assert!(
         wait_for_text(&io, "nexus-input-test"),
         "input written by the client never reached the pane and came back as a frame"
@@ -533,19 +593,20 @@ fn lifecycle_control_reports_and_stops_a_real_daemon() {
 fn an_idle_daemon_with_an_old_protocol_is_replaced_automatically() {
     let home = tempfile::tempdir().expect("isolated HOME");
     let data_dir = home.path().join("data");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nexus-daemon"));
+    command
+        .arg("run")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--idle-timeout")
+        .arg("60")
+        .env("NEXUS_DAEMON_PROTOCOL_OVERRIDE", "2")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    isolate_home(&mut command, home.path());
     let mut old = DaemonProcess {
-        child: Command::new(env!("CARGO_BIN_EXE_nexus-daemon"))
-            .arg("run")
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .arg("--idle-timeout")
-            .arg("60")
-            .env("NEXUS_DAEMON_PROTOCOL_OVERRIDE", "2")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("old daemon starts"),
+        child: command.spawn().expect("old daemon starts"),
     };
     let paths = nexus_ipc::paths::DaemonPaths::under(&data_dir);
     let deadline = Instant::now() + Duration::from_secs(20);

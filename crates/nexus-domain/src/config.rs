@@ -1,4 +1,3 @@
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -23,6 +22,8 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Interface language. English is the source language; a missing catalog falls back to it.
+    pub language: nexus_i18n::Language,
     pub shell: ShellConfig,
     pub terminal: TerminalConfig,
     pub appearance: AppearanceConfig,
@@ -40,6 +41,9 @@ pub struct AppConfig {
     pub ssh: SshConfig,
     pub updates: UpdateConfig,
     pub logging: LoggingConfig,
+    /// User-recorded shortcut overrides: stable action id -> canonical chord
+    /// (`ctrl-alt-cmd-shift-key`). Empty means "use the built-in defaults".
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,11 +373,11 @@ impl ScrollMode {
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceMode {
     /// Follow the operating system appearance.
-    #[default]
     System,
     /// Always use `light_theme`.
     Light,
     /// Always use `dark_theme`.
+    #[default]
     Dark,
 }
 
@@ -428,7 +432,7 @@ impl Default for AppearanceConfig {
         Self {
             theme: String::new(),
             sync_with_os: false,
-            appearance_mode: AppearanceMode::System,
+            appearance_mode: AppearanceMode::Dark,
             dark_theme: crate::theme::DEFAULT_DARK_THEME.to_owned(),
             light_theme: crate::theme::DEFAULT_LIGHT_THEME.to_owned(),
             window_opacity: 1.0,
@@ -1414,15 +1418,12 @@ fn trim_url_in_place(value: &mut String) {
 
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .ok_or(ConfigError::NoProjectDirectory)?;
-        Ok(dirs.config_dir().join("config.toml"))
+        let directory = crate::paths::config_dir().ok_or(ConfigError::NoProjectDirectory)?;
+        Ok(directory.join("config.toml"))
     }
 
     pub fn data_dir() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .ok_or(ConfigError::NoProjectDirectory)?;
-        Ok(dirs.data_local_dir().to_path_buf())
+        crate::paths::data_dir().ok_or(ConfigError::NoProjectDirectory)
     }
 
     /// Directory that holds the rotating diagnostic log ring.
@@ -2109,7 +2110,7 @@ keep_command_bar_for_short_commands = false
     fn iteration_154_defaults_use_merino_and_line_scrolling() {
         let config = AppConfig::default();
         assert!(config.appearance.theme.is_empty());
-        assert_eq!(config.appearance.appearance_mode, AppearanceMode::System);
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::Dark);
         assert_eq!(config.appearance.dark_theme, "merino-dark");
         assert_eq!(config.appearance.light_theme, "merino-light");
         assert_eq!(config.terminal.scroll_mode, ScrollMode::Line);

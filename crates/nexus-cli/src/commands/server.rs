@@ -1,12 +1,12 @@
 use crate::context::Context;
 use crate::error::{CliError, Result};
-use nexus_client::{RemoteHostStore, SshEndpoint, connect_endpoint};
+use nexus_client::{RemoteHostStore, SshEndpoint, connect_endpoint, linux_helper_candidates};
 use serde_json::json;
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::Duration,
 };
 
 const REMOTE_BIN: &str = "$HOME/.local/bin/nexus-daemon";
@@ -403,20 +403,10 @@ fn find_helper(explicit: Option<&Path>, arch: &str) -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        // Installed macOS app: Resources/linux/<arch>/nexus-daemon. Check this before the
-        // sibling daemon, which is a macOS executable when the GUI runs on macOS.
-        if let Some(contents) = directory.parent() {
-            candidates.push(
-                contents
-                    .join("Resources/linux")
-                    .join(arch)
-                    .join("nexus-daemon"),
-            );
-        }
-        candidates.push(directory.join("nexus-daemon"));
+    if let Ok(exe) = std::env::current_exe() {
+        // Portable Windows/Linux folder and installed macOS app both expose
+        // `Resources/linux/<arch>`; the shared helper keeps the two clients in sync.
+        candidates.extend(linux_helper_candidates(&exe, arch));
     }
     if let Ok(current) = std::env::current_dir() {
         candidates.push(
@@ -471,15 +461,10 @@ fn upload_helper(ssh: &SshEndpoint, helper: &Path) -> Result<()> {
         CliError::Unavailable(format!("cannot open helper {}: {error}", helper.display()))
     })?;
     let mut command = ssh_command(ssh);
-    command
-        .arg(&ssh.destination)
-        .arg(&script)
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command
-        .output()
-        .map_err(|error| CliError::Unavailable(error.to_string()))?;
+    command.arg(&ssh.destination).arg(&script);
+    let output =
+        nexus_client::capture_command(&mut command, Stdio::from(file), Duration::from_secs(120))
+            .map_err(|error| CliError::Unavailable(error.to_string()))?;
     if !output.status.success() {
         return Err(CliError::Unavailable(format!(
             "uploading the helper to {} failed: {}",
@@ -508,25 +493,22 @@ fn write_unit(ssh: &SshEndpoint) -> Result<()> {
          printf '%s\\n' {REMOTE_SOCKET} > \"$HOME/.config/nexus/remote-endpoint\" && \
          cat > {UNIT_PATH}"
     );
+    let unit_path = std::env::temp_dir().join(format!(
+        "nexus-unit-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    fs::write(&unit_path, unit).map_err(|error| CliError::Unavailable(error.to_string()))?;
+    let file =
+        fs::File::open(&unit_path).map_err(|error| CliError::Unavailable(error.to_string()))?;
     let mut command = ssh_command(ssh);
-    command
-        .arg(&ssh.destination)
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| CliError::Unavailable(error.to_string()))?;
-    child
-        .stdin
-        .as_mut()
-        .ok_or_else(|| CliError::Unavailable("ssh stdin is unavailable".to_owned()))?
-        .write_all(unit.as_bytes())
-        .map_err(|error| CliError::Unavailable(error.to_string()))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| CliError::Unavailable(error.to_string()))?;
+    command.arg(&ssh.destination).arg(&script);
+    let output =
+        nexus_client::capture_command(&mut command, Stdio::from(file), Duration::from_secs(30));
+    let _ = fs::remove_file(&unit_path);
+    let output = output.map_err(|error| CliError::Unavailable(error.to_string()))?;
     if !output.status.success() {
         return Err(CliError::Unavailable(format!(
             "installing the user service on {} failed: {}",
@@ -578,14 +560,11 @@ fn remote_endpoint(ssh: &SshEndpoint) -> Result<String> {
 }
 
 fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Output> {
-    let output = ssh_command(ssh)
-        .arg(&ssh.destination)
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| CliError::Unavailable(format!("cannot run ssh: {error}")))?;
+    let mut command = ssh_command(ssh);
+    command.arg(&ssh.destination).arg(script);
+    let output =
+        nexus_client::capture_command(&mut command, Stdio::null(), Duration::from_secs(60))
+            .map_err(|error| CliError::Unavailable(format!("cannot run ssh: {error}")))?;
     if !output.status.success() {
         return Err(CliError::Unavailable(format!(
             "ssh {} failed: {}",

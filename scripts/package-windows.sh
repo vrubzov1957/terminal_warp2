@@ -11,12 +11,20 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/toolchain.sh"
+. "$ROOT/scripts/lib/package.sh"
 
 APP_NAME="Nexus Terminal"
 STAGE="$ROOT/dist/$APP_NAME"
 RESOURCES="$STAGE/Resources"
 EXE="$ROOT/target/release/nexus-terminal.exe"
 ARCHIVE="$ROOT/dist/Nexus-Terminal-windows-portable.zip"
+
+# Optional app features requested by the packager. Empty by default: the shipped product build has
+# no mascot and no skills runtime, so their payloads must not appear in the folder either.
+BUNDLE_FEATURE_ARGS=()
+if [[ -n "${NEXUS_BUNDLE_EXTRA_FEATURES:-}" ]]; then
+  BUNDLE_FEATURE_ARGS=(--features "$NEXUS_BUNDLE_EXTRA_FEATURES")
+fi
 
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW* | MSYS* | CYGWIN*) ;;
@@ -50,8 +58,14 @@ for size in 16 32 64 128 256; do
   require_file "assets/icons/nexus-terminal-$size.png" \
     "app icon sources are generated artifacts; regenerate with \`just icons\`"
 done
-for asset in assets/themes assets/shell-integration assets/skills assets/mascot; do
+for asset in assets/themes assets/shell-integration; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    require_dir "assets/$feature" \
+      "the $feature feature is enabled but its payload is missing; restore with \`git restore assets/$feature\`"
+  fi
 done
 require_file "third_party/cactus/LICENSE-CACTUS" \
   "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
@@ -77,38 +91,55 @@ export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
-"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
+# The GUI is only a view over daemon-owned panes: the portable folder must carry the daemon and
+# the thin CLI as well as the app. The daemon uses the same Ghostty DLL as the app.
+DAEMON="$ROOT/target/release/nexus-daemon.exe"
+CLI="$ROOT/target/release/nexus.exe"
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-daemon --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-cli --release
+[[ -s "$DAEMON" ]] || fail "release build did not produce $DAEMON" "inspect the cargo output above"
+[[ -s "$CLI" ]] || fail "release build did not produce $CLI" "inspect the cargo output above"
 
 rm -rf "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses"
 cp "$EXE" "$STAGE/nexus-terminal.exe"
+cp "$DAEMON" "$STAGE/nexus-daemon.exe"
+cp "$CLI" "$STAGE/nexus.exe"
 cp "$GHOSTTY_VT_DLL" "$STAGE/ghostty-vt.dll"
 
-# Bundle payloads. Themes, shell-integration and the mascot frames are compiled into the
-# executable via include_str!/include_bytes!, but they are staged here as well so the portable
-# folder matches the macOS bundle and so a user can inspect/override them.
+# Bundle payloads. Themes and shell-integration are always part of the product. Skills and mascot
+# are opt-in features; their payloads are staged only when the same feature is compiled in, so the
+# folder never advertises a catalog the binary cannot load.
 cp -R assets/themes "$RESOURCES/themes"
 cp -R assets/shell-integration "$RESOURCES/shell-integration"
-cp -R assets/skills "$RESOURCES/skills"
-cp -R assets/mascot "$RESOURCES/mascot"
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    cp -R "assets/$feature" "$RESOURCES/$feature"
+  fi
+done
+# Remote installs from Windows use the same static x86_64 helper as the macOS app.
+stage_linux_helper "$RESOURCES/linux"
 
 # Local command tips are progressive enhancement: if the pinned Cactus/Needle artifacts were
 # prepared, bundle them; otherwise the app stays fully usable and logs that the optional
 # backend is unavailable.
-if [[ -d assets/models/needle-cq4 ]]; then
-  mkdir -p "$RESOURCES/models"
-  cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
-else
-  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
-fi
-if [[ -d assets/cactus/windows ]]; then
-  mkdir -p "$RESOURCES/cactus"
-  cp -R assets/cactus/windows/. "$RESOURCES/cactus/"
-else
-  echo "Warning: Cactus Windows runtime not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
+if bundle_feature_enabled cactus; then
+  if [[ -d assets/models/needle-cq4 ]]; then
+    mkdir -p "$RESOURCES/models"
+    cp -R assets/models/needle-cq4 "$RESOURCES/models/needle-cq4"
+  else
+    echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
+  if [[ -d assets/cactus/windows ]]; then
+    mkdir -p "$RESOURCES/cactus"
+    cp -R assets/cactus/windows/. "$RESOURCES/cactus/"
+  else
+    echo "Warning: Cactus Windows runtime not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
 fi
 
 cp third_party/cactus/LICENSE-CACTUS "$STAGE/licenses/Cactus-Engine-LICENSE.txt"
@@ -153,38 +184,69 @@ Double-click nexus-terminal.exe, or launch it from PowerShell:
 
     .\nexus-terminal.exe
 
+This build runs daemon-backed sessions on Windows. nexus-terminal.exe starts nexus-daemon.exe
+automatically; the daemon owns the PTYs, layout and scrollback, and the window is only a client.
+Closing the window leaves running commands alive, and launching the application again reattaches
+to them. The daemon stops itself 15 seconds after the last client leaves when no pane is still
+running.
+
+The local transport is an AF_UNIX socket in the per-user %TEMP% directory (ADR-0064), not a named
+pipe. That keeps the same nonblocking accept, read/write timeout, handle cloning and shutdown
+semantics as the Unix socket, so the daemon protocol has one implementation instead of two.
+
 Requirements: Windows 11 x64. The documented product baseline is Windows 11 25H2
 (build 26200) or newer; this build was validated on Windows 11 22H2, build 22621, and
 local shells run there too. The terminal backend needs ConPTY, which exists since
-Windows 10 1809, so Classic local shells also work on Windows 10 1809+ even though that
-release is not a supported target. No Visual C++ runtime is required: the release build
-links the static MSVC runtime.
+Windows 10 1809, and the daemon transport needs AF_UNIX, which exists since Windows 10
+1803, so both work there even though that release is not a supported target. No Visual
+C++ runtime is required: the release build links the static MSVC runtime.
 
 Local shells: Nexus launches an installed PowerShell 7 (pwsh.exe), then Windows
-PowerShell 5.1, then cmd.exe, each in a Windows Job Object so closing a tab or the
-application takes the whole process tree with it. PowerShell 7.6 LTS with PSReadLine
-2.4.5 is only needed for the enhanced composer, which this build does not ship yet.
-conpty.dll and OpenConsole.exe are deliberately not bundled: the ConPTY API is resolved
-from the system kernel32.dll only.
+PowerShell 5.1, then cmd.exe, each in a Windows Job Object so closing a pane takes its
+whole process tree with it. Closing the application window only detaches the client; the
+daemon and its live panes keep running. PowerShell 7.6 LTS with PSReadLine 2.4.5 is only
+needed for the enhanced composer, which this build does not ship yet. conpty.dll and
+OpenConsole.exe are deliberately not bundled: the ConPTY API is resolved from the system
+kernel32.dll only.
 
 Where things live
 -----------------
 Settings, session history and logs are kept per user, outside this folder, under the
-standard app-data locations (%APPDATA%\NexusTerminal and %LOCALAPPDATA%\NexusTerminal),
-so you can delete or move this folder at any time.
+standard app-data locations (%APPDATA%\nexus\NexusTerminal and
+%LOCALAPPDATA%\nexus\NexusTerminal), so you can delete or move this folder at any time.
+Set NEXUS_DATA_DIR, NEXUS_CONFIG_DIR and NEXUS_CACHE_DIR to relocate them explicitly.
 
 Layout
 ------
   nexus-terminal.exe        the application
-  ghostty-vt.dll            libghostty-vt runtime (required next to the exe)
-  Resources/skills          bundled skill catalog
+  nexus-daemon.exe          the background PTY/layout owner (started automatically)
+  nexus.exe                 the CLI client (the daemon adds this folder to each shell PATH)
+  ghostty-vt.dll            libghostty-vt runtime (required next to the exes)
+  Resources/skills          optional skill catalog (only with the `skills` feature)
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
-  Resources/mascot          mascot frame definitions
-  Resources/models          optional local command-tip model (absent unless prepared)
-  Resources/cactus          optional Cactus native runtime (absent unless prepared)
+  Resources/mascot          optional mascot frames (only with the `mascot` feature)
+  Resources/models          optional command-tip model (only with the `cactus` feature)
+  Resources/cactus          optional Cactus runtime (only with the `cactus` feature)
+  Resources/linux/x86_64/nexus-daemon  static helper uploaded by `nexus server install`
   licenses/                 third-party licenses
   nexus-terminal.ico        icon for shortcuts and taskbar pinning
+
+CLI
+---
+`nexus.exe` is a thin client of the same daemon, so it can drive sessions while the GUI is
+closed and starts the daemon on demand. From a normal cmd or PowerShell window, use the full
+path or add this folder to PATH:
+
+    .\nexus.exe status
+    .\nexus.exe ls
+    .\nexus.exe new work
+    .\nexus.exe split
+    .\nexus.exe capture <pane>
+    .\nexus.exe send <pane> "make test"
+    .\nexus.exe server stop
+
+The daemon adds this folder to the PATH of every pane, so `nexus` works inside a terminal too.
 
 This is an unsigned build, so Windows SmartScreen may warn on first launch.
 TXT
@@ -204,5 +266,7 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(path, f"{folder}/{path.relative_to(stage).as_posix()}")
 PY
 
+python3 "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE" \
+  --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/$APP_NAME/ (runnable folder)"
 echo "Created dist/$(basename "$ARCHIVE")"

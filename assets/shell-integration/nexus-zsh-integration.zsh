@@ -37,7 +37,7 @@ __nexus_uri_escape() {
   local value="$1"
   value="${value//\%/%25}"
   value="${value// /%20}"
-  value="${value//#/%23}"
+  value="${value//\#/%23}"
   value="${value//\?/%3F}"
   value="${value//\[/%5B}"
   value="${value//\]/%5D}"

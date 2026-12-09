@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-nexus-domain = { path = "../nexus-domain" }
 serde.workspace = true
 smallvec.workspace = true
 unicode-normalization.workspace = true

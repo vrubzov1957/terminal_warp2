@@ -680,7 +680,7 @@ mod tests {
         );
         assert_eq!(
             detect_install_mode(Path::new(
-                "/opt/homebrew/Cellar/nexus-terminal/0.3.0/bin/nexus-terminal"
+                "/opt/homebrew/Cellar/nexus-terminal/1.2.3/bin/nexus-terminal"
             )),
             InstallMode::ManagedPackage
         );

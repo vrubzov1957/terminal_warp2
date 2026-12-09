@@ -10,7 +10,6 @@ nexus-domain = { path = "../nexus-domain" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
 serde.workspace = true
 serde_json.workspace = true
-directories.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

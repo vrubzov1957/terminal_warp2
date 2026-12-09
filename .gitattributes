@@ -1,0 +1,7 @@
+# The repository standard is LF for every text file. Git normalizes the
+# working tree too, so a Windows checkout does not introduce CRLF.
+* text=auto eol=lf
+
+# cmd.exe is the one consumer that expects CRLF line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf

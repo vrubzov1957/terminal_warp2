@@ -117,6 +117,18 @@ hash_file() {
   fi
 }
 BASE_LOCK_SHA="$(hash_file "$ROOT/Cargo.lock")"
+# A workspace manifest can add or remove a dependency without touching Cargo.lock (the lock is
+# regenerated lazily). Include every manifest so `--locked` consumers such as the packagers see a
+# refreshed effective lockfile after a dependency edit, instead of failing on a stale one.
+MANIFEST_SNAPSHOT="$CONFIG_DIR/.workspace-manifests"
+{
+  cat "$ROOT/Cargo.toml"
+  find "$ROOT/crates" "$ROOT/tools" -maxdepth 2 -name Cargo.toml -print | sort | while IFS= read -r manifest; do
+    printf '\n--- %s\n' "$manifest"
+    cat "$manifest"
+  done
+} > "$MANIFEST_SNAPSHOT"
+MANIFEST_SHA="$(hash_file "$MANIFEST_SNAPSHOT")"
 GPUI_STAMP="$(cat "$GPUI_SOURCE/.nexus-semantic-input-source" 2>/dev/null || true)"
 ALACRITTY_STAMP="$(cat "$ALACRITTY_SOURCE/.nexus-line-scroll-source" 2>/dev/null || true)"
 PTY_STAMP="none"
@@ -126,7 +138,7 @@ fi
 # The host is part of the fingerprint: a target directory reachable from more than one OS (shared
 # checkout, synced workspace) must regenerate the effective config/lockfile instead of reusing the
 # other platform's patch set.
-FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$GPUI_STAMP|$ALACRITTY_STAMP|$PTY_STAMP"
+FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$MANIFEST_SHA|$GPUI_STAMP|$ALACRITTY_STAMP|$PTY_STAMP"
 
 cd "$ROOT"
 if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; then
@@ -136,4 +148,12 @@ if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; the
   printf '%s\n' "$FINGERPRINT" > "$FINGERPRINT_FILE"
 fi
 
+# `cargo clippy` is an external subcommand: it re-invokes cargo for the actual check without the
+# global `--config` that was passed to the outer cargo. On Windows that silently drops the
+# portable-pty patch and compiles against crates.io. Cargo-clippy does forward a `--config` placed
+# after the subcommand, so pass it there for that one command.
+if [[ "${1:-}" == "clippy" ]]; then
+  shift
+  exec "$REAL_CARGO" clippy --config "$NATIVE_CONFIG_FILE" "$@"
+fi
 exec "$REAL_CARGO" --config "$NATIVE_CONFIG_FILE" "$@"

@@ -3,9 +3,7 @@
 //! `cargo test -p nexus-cli` alone may not have built `nexus-daemon`, so the test skips with a
 //! diagnostic in that case. The full workspace gate builds every binary and runs it.
 //!
-//! Unix only: the test uses `/bin/sh`, and the Windows named-pipe transport is still
-//! `Unsupported` (see `nexus-ipc::platform`). The portable unit tests still run on every target.
-#![cfg(unix)]
+//! Runs on macOS, Linux and Windows. The shell and a few commands are chosen per platform.
 
 use nexus_client::DaemonClient;
 use nexus_domain::{ShellConfig, TerminalDimensions, VtEngineKind};
@@ -36,21 +34,72 @@ fn daemon_binary() -> Option<PathBuf> {
     daemon.is_file().then_some(daemon)
 }
 
+fn isolate_home(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("NEXUS_DATA_DIR", home.join("data"))
+        .env("NEXUS_CONFIG_DIR", home.join("config"))
+        .env("NEXUS_CACHE_DIR", home.join("cache"))
+        .env_remove("XDG_DATA_HOME");
+}
+
 fn start_daemon(binary: &Path, endpoint: &Path, home: &Path) -> Daemon {
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("run")
         .arg("--socket")
         .arg(endpoint)
         .arg("--idle-timeout")
         .arg("60")
-        .env("HOME", home)
-        .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("daemon starts");
+        .stderr(Stdio::null());
+    isolate_home(&mut command, home);
+    let child = command.spawn().expect("daemon starts");
     Daemon { child }
+}
+
+#[cfg(unix)]
+fn shell_config() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("/bin/sh")),
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(windows)]
+fn shell_config() -> ShellConfig {
+    ShellConfig {
+        executable: Some(PathBuf::from("powershell.exe")),
+        args: vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()],
+        login: false,
+        integration_enabled: false,
+        integration_timeout_ms: 1_000,
+        ..ShellConfig::default()
+    }
+}
+
+#[cfg(unix)]
+fn ok_command() -> &'static str {
+    "true"
+}
+
+#[cfg(windows)]
+fn ok_command() -> &'static str {
+    "Write-Output ok"
+}
+
+#[cfg(unix)]
+fn echo_command(text: &str) -> String {
+    format!("printf '{text}\\n'")
+}
+
+#[cfg(windows)]
+fn echo_command(text: &str) -> String {
+    format!("Write-Output '{text}'")
 }
 
 fn connect_with_retry(endpoint: &Path) -> DaemonClient {
@@ -70,16 +119,21 @@ fn connect_with_retry(endpoint: &Path) -> DaemonClient {
 }
 
 fn shell_spec(home: &Path) -> PaneSpawnSpec {
+    // `nexus whoami` runs inside the pane, so the CLI binary directory must be on PATH even when
+    // the test runner did not export it.
+    let mut paths = Vec::new();
+    if let Some(directory) = Path::new(env!("CARGO_BIN_EXE_nexus")).parent() {
+        paths.push(directory.to_path_buf());
+    }
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path =
+        std::env::join_paths(paths).map_or_default(|joined| joined.to_string_lossy().into_owned());
     PaneSpawnSpec::LocalShell {
-        shell: ShellConfig {
-            executable: Some(PathBuf::from("/bin/sh")),
-            login: false,
-            integration_enabled: false,
-            integration_timeout_ms: 1_000,
-            ..ShellConfig::default()
-        },
+        shell: shell_config(),
         cwd: home.to_path_buf(),
-        environment: Vec::new(),
+        environment: vec![("PATH".to_owned(), path)],
         environment_remove: Vec::new(),
     }
 }
@@ -181,16 +235,8 @@ fn cli_reads_types_and_waits_without_a_gui() {
     assert_eq!(sessions["sessions"][0]["label"], "E2E");
     assert_eq!(sessions["sessions"][0]["panes"], 1);
 
-    let sent = nexus(
-        &endpoint,
-        &[
-            "send",
-            "--pane",
-            PANE_KEY,
-            "--submit",
-            "printf 'CLI-E2E-OK\\n'",
-        ],
-    );
+    let echo = echo_command("CLI-E2E-OK");
+    let sent = nexus(&endpoint, &["send", "--pane", PANE_KEY, "--submit", &echo]);
     assert!(
         sent.status.success(),
         "send failed: {}",
@@ -311,8 +357,11 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
     let home = tempfile::tempdir().expect("isolated HOME");
     let endpoint = home.path().join("layout.sock");
     let daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    // The daemon binds its socket asynchronously; wait for it before the CLI's first command,
+    // otherwise a fast CLI can race the bind and report a missing endpoint.
+    drop(connect_with_retry(&endpoint));
 
-    let new = nexus(&endpoint, &["new", "--json", "studio", "--", "true"]);
+    let new = nexus(&endpoint, &["new", "--json", "studio", "--", ok_command()]);
     assert!(
         new.status.success(),
         "new failed: {}",
@@ -325,7 +374,7 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
 
     let run = nexus(
         &endpoint,
-        &["run", "--json", "-p", &first_pane, "--", "true"],
+        &["run", "--json", "-p", &first_pane, "--", ok_command()],
     );
     assert!(
         run.status.success(),
@@ -345,7 +394,7 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
             "--direction",
             "down",
             "--",
-            "true",
+            ok_command(),
         ],
     );
     assert!(
@@ -414,4 +463,40 @@ fn missing_daemon_is_exit_4() {
     let output = nexus(&missing, &["status"]);
     assert_eq!(output.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot reach"));
+}
+
+#[test]
+fn cli_server_stop_ends_the_daemon() {
+    let Some(daemon_binary) = daemon_binary() else {
+        eprintln!("skipping CLI e2e: build nexus-daemon first (full workspace test does)");
+        return;
+    };
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("stop.sock");
+    let _daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    let client = connect_with_retry(&endpoint);
+    drop(client);
+
+    let status = nexus(&endpoint, &["status", "--json"]);
+    assert!(status.status.success(), "status before stop must succeed");
+
+    let stop = nexus(&endpoint, &["server", "stop"]);
+    assert!(
+        stop.status.success(),
+        "server stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let after = nexus(&endpoint, &["status"]);
+        if after.status.code() == Some(4) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not stop after `nexus server stop`: {}",
+            String::from_utf8_lossy(&after.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

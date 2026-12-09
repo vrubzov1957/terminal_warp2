@@ -2,7 +2,8 @@ use crate::{
     askpass::{AskpassBroker, PromptRouter},
     model::{
         ConnectionId, ConnectionKey, ConnectionStatus, ForwardKind, ForwardSpec, HostKeyPolicy,
-        OpenSshCapabilities, PasswordReference, RemoteMode, SshEvent, SshHost, SshTerminalSpec,
+        OpenSshCapabilities, PasswordReference, RemoteMode, SshEvent, SshHost, SshHostPlatform,
+        SshTerminalSpec,
     },
     runtime::{private_tempdir, validate_unix_socket_path},
 };
@@ -32,7 +33,13 @@ const PROBE_CAPTURE_LIMIT: usize = WELCOME_CAPTURE_LIMIT + 4 * 1024;
 // Enhanced Remote uses an explicit remote command, which can suppress the login/PAM MOTD that
 // a plain interactive `ssh host` displays. Read only the already-generated MOTD cache before the
 // Bash capability marker; never execute update-motd generators or mutate remote startup files.
-const ENHANCED_BASH_PROBE: &str = r#"bash --noprofile --norc -c 'if [ ! -e "$HOME/.hushlogin" ]; then if [ -r /run/motd.dynamic ]; then command cat /run/motd.dynamic; elif [ -r /etc/motd ]; then command cat /etc/motd; fi; fi; printf "\\nNEXUS_BASH:%s" "$BASH_VERSION"'"#;
+// The `unset NEXUS_WINDOWS &&` guard is deliberate. OpenSSH on Windows runs this command
+// through cmd/PowerShell, and those hosts may still have Git Bash or WSL's `bash` on PATH. In
+// that case a bare `bash -c ...` probe can succeed with `uname` reporting Linux, after which
+// the POSIX launcher is injected into a non-POSIX shell and dies on `true`. `unset` only
+// succeeds inside a POSIX shell, so cmd/PowerShell short-circuit before `bash` runs and the
+// host falls back to the classic terminal with its default shell.
+const ENHANCED_BASH_PROBE: &str = r#"unset NEXUS_WINDOWS && bash --noprofile --norc -c 'if [ ! -e "$HOME/.hushlogin" ]; then if [ -r /run/motd.dynamic ]; then command cat /run/motd.dynamic; elif [ -r /etc/motd ]; then command cat /etc/motd; fi; fi; printf "\\nNEXUS_BASH:%s\\nNEXUS_UNAME:%s" "$BASH_VERSION" "$(uname -s 2>/dev/null)"'"#;
 
 #[derive(Debug)]
 struct BashProbe {
@@ -68,9 +75,23 @@ impl MasterConnection {
         args.extend(control_client_args(&self.socket_path, &self.host));
         args.push(OsString::from(self.host.target()));
         let mut startup_output = self.connection_welcome.clone();
-        let (enhanced_requested, integration_detail) = if self.host.remote_mode
-            == RemoteMode::Enhanced
-        {
+        // Windows OpenSSH runs the remote command through PowerShell/cmd, so the POSIX Bash
+        // launcher below is not executable there. Do not send it at all: the channel would open
+        // and exit immediately, leaving a dead pane. Auto-detected Windows also falls back in
+        // `parse_bash_probe_output`, which rejects MINGW/MSYS/CYGWIN `uname`.
+        let enhanced_requested = self.host.remote_mode == RemoteMode::Enhanced;
+        let windows_host = self.host.platform == SshHostPlatform::Windows;
+        let (enhanced_requested, integration_detail) = if enhanced_requested && windows_host {
+            tracing::info!(
+                host_id = %self.host.id,
+                "Windows SSH host uses the classic terminal; enhanced Bash integration is unavailable"
+            );
+            (
+                false,
+                "Classic SSH: enhanced Bash integration is not available for Windows hosts"
+                    .to_owned(),
+            )
+        } else if enhanced_requested {
             match self.probe_ephemeral_bash() {
                 Ok(probe) => {
                     let probe_welcome_bytes = probe.startup_output.len();
@@ -231,6 +252,24 @@ fn parse_bash_probe_output(stdout: &str, stderr: &str) -> anyhow::Result<BashPro
         character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '(' | ')' | '_')
     }) {
         anyhow::bail!("Bash probe returned an unsafe version string");
+    }
+    // Git Bash on a Windows OpenSSH server answers the Bash probe, but the server executes the
+    // enhanced launcher through PowerShell. Treat MINGW/MSYS/CYGWIN as unsupported so the pane
+    // keeps a live classic shell instead of exiting during bootstrap.
+    let uname = stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("NEXUS_UNAME:"))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("unix");
+    let uname_lower = uname.to_ascii_lowercase();
+    if uname_lower.starts_with("mingw")
+        || uname_lower.starts_with("msys")
+        || uname_lower.starts_with("cygwin")
+    {
+        anyhow::bail!(
+            "Windows OpenSSH host detected ({uname}); enhanced Bash integration is not available"
+        );
     }
     let mut startup_output = filtered_connection_welcome(&stdout.as_bytes()[..marker_offset]);
     append_startup_output(
@@ -1212,6 +1251,33 @@ mod tests {
         assert!(startup.contains("Welcome to Ubuntu 24.04 LTS"));
         assert!(startup.contains("Authorized access only"));
         assert!(!startup.contains("NEXUS_BASH:"));
+    }
+
+    #[test]
+    fn bash_probe_rejects_git_bash_behind_a_windows_openssh_server() {
+        let error = parse_bash_probe_output(
+            "NEXUS_BASH:5.2.26(1)-release\r\nNEXUS_UNAME:MINGW64_NT-10.0-19045\r\n",
+            "",
+        )
+        .expect_err("Git Bash on Windows must fall back to classic SSH");
+        assert!(
+            error.to_string().contains("Windows OpenSSH host"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn bash_probe_accepts_linux_uname() {
+        let probe =
+            parse_bash_probe_output("NEXUS_BASH:5.2.21(1)-release\r\nNEXUS_UNAME:Linux\r\n", "")
+                .expect("Linux Bash probe");
+        assert_eq!(probe.version, "5.2.21(1)-release");
+    }
+
+    #[test]
+    fn enhanced_probe_is_guarded_against_non_posix_shells() {
+        assert!(ENHANCED_BASH_PROBE.starts_with("unset NEXUS_WINDOWS && bash "));
+        assert!(ENHANCED_BASH_PROBE.contains("NEXUS_UNAME"));
     }
 
     #[test]

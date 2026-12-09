@@ -5,6 +5,7 @@ pub mod history_repair;
 pub mod ids;
 pub mod layout;
 pub mod layout_diff;
+pub mod paths;
 pub mod reflow;
 pub mod session;
 pub mod shell;

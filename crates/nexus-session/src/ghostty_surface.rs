@@ -89,6 +89,8 @@ struct BlockAnchor {
     /// and the next block "steals" every command above it.
     floor_absolute_line: i64,
     confirmed: bool,
+    /// Row of the next prompt recorded at a trusted `OSC 133;A` boundary.
+    prompt_absolute_line: Option<i64>,
 }
 
 impl BlockAnchor {
@@ -99,6 +101,7 @@ impl BlockAnchor {
             min_absolute_line: absolute_line,
             floor_absolute_line: absolute_line,
             confirmed,
+            prompt_absolute_line: None,
         }
     }
 }
@@ -355,6 +358,18 @@ impl GhosttySurface {
         state.reanchor(block_id, true);
     }
 
+    /// Record the next prompt's row at a trusted `OSC 133;A` boundary.
+    pub(crate) fn note_prompt_row_at_cursor(&self) {
+        let mut state = self.inner.lock();
+        let Some(block_id) = state.active_block else {
+            return;
+        };
+        let prompt_absolute = state.trimmed_total.saturating_add(state.cursor_screen_y());
+        if let Some(anchor) = state.anchors.get_mut(&block_id) {
+            anchor.prompt_absolute_line = Some(prompt_absolute);
+        }
+    }
+
     pub(crate) fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
         let mut state = self.inner.lock();
         let Some(block_id) = state.active_block else {
@@ -503,8 +518,8 @@ impl GhosttySurface {
     pub(crate) fn frame_for_completed_block(
         &self,
         max_live_lines: usize,
-        _prompt_cells: Option<usize>,
-        _prompt_under_cursor: bool,
+        prompt_cells: Option<usize>,
+        prompt_under_cursor: bool,
     ) -> TerminalSurfaceFrame {
         let mut state = self.inner.lock();
         state.refresh_palette();
@@ -517,6 +532,31 @@ impl GhosttySurface {
             let lines = state.viewport_lines();
             return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
         };
+        let mut anchor = anchor;
+        if prompt_under_cursor {
+            // Deferred-completion settle path (ConPTY): the stored A row predates the output
+            // rows, so the row under the cursor is the prompt drawn after them. It must win
+            // over the stale anchor, otherwise the unconditional clamp drops the whole body.
+            anchor.prompt_absolute_line =
+                Some(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        } else if anchor.prompt_absolute_line.is_none()
+            && prompt_cells.is_some_and(|cells| {
+                usize::from(state.vt.cursor().unwrap_or_default().column) == cells
+            })
+        {
+            // Fallback for classic/third-party integrations with no trusted A in this batch.
+            // The row under the cursor holds the next prompt, so stop one row above it.
+            anchor.prompt_absolute_line =
+                Some(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        }
+        if let Some(prompt_absolute) = anchor.prompt_absolute_line {
+            // The trusted A boundary names the next prompt row exactly. Clamp even below the
+            // extent floor: a one-line empty-output command puts C and A on the same row and
+            // must freeze with no body instead of keeping the prompt row.
+            anchor.max_absolute_line = anchor
+                .max_absolute_line
+                .min(prompt_absolute.saturating_sub(1));
+        }
         if alt_active {
             // Crash path: the primary grid is behind the active alternate buffer. Only the
             // carry-over captured at the last resize is attributable to this block.
@@ -527,9 +567,16 @@ impl GhosttySurface {
             let (lines, truncated) = carry.map_or((Vec::new(), true), |carry| (carry.lines, true));
             return state.frame_from_lines(lines, 0, truncated, revision, block_id, damage);
         }
-        let end = anchor
-            .max_absolute_line
-            .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        // A prompt anchor is authoritative: do not extend the range back down to the cursor,
+        // which sits on the prompt row it excludes. Only the legacy no-anchor path uses the
+        // cursor row to keep an unterminated output row.
+        let end = if anchor.prompt_absolute_line.is_some() {
+            anchor.max_absolute_line
+        } else {
+            anchor
+                .max_absolute_line
+                .max(state.trimmed_total.saturating_add(state.cursor_screen_y()))
+        };
         let start = anchor.min_absolute_line;
         let (mut lines, first_absolute, mut truncated) =
             state.snapshot_range(start, end, max_live_lines, true);
@@ -787,6 +834,7 @@ impl GhosttySurfaceState {
                 min_absolute_line: absolute,
                 floor_absolute_line: floor,
                 confirmed,
+                prompt_absolute_line: None,
             },
         };
         self.anchors.insert(block_id, anchor);

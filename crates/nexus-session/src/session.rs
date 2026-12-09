@@ -1367,6 +1367,12 @@ struct TrustedCommandBoundaryScanner {
     payload: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrustedLifecycleBoundary {
+    PromptStart,
+    CommandStart,
+}
+
 impl TrustedCommandBoundaryScanner {
     fn new(session_id: SessionId) -> Self {
         Self {
@@ -1376,17 +1382,28 @@ impl TrustedCommandBoundaryScanner {
         }
     }
 
-    fn command_start_offsets(&mut self, bytes: &[u8]) -> Vec<usize> {
+    /// Every trusted A/C marker in this batch, with the byte offset just past the marker.
+    fn lifecycle_offsets(&mut self, bytes: &[u8]) -> Vec<(usize, TrustedLifecycleBoundary)> {
         let mut offsets = Vec::new();
         for (index, byte) in bytes.iter().copied().enumerate() {
-            if self.advance_byte(byte) {
-                offsets.push(index + 1);
+            if let Some(boundary) = self.advance_byte(byte) {
+                offsets.push((index + 1, boundary));
             }
         }
         offsets
     }
 
-    fn advance_byte(&mut self, byte: u8) -> bool {
+    #[cfg(test)]
+    fn command_start_offsets(&mut self, bytes: &[u8]) -> Vec<usize> {
+        self.lifecycle_offsets(bytes)
+            .into_iter()
+            .filter_map(|(offset, boundary)| {
+                (boundary == TrustedLifecycleBoundary::CommandStart).then_some(offset)
+            })
+            .collect()
+    }
+
+    fn advance_byte(&mut self, byte: u8) -> Option<TrustedLifecycleBoundary> {
         use TrustedOscScanState::{Escape, Ground, Osc, OscEscape, OscOverflow, OscOverflowEscape};
         match self.state {
             Ground => match byte {
@@ -1437,32 +1454,34 @@ impl TrustedCommandBoundaryScanner {
                 }
             }
         }
-        false
+        None
     }
 
-    fn finish_osc(&mut self) -> bool {
-        let trusted = std::str::from_utf8(&self.payload).is_ok_and(|payload| {
+    fn finish_osc(&mut self) -> Option<TrustedLifecycleBoundary> {
+        let boundary = std::str::from_utf8(&self.payload).ok().and_then(|payload| {
             let mut fields = payload.split(';');
             if fields.next() != Some("633") || fields.next() != Some("Nexus") {
-                return false;
+                return None;
             }
             let mut session_matches = false;
             let mut version_matches = false;
-            let mut command_start = false;
+            let mut boundary = None;
             for field in fields {
                 if let Some(value) = field.strip_prefix("session=") {
                     session_matches = value == self.expected_session;
                 } else if field == "version=2" {
                     version_matches = true;
                 } else if field == "event=C" {
-                    command_start = true;
+                    boundary = Some(TrustedLifecycleBoundary::CommandStart);
+                } else if field == "event=A" && boundary.is_none() {
+                    boundary = Some(TrustedLifecycleBoundary::PromptStart);
                 }
             }
-            session_matches && version_matches && command_start
+            (session_matches && version_matches).then_some(boundary)?
         });
         self.payload.clear();
         self.state = TrustedOscScanState::Ground;
-        trusted
+        boundary
     }
 }
 
@@ -1471,13 +1490,20 @@ fn advance_terminal_with_lifecycle_boundaries(
     terminal: &TerminalSurfaceHandle,
     scanner: &mut TrustedCommandBoundaryScanner,
 ) {
-    let boundaries = scanner.command_start_offsets(bytes);
+    let boundaries = scanner.lifecycle_offsets(bytes);
     let mut start = 0usize;
-    for end in boundaries {
+    for (end, boundary) in boundaries {
         if end > start {
             terminal.advance(&bytes[start..end]);
         }
-        let _ = terminal.confirm_active_block_output_boundary_at_cursor();
+        match boundary {
+            TrustedLifecycleBoundary::CommandStart => {
+                let _ = terminal.confirm_active_block_output_boundary_at_cursor();
+            }
+            TrustedLifecycleBoundary::PromptStart => {
+                terminal.note_prompt_row_at_cursor();
+            }
+        }
         start = end;
     }
     if start < bytes.len() {
@@ -2541,6 +2567,32 @@ mod tests {
     }
 
     #[test]
+    fn trusted_scanner_reports_prompt_and_command_boundaries() {
+        let session_id = SessionId::new();
+        let marker = |event: &str| {
+            format!("\x1b]633;Nexus;session={session_id};version=2;shell=bash;event={event}\x1b\\")
+                .into_bytes()
+        };
+        let mut scanner = TrustedCommandBoundaryScanner::new(session_id);
+        let prompt = marker("A");
+        assert_eq!(
+            scanner.lifecycle_offsets(&prompt),
+            vec![(prompt.len(), TrustedLifecycleBoundary::PromptStart)]
+        );
+        let command = marker("C");
+        assert_eq!(
+            scanner.lifecycle_offsets(&command),
+            vec![(command.len(), TrustedLifecycleBoundary::CommandStart)]
+        );
+        // The public OSC 133 pair is not trusted and must not move either anchor.
+        assert!(
+            scanner
+                .lifecycle_offsets(b"\x1b]133;A\x07\x1b]133;C\x07")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn trusted_command_boundary_scanner_survives_split_private_osc() {
         let session_id = SessionId::new();
         let marker = format!(
@@ -2604,6 +2656,89 @@ mod tests {
                 .all(|line| !line.plain_text().contains("pwd")),
             "command echo must remain above the confirmed output boundary"
         );
+    }
+
+    /// A command that prints exactly one line (or nothing) must freeze only its body when the
+    /// shell coalesces `echo + trusted C + output + trusted D + trusted A + PS1` into one read.
+    /// The trusted A anchor recorded by the scanner is the hard boundary; without it `true` and
+    /// silent builtins kept the prompt row because the old clamp refused to cross the extent
+    /// floor. Repeats exercise the anchor across row drift and both VT engines.
+    #[test]
+    fn coalesced_one_line_commands_never_freeze_the_prompt_across_repeats() {
+        #[allow(unused_mut)]
+        let mut engines = vec![nexus_domain::VtEngineKind::Alacritty];
+        #[cfg(feature = "vt-ghostty")]
+        engines.push(nexus_domain::VtEngineKind::Ghostty);
+        let session_id = SessionId::new();
+        let commands: [(&str, &str); 4] = [
+            ("pwd", "/root"),
+            ("whoami", "root"),
+            ("hostname", "usknz-4-min"),
+            ("true", ""),
+        ];
+        let marker = |event: &str| {
+            format!("\x1b]633;Nexus;session={session_id};version=2;shell=bash;event={event}\x1b\\")
+                .into_bytes()
+        };
+        for engine in engines {
+            for (command, output) in commands {
+                for repeat in 0..20 {
+                    let (writer, _reader) = flume::bounded(8);
+                    let surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
+                        TerminalDimensions {
+                            cols: 40,
+                            rows: 8,
+                            ..TerminalDimensions::default()
+                        },
+                        1_000,
+                        usize::MAX,
+                        GridBudget::unlimited(),
+                        writer,
+                        engine,
+                    );
+                    surface.advance(b"root@usknz-4-min:~# ");
+                    let block = BlockId::new();
+                    let _ = surface.begin_block(block);
+
+                    let mut chunk = Vec::new();
+                    chunk.extend_from_slice(command.as_bytes());
+                    chunk.extend_from_slice(b"\r\n");
+                    chunk.extend(marker("C"));
+                    chunk.extend(b"\x1b]133;C\x1b\\");
+                    if !output.is_empty() {
+                        chunk.extend_from_slice(output.as_bytes());
+                        chunk.extend_from_slice(b"\r\n");
+                    }
+                    chunk.extend(marker("D"));
+                    chunk.extend(b"\x1b]133;D\x1b\\");
+                    chunk.extend(marker("A"));
+                    chunk.extend(b"\x1b]133;A\x1b\\");
+                    chunk.extend_from_slice(b"root@usknz-4-min:~# ");
+
+                    let mut scanner = TrustedCommandBoundaryScanner::new(session_id);
+                    advance_terminal_with_lifecycle_boundaries(&chunk, &surface, &mut scanner);
+                    let frame = surface.frame_for_completed_block(100, None, false);
+                    let plain = frame
+                        .lines
+                        .iter()
+                        .map(|line| line.plain_text().trim_end().to_owned())
+                        .collect::<Vec<_>>();
+                    let expected: Vec<String> = if output.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![output.to_owned()]
+                    };
+                    assert_eq!(
+                        plain, expected,
+                        "{engine:?} `{command}` repeat {repeat} froze the wrong body"
+                    );
+                    assert!(
+                        plain.iter().all(|line| !line.contains("root@")),
+                        "{engine:?} `{command}` repeat {repeat} leaked the prompt: {plain:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

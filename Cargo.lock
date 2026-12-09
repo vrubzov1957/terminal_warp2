@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "migrate-terminal-colors"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -4193,9 +4193,8 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexus-activity"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
- "directories",
  "nexus-domain",
  "nexus-platform-memory",
  "serde",
@@ -4208,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-ai"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "bytes",
  "flume",
@@ -4233,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-app"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
  "flume",
@@ -4242,6 +4241,7 @@ dependencies = [
  "gpui-pre-platform",
  "nexus-client",
  "nexus-domain",
+ "nexus-i18n",
  "nexus-logging",
  "nexus-output-store",
  "nexus-platform-memory",
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-cactus-runtime"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "serde",
  "serde_json",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-cli"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
  "clap",
@@ -4283,7 +4283,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-client"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-context"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-daemon"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-activity",
@@ -4340,15 +4340,15 @@ dependencies = [
 
 [[package]]
 name = "nexus-domain"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "bitflags 2.13.2",
  "directories",
  "indexmap",
+ "nexus-i18n",
  "pretty_assertions",
  "serde",
  "serde_json",
- "smallvec",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -4360,13 +4360,12 @@ dependencies = [
 
 [[package]]
 name = "nexus-ergonomics"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
  "nexus-history",
  "nexus-intelligence",
- "nexus-picker",
  "parking_lot",
  "pretty_assertions",
  "serde_json",
@@ -4381,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-git-review"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
@@ -4395,9 +4394,8 @@ dependencies = [
 
 [[package]]
 name = "nexus-history"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
- "directories",
  "flume",
  "nexus-domain",
  "parking_lot",
@@ -4413,15 +4411,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-i18n"
+version = "0.1.159"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-intelligence"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "ignore",
  "nexus-domain",
  "nexus-process",
  "parking_lot",
- "percent-encoding",
  "pretty_assertions",
  "regex",
  "serde",
@@ -4435,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-ipc"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "ciborium",
  "nexus-domain",
@@ -4444,13 +4449,15 @@ dependencies = [
  "pretty_assertions",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "uds_windows",
 ]
 
 [[package]]
 name = "nexus-local-intent"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-cactus-runtime",
@@ -4467,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-logging"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
@@ -4479,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mascot"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -4487,9 +4494,8 @@ dependencies = [
 
 [[package]]
 name = "nexus-mcp"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
- "directories",
  "keyring",
  "nexus-context",
  "nexus-domain",
@@ -4505,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mcp-stdio"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "nexus-mcp",
  "serde_json",
@@ -4513,10 +4519,9 @@ dependencies = [
 
 [[package]]
 name = "nexus-output-store"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "crc32fast",
- "directories",
  "flate2",
  "flume",
  "nexus-domain",
@@ -4532,9 +4537,8 @@ dependencies = [
 
 [[package]]
 name = "nexus-picker"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
- "nexus-domain",
  "pretty_assertions",
  "serde",
  "smallvec",
@@ -4543,11 +4547,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-platform-memory"
-version = "0.3.0"
+version = "0.1.159"
 
 [[package]]
 name = "nexus-policy"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -4556,7 +4560,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-process"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -4564,10 +4568,9 @@ dependencies = [
 
 [[package]]
 name = "nexus-project-workspace"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
- "directories",
  "nexus-domain",
  "nexus-session",
  "pretty_assertions",
@@ -4582,7 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-session"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4610,12 +4613,12 @@ dependencies = [
 
 [[package]]
 name = "nexus-skills"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
- "directories",
  "flume",
  "mlua",
+ "nexus-domain",
  "nexus-process",
  "once_cell",
  "parking_lot",
@@ -4634,10 +4637,9 @@ dependencies = [
 
 [[package]]
 name = "nexus-ssh"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "anyhow",
- "directories",
  "flume",
  "keyring",
  "nexus-domain",
@@ -4661,7 +4663,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-terminal"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "base64 0.22.1",
  "nexus-domain",
@@ -4678,7 +4680,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-testkit"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "nexus-domain",
  "nexus-terminal",
@@ -4686,7 +4688,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-ui"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4702,6 +4704,7 @@ dependencies = [
  "nexus-ergonomics",
  "nexus-git-review",
  "nexus-history",
+ "nexus-i18n",
  "nexus-intelligence",
  "nexus-ipc",
  "nexus-local-intent",
@@ -4735,7 +4738,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-update"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "semver",
  "serde",
@@ -4747,7 +4750,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-vt-bench"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "nexus-domain",
@@ -4757,11 +4760,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-vt-engine"
-version = "0.3.0"
+version = "0.1.159"
 
 [[package]]
 name = "nexus-vt-ghostty"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "nexus-domain",
  "nexus-session",
@@ -4770,7 +4773,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-workspace-search"
-version = "0.3.0"
+version = "0.1.159"
 dependencies = [
  "flume",
  "ignore",

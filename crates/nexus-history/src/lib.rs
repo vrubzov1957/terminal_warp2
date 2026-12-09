@@ -1,7 +1,6 @@
 //! Local-first command history backed by SQLite/WAL/FTS5 with a bounded hot
 //! cache and an in-memory fail-open mode.
 
-use directories::ProjectDirs;
 use flume::{Receiver, Sender};
 use nexus_domain::{
     BlockId, CommandSource, HistoryConfig, HistoryEntryId, ProfileId, SessionId, TabLineageId,
@@ -1109,8 +1108,7 @@ fn query_transition_stats(
 }
 
 fn history_database_path() -> Option<PathBuf> {
-    ProjectDirs::from("dev", "nexus", "NexusTerminal")
-        .map(|dirs| dirs.data_local_dir().join("history.sqlite3"))
+    nexus_domain::paths::data_dir().map(|directory| directory.join("history.sqlite3"))
 }
 
 fn prepare_database(path: &Path) -> Result<(), HistoryError> {
@@ -1335,6 +1333,11 @@ fn record_entry(
     cache: &Arc<RwLock<HotCache>>,
 ) -> Result<HistoryRecordOutcome, HistoryError> {
     let now = OffsetDateTime::now_utc();
+    let mut draft = draft.clone();
+    if let Some(collapsed) = nexus_domain::collapsed_repeated_command(&draft.command) {
+        draft.command = collapsed;
+    }
+    let draft = &draft;
     let normalized = normalize_command(&draft.command);
     if config.deduplicate
         && let Some(existing) = cache.write().deduplicate(&normalized, draft, now)
@@ -1866,7 +1869,11 @@ impl HotCache {
         }
     }
 
-    fn push(&mut self, entry: HistoryEntry) {
+    fn push(&mut self, mut entry: HistoryEntry) {
+        if let Some(collapsed) = nexus_domain::collapsed_repeated_command(&entry.command) {
+            entry.command = collapsed;
+            entry.normalized_command = normalize_command(&entry.command);
+        }
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_add(estimate_entry_bytes(&entry));
@@ -2568,6 +2575,50 @@ mod tests {
     }
 
     #[test]
+    fn repeated_whole_commands_are_collapsed() {
+        assert_eq!(
+            nexus_domain::collapsed_repeated_command("sleep 20sleep 20").as_deref(),
+            Some("sleep 20")
+        );
+        assert_eq!(
+            nexus_domain::collapsed_repeated_command("sleep 20 sleep 20").as_deref(),
+            Some("sleep 20")
+        );
+        assert_eq!(
+            nexus_domain::collapsed_repeated_command("brew upgradebrew upgrade").as_deref(),
+            Some("brew upgrade")
+        );
+        // A single token and a genuine repeated word with new arguments stay intact.
+        assert_eq!(nexus_domain::collapsed_repeated_command("aaaaaaaa"), None);
+        assert_eq!(
+            nexus_domain::collapsed_repeated_command("brew upgrade --formula"),
+            None
+        );
+        assert_eq!(nexus_domain::collapsed_repeated_command("echo echo"), None);
+    }
+
+    #[test]
+    fn record_collapses_a_repeated_command_before_storing_it() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        record_entry(
+            Some(&mut connection),
+            &HistoryConfig::default(),
+            &draft("sleep 20sleep 20"),
+            &cache,
+        )
+        .expect("record");
+        let entries = search_sqlite(&connection, &HistorySearchRequest::default()).expect("search");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "sleep 20");
+        assert_eq!(cache.read().entries.len(), 1);
+        assert_eq!(cache.read().entries[0].command, "sleep 20");
+    }
+
+    #[test]
     fn repair_removes_only_high_confidence_glued_rows_from_sqlite_and_cache() {
         let directory = tempdir().expect("tempdir");
         let path = directory.path().join("history.sqlite3");
@@ -2592,9 +2643,12 @@ mod tests {
 
         let report =
             repair_likely_concatenated_history(Some(&mut connection), &cache).expect("repair");
+        // `just devjust dev` is collapsed to `just dev` while it is recorded, so only the
+        // two-command seam remains for the startup repair. The helper drafts use fresh session
+        // ids, so the collapsed row is stored separately rather than deduplicated.
         assert_eq!(report.scanned_entries, 5);
-        assert_eq!(report.removed_entries, 2);
-        assert_eq!(report.suspicious_commands, 2);
+        assert_eq!(report.removed_entries, 1);
+        assert_eq!(report.suspicious_commands, 1);
 
         let commands = search_sqlite(&connection, &HistorySearchRequest::default())
             .expect("search")
@@ -2606,7 +2660,7 @@ mod tests {
         assert!(commands.contains(&"echo hello".to_owned()));
         assert!(!commands.contains(&"just devls -la".to_owned()));
         assert!(!commands.contains(&"just devjust dev".to_owned()));
-        assert_eq!(cache.read().entries.len(), 3);
+        assert_eq!(cache.read().entries.len(), 4);
     }
 
     #[test]

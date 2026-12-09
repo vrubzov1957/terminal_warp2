@@ -82,6 +82,7 @@ fn install(executable: &Path, home: &Path) -> std::io::Result<Option<PathBuf>> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Keep the signature identical to the Unix implementation.
 fn install(_executable: &Path, _home: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }

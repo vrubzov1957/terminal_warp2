@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,8 @@ use tracing::{debug, info, warn};
 /// with an actionable message instead of hanging a CLI or a GUI task forever.
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const TUNNEL_POLL: Duration = Duration::from_millis(40);
+
+static SSH_CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How a dropped remote link is retried before the UI asks the user.
 ///
@@ -227,12 +229,16 @@ pub fn host_matches(host: &RemoteHost, target: &str) -> bool {
 #[must_use]
 pub fn looks_like_endpoint(value: &str) -> bool {
     value.starts_with("ssh://")
+        || value.starts_with("tcp://")
         || value.starts_with("unix://")
         || value.starts_with("https://")
         || value.starts_with('/')
         || value.starts_with("./")
         || value.starts_with("../")
         || value.starts_with('~')
+        // Windows AF_UNIX endpoints are absolute drive or UNC paths (`C:\...\d.sock`,
+        // `\\server\share\...`). `Path::is_absolute` also covers `/...` on Unix.
+        || std::path::Path::new(value).is_absolute()
         // The add dialog also accepts a bare `user@host`, matching Rex's `--server` wording.
         || (value.contains('@') && !value.contains('/') && !value.contains(char::is_whitespace))
 }
@@ -323,16 +329,44 @@ impl From<RemoteError> for DaemonError {
 /// input message uses the ordinary `nexus-ipc` protocol. The returned client owns the tunnel; the
 /// ssh child is killed when the client is closed or dropped.
 pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient, DaemonError> {
-    let tunnel = SshTunnel::open(endpoint)?;
-    let local = tunnel.local_socket.clone();
-    match DaemonClient::connect_to_as_with_tunnel(&local, client_name, Some(Arc::new(tunnel))) {
-        Ok(client) => Ok(client),
-        Err(DaemonError::Protocol(message)) => Err(DaemonError::Unavailable(format!(
-            "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: {message}. \
-             Check `systemctl --user status nexus-daemon` on that host"
-        ))),
-        Err(error) => Err(error),
-    }
+    let tunnel = Arc::new(SshTunnel::open(endpoint)?);
+    let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
+    let last = loop {
+        tunnel_debug("connecting to the local forward");
+        let stream = match tunnel.connect_local() {
+            Ok(stream) => stream,
+            Err(error) => {
+                tunnel_debug(format!("local connect failed: {error}"));
+                if Instant::now() >= deadline {
+                    break DaemonError::Unavailable(error.to_string());
+                }
+                std::thread::sleep(TUNNEL_POLL);
+                continue;
+            }
+        };
+        tunnel_debug("local stream connected; starting handshake");
+        match DaemonClient::from_stream(stream, client_name, Some(Arc::clone(&tunnel))) {
+            Ok(client) => {
+                tunnel_debug("handshake complete");
+                return Ok(client);
+            }
+            Err(error @ DaemonError::Incompatible { .. }) => return Err(error),
+            Err(DaemonError::Protocol(message)) => {
+                return Err(DaemonError::Unavailable(format!(
+                    "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: \
+                     {message}. Check `systemctl --user status nexus-daemon` on that host"
+                )));
+            }
+            Err(error) => {
+                tunnel_debug(format!("handshake failed: {error}"));
+                if Instant::now() >= deadline {
+                    break error;
+                }
+                std::thread::sleep(TUNNEL_POLL);
+            }
+        }
+    };
+    Err(last)
 }
 
 /// Resolve an endpoint string that may be a local path, `unix://`, `ssh://` or an SSH host.
@@ -345,6 +379,10 @@ pub fn connect_endpoint(endpoint: &str, client_name: &str) -> Result<DaemonClien
     if endpoint.starts_with("ssh://") || looks_like_bare_ssh(endpoint) {
         return connect_remote(endpoint, client_name);
     }
+    if let Some(address) = endpoint.strip_prefix("tcp://") {
+        let stream = platform::connect_tcp(address)?;
+        return DaemonClient::from_stream(stream, client_name, None);
+    }
     let path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
     DaemonClient::connect_to_as(path, client_name)
 }
@@ -353,8 +391,17 @@ fn looks_like_bare_ssh(value: &str) -> bool {
     value.contains('@') && !value.contains('/') && !value.contains(char::is_whitespace)
 }
 
+fn tunnel_debug(message: impl std::fmt::Display) {
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        eprintln!("[nexus-tunnel] {message}");
+    }
+}
+
 pub(crate) struct SshTunnel {
-    local_socket: String,
+    /// Local path (Unix) or `127.0.0.1:port` (Windows TCP forward).
+    local_address: String,
+    /// True when `local_address` is a loopback TCP port instead of a Unix socket.
+    local_is_tcp: bool,
     remote_socket: String,
     child: Mutex<Option<Child>>,
     killed: AtomicBool,
@@ -363,7 +410,8 @@ pub(crate) struct SshTunnel {
 impl std::fmt::Debug for SshTunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SshTunnel")
-            .field("local_socket", &self.local_socket)
+            .field("local_address", &self.local_address)
+            .field("local_is_tcp", &self.local_is_tcp)
             .field("remote_socket", &self.remote_socket)
             .finish_non_exhaustive()
     }
@@ -372,19 +420,24 @@ impl std::fmt::Debug for SshTunnel {
 impl SshTunnel {
     fn open(endpoint: &str) -> Result<Self, RemoteError> {
         let ssh = SshEndpoint::parse(endpoint)?;
+        tunnel_debug(format!("endpoint parsed: {endpoint}"));
         let remote_socket = remote_daemon_endpoint(&ssh)?;
+        tunnel_debug(format!("remote socket: {remote_socket}"));
         if remote_socket.is_empty() {
             return Err(RemoteError::HelperMissing(ssh.destination.clone()));
         }
-        let local_socket = local_forward_path(endpoint)?;
+        let (local_address, local_is_tcp) = local_forward_target(endpoint)?;
+        tunnel_debug(format!("local target: {local_address} tcp={local_is_tcp}"));
         // A stale socket from a crashed process would make `-L` fail when bind is attempted.
-        let _ = fs::remove_file(&local_socket);
-        if let Some(parent) = Path::new(&local_socket).parent() {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        if !local_is_tcp {
+            let _ = fs::remove_file(&local_address);
+            if let Some(parent) = Path::new(&local_address).parent() {
+                fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                }
             }
         }
 
@@ -415,19 +468,28 @@ impl SshTunnel {
         }
         command
             .arg("-L")
-            .arg(format!("{local_socket}:{remote_socket}"))
+            .arg(format!("{local_address}:{remote_socket}"))
             .arg("--")
             .arg(&ssh.destination)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        debug!(?local_socket, ?remote_socket, destination = %ssh.destination, "starting ssh tunnel");
+        debug!(
+            ?local_address,
+            local_is_tcp,
+            ?remote_socket,
+            destination = %ssh.destination,
+            "starting ssh tunnel"
+        );
+        tunnel_debug(format!("spawning ssh: {command:?}"));
         let child = command.spawn().map_err(|error| RemoteError::Ssh {
             target: ssh.destination.clone(),
             detail: error.to_string(),
         })?;
+        tunnel_debug(format!("ssh spawned pid={}", child.id()));
         let tunnel = Self {
-            local_socket: local_socket.clone(),
+            local_address: local_address.clone(),
+            local_is_tcp,
             remote_socket,
             child: Mutex::new(Some(child)),
             killed: AtomicBool::new(false),
@@ -435,12 +497,14 @@ impl SshTunnel {
 
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
         while Instant::now() < deadline {
-            if platform::connect(&local_socket).is_ok() {
+            if tunnel.connect_local().is_ok() {
+                tunnel_debug("local forward is accepting");
                 return Ok(tunnel);
             }
             if tunnel.child_exited() {
+                tunnel_debug("ssh child exited before the forward was ready");
                 let detail = tunnel.take_exit_detail();
-                let _ = fs::remove_file(&local_socket);
+                tunnel.remove_local_endpoint();
                 return Err(RemoteError::Ssh {
                     target: ssh.destination,
                     detail,
@@ -448,10 +512,24 @@ impl SshTunnel {
             }
             std::thread::sleep(TUNNEL_POLL);
         }
-        let _ = fs::remove_file(&local_socket);
+        tunnel.remove_local_endpoint();
         Err(RemoteError::TunnelTimeout {
             target: ssh.destination,
         })
+    }
+
+    fn connect_local(&self) -> io::Result<platform::LocalStream> {
+        if self.local_is_tcp {
+            platform::connect_tcp(&self.local_address)
+        } else {
+            platform::connect(&self.local_address)
+        }
+    }
+
+    fn remove_local_endpoint(&self) {
+        if !self.local_is_tcp {
+            let _ = fs::remove_file(&self.local_address);
+        }
     }
 
     fn child_exited(&self) -> bool {
@@ -489,7 +567,7 @@ impl SshTunnel {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = fs::remove_file(&self.local_socket);
+        self.remove_local_endpoint();
     }
 }
 
@@ -507,10 +585,72 @@ fn ssh_command(ssh: &SshEndpoint) -> Command {
     command
 }
 
+/// Run a child process with a bounded wait and file-backed stdout/stderr.
+///
+/// Windows OpenSSH keeps a pipe open after the remote command exits when the client is spawned
+/// from a non-interactive session, so `Command::output()` can block forever even though `ssh`
+/// itself finished. Temp files avoid that handle leak and also make the timeout deterministic.
+/// The caller supplies stdin (a file for uploads, `Stdio::null()` for commands).
+pub fn capture_command(
+    command: &mut Command,
+    stdin: Stdio,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    let unique = format!(
+        "nexus-ssh-{}-{}",
+        std::process::id(),
+        SSH_CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let stdout_path = std::env::temp_dir().join(format!("{unique}.out"));
+    let stderr_path = std::env::temp_dir().join(format!("{unique}.err"));
+    let stdout_file = fs::File::create(&stdout_path)?;
+    let stderr_file = fs::File::create(&stderr_path)?;
+    command
+        .stdin(stdin)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = fs::read(&stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "ssh command timed out after {}s: {}",
+                    timeout.as_secs(),
+                    String::from_utf8_lossy(&stderr).trim()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait()?;
+    let stdout = fs::read(&stdout_path)?;
+    let stderr = fs::read(&stderr_path)?;
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Ask the remote helper where its daemon socket lives. This is a single short-lived ssh command
 /// that never prints or stores credentials.
 fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     let mut command = ssh_command(ssh);
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     command
         .arg("-T")
         .arg("-o")
@@ -519,18 +659,23 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
         .arg(
-            "sh -lc 'if command -v nexus-daemon >/dev/null 2>&1; then exec nexus-daemon \
-             --print-endpoint; elif [ -x \"$HOME/.local/bin/nexus-daemon\" ]; then exec \
-             \"$HOME/.local/bin/nexus-daemon\" --print-endpoint; else echo \
-             NEXUS_DAEMON_MISSING >&2; exit 127; fi'",
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| RemoteError::Ssh {
-        target: ssh.destination.clone(),
-        detail: error.to_string(),
-    })?;
+            "if [ -x \"$HOME/.local/bin/nexus-daemon\" ]; then exec \
+             \"$HOME/.local/bin/nexus-daemon\" --print-endpoint; elif command -v \
+             nexus-daemon >/dev/null 2>&1; then exec nexus-daemon --print-endpoint; else \
+             echo NEXUS_DAEMON_MISSING >&2; exit 127; fi",
+        );
+    tunnel_debug(format!(
+        "endpoint command: {} {:?}",
+        command.get_program().to_string_lossy(),
+        command.get_args().collect::<Vec<_>>()
+    ));
+    let output =
+        capture_command(&mut command, Stdio::null(), Duration::from_secs(15)).map_err(|error| {
+            RemoteError::Ssh {
+                target: ssh.destination.clone(),
+                detail: error.to_string(),
+            }
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("NEXUS_DAEMON_MISSING") || output.status.code() == Some(127) {
@@ -549,10 +694,17 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     Ok(line.lines().next().unwrap_or_default().trim().to_owned())
 }
 
+/// A stable, per-process owner token for the short forward-socket directory.
+#[cfg(not(windows))]
+fn local_forward_owner() -> u32 {
+    nexus_process::current_uid().unwrap_or(0)
+}
+
 /// macOS `sockaddr_un` is about 104 bytes, so the forward socket gets the same hash + `/tmp`
 /// treatment as the local daemon endpoint.
+#[cfg(not(windows))]
 fn local_forward_path(endpoint: &str) -> io::Result<String> {
-    let uid = nexus_process::current_uid().unwrap_or(0);
+    let uid = local_forward_owner();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in endpoint.as_bytes() {
         hash ^= u64::from(*byte);
@@ -561,6 +713,27 @@ fn local_forward_path(endpoint: &str) -> io::Result<String> {
     let directory = std::env::temp_dir().join(format!("nexus-r-{uid}-{hash:016x}"));
     fs::create_dir_all(&directory)?;
     Ok(directory.join("d.sock").display().to_string())
+}
+
+/// Pick the local side of the `ssh -L` forward.
+///
+/// Unix hosts forward to a private Unix socket. Windows OpenSSH cannot bind a local Unix socket
+/// (`w32_bind` returns `ENOTSUP`), so it forwards the remote Unix socket to a loopback TCP port
+/// instead; the client then speaks the same protocol over TCP. The port is reserved with a
+/// short-lived listener and released immediately before ssh binds it.
+fn local_forward_target(endpoint: &str) -> io::Result<(String, bool)> {
+    let _ = endpoint;
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok((format!("127.0.0.1:{port}"), true))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((local_forward_path(endpoint)?, false))
+    }
 }
 
 /// Verify every stored host once and return a human-readable result per host.
@@ -790,6 +963,36 @@ fn remote_arch(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     }
 }
 
+/// Candidate paths for a Linux helper shipped with a desktop package.
+///
+/// A macOS app keeps it under `Contents/Resources/linux/<arch>`. The portable Windows and Linux
+/// folders put `Resources/linux/<arch>` next to the executable. The sibling daemon is the last
+/// candidate because it is the local platform binary on a non-Linux host; `is_linux_elf` rejects
+/// it when the architecture does not match.
+#[must_use]
+pub fn linux_helper_candidates(executable: &Path, arch: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let Some(directory) = executable.parent() else {
+        return candidates;
+    };
+    candidates.push(
+        directory
+            .join("Resources/linux")
+            .join(arch)
+            .join("nexus-daemon"),
+    );
+    if let Some(contents) = directory.parent() {
+        candidates.push(
+            contents
+                .join("Resources/linux")
+                .join(arch)
+                .join("nexus-daemon"),
+        );
+    }
+    candidates.push(directory.join("nexus-daemon"));
+    candidates
+}
+
 /// Find the Linux helper that matches the app bundle. This intentionally checks the installed
 /// app's `Resources/linux/<arch>` first; a debug tree falls back to the build directories.
 pub fn find_remote_helper(arch: &str) -> Result<PathBuf, RemoteError> {
@@ -802,18 +1005,8 @@ pub fn find_remote_helper(arch: &str) -> Result<PathBuf, RemoteError> {
             candidates.push(path);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        if let Some(contents) = directory.parent() {
-            candidates.push(
-                contents
-                    .join("Resources/linux")
-                    .join(arch)
-                    .join("nexus-daemon"),
-            );
-        }
-        candidates.push(directory.join("nexus-daemon"));
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(linux_helper_candidates(&exe, arch));
     }
     if let Ok(current) = std::env::current_dir() {
         candidates.push(
@@ -900,6 +1093,9 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
          chmod 755 {REMOTE_HELPER_NEW} && mv {REMOTE_HELPER_NEW} {REMOTE_HELPER}"
     );
     let mut command = ssh_command(ssh);
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     command
         .arg("-T")
         .arg("-o")
@@ -907,14 +1103,12 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
-        .arg(script)
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| RemoteError::Ssh {
-        target: ssh.destination.clone(),
-        detail: error.to_string(),
-    })?;
+        .arg(script);
+    let output = capture_command(&mut command, Stdio::from(file), Duration::from_secs(120))
+        .map_err(|error| RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: error.to_string(),
+        })?;
     if !output.status.success() {
         return Err(RemoteError::Ssh {
             target: ssh.destination.clone(),
@@ -947,32 +1141,30 @@ fn restart_remote_service(ssh: &SshEndpoint) -> Result<(), RemoteError> {
 fn remote_daemon_inspection(
     ssh: &SshEndpoint,
 ) -> Result<Option<crate::DaemonInspection>, RemoteError> {
-    let tunnel = SshTunnel::open(&ssh.display())?;
-    let local = tunnel.local_socket.clone();
-    let result = crate::inspect_daemon(&local);
-    drop(tunnel);
-    result.map_err(|error| RemoteError::Ssh {
+    // `inspect_daemon` accepts `ssh://` and owns the tunnel, so this works for both the Unix
+    // socket forward and the Windows loopback TCP forward.
+    crate::inspect_daemon(&ssh.display()).map_err(|error| RemoteError::Ssh {
         target: ssh.destination.clone(),
         detail: error.to_string(),
     })
 }
 
 fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Vec<u8>, RemoteError> {
-    let output = ssh_command(ssh)
+    let mut command = ssh_command(ssh);
+    command
         .arg("-T")
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| RemoteError::Ssh {
-            target: ssh.destination.clone(),
-            detail: error.to_string(),
+        .arg(script);
+    let output =
+        capture_command(&mut command, Stdio::null(), Duration::from_secs(60)).map_err(|error| {
+            RemoteError::Ssh {
+                target: ssh.destination.clone(),
+                detail: error.to_string(),
+            }
         })?;
     if !output.status.success() {
         return Err(RemoteError::Ssh {
@@ -1049,6 +1241,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_detection_accepts_absolute_windows_and_unix_paths() {
+        assert!(looks_like_endpoint("/tmp/nexus/d.sock"));
+        #[cfg(windows)]
+        {
+            assert!(looks_like_endpoint(
+                r"C:\Users\User\AppData\Local\Temp\nexus\d.sock"
+            ));
+            assert!(looks_like_endpoint(r"\\server\share\nexus\d.sock"));
+        }
+        assert!(!looks_like_endpoint("production"));
+        // A bare `user@host` is accepted by the add dialog and by `--server`.
+        assert!(looks_like_endpoint("user@build.example"));
+    }
+
+    #[test]
     fn reconnect_policy_retries_three_times_with_a_short_backoff() {
         let policy = ReconnectPolicy::default();
         assert_eq!(policy.attempts, 3);
@@ -1082,11 +1289,59 @@ mod tests {
     }
 
     #[test]
+    fn linux_helper_candidates_cover_portable_and_app_bundles() {
+        let portable = Path::new("/opt/Nexus Terminal/nexus");
+        let candidates = linux_helper_candidates(portable, "x86_64");
+        assert_eq!(
+            candidates[0],
+            Path::new("/opt/Nexus Terminal/Resources/linux/x86_64/nexus-daemon")
+        );
+        assert_eq!(
+            candidates[1],
+            Path::new("/opt/Resources/linux/x86_64/nexus-daemon")
+        );
+        assert_eq!(candidates[2], Path::new("/opt/Nexus Terminal/nexus-daemon"));
+
+        let app = Path::new("/Applications/Nexus Terminal.app/Contents/MacOS/nexus");
+        let candidates = linux_helper_candidates(app, "aarch64");
+        assert_eq!(
+            candidates[0],
+            Path::new(
+                "/Applications/Nexus Terminal.app/Contents/MacOS/Resources/linux/aarch64/nexus-daemon"
+            )
+        );
+        assert_eq!(
+            candidates[1],
+            Path::new(
+                "/Applications/Nexus Terminal.app/Contents/Resources/linux/aarch64/nexus-daemon"
+            )
+        );
+    }
+
+    #[test]
     fn an_unknown_architecture_has_no_helper_binary() {
         assert!(matches!(
             find_remote_helper("mips"),
             Err(RemoteError::HelperForArch(_))
         ));
+    }
+
+    #[test]
+    fn local_forward_target_matches_the_host_transport() {
+        let (address, is_tcp) = local_forward_target("ssh://me@build").unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                is_tcp,
+                "Windows OpenSSH must forward to a loopback TCP port"
+            );
+            assert!(address.starts_with("127.0.0.1:"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_tcp, "Unix hosts keep the private Unix-socket forward");
+            assert!(address.ends_with("d.sock"));
+        }
     }
 
     #[test]

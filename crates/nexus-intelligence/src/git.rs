@@ -429,18 +429,25 @@ fn filesystem_git_fallback(cwd: &Path) -> Option<GitContext> {
 
 fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
     let mut context = GitContext::default();
+    // Porcelain v2 prints `# branch.oid` before `# branch.head`. Remember the object id so a
+    // detached HEAD shows its short commit instead of the literal word "detached", which is
+    // ambiguous in the header (it looked like a daemon-attachment status).
+    let mut head_oid: Option<String> = None;
     for line in output.lines() {
         if let Some(value) = line.strip_prefix("# branch.head ") {
             if value == "(detached)" {
-                context.detached_head = Some("detached".to_owned());
+                context.detached_head = head_oid.clone().or_else(|| Some("detached".to_owned()));
             } else {
                 context.branch = Some(value.to_owned());
             }
             continue;
         }
         if let Some(value) = line.strip_prefix("# branch.oid ") {
+            if value != "(initial)" && !value.is_empty() {
+                head_oid = Some(value.chars().take(12).collect());
+            }
             if context.detached_head.is_some() {
-                context.detached_head = Some(value.chars().take(12).collect());
+                context.detached_head.clone_from(&head_oid);
             }
             continue;
         }
@@ -668,6 +675,16 @@ mod tests {
         assert_eq!(context.changed_files, 4);
         assert_eq!(context.ahead, Some(2));
         assert_eq!(context.behind, Some(1));
+    }
+
+    #[test]
+    fn detached_head_uses_the_short_object_id() {
+        let context = parse_porcelain_v2(
+            "# branch.oid abcdef1234567890\n# branch.head (detached)\n",
+            false,
+        );
+        assert_eq!(context.branch, None);
+        assert_eq!(context.detached_head.as_deref(), Some("abcdef123456"));
     }
 
     #[test]

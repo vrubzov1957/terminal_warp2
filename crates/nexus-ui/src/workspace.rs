@@ -8,28 +8,29 @@ use crate::{
         OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher, OpenSessionSwitcher,
         OpenSettings, PreviousBlock, PreviousSession, PreviousTab, ReconnectBackgroundSessions,
         RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
-        RestartBackgroundSessions, SelectSession1, SelectSession2, SelectSession3, SelectSession4,
-        SelectSession5, SelectSession6, SelectSession7, SelectSession8, SetThemeHorizon,
-        SetThemeHorizonBright, SetThemeLegacy, ShowTerminal, SplitDown, SplitRight,
-        StartBackgroundSessions, StopBackgroundSessions, ToggleClassicTerminal, ToggleFullScreen,
-        ToggleMaximizePane, ToggleNotifications, TogglePinTab, TogglePrivateMode, ToggleSidePanel,
-        ToggleVerticalTabs,
+        RestartBackgroundSessions, SHORTCUTS, SelectSession1, SelectSession2, SelectSession3,
+        SelectSession4, SelectSession5, SelectSession6, SelectSession7, SelectSession8,
+        ShowTerminal, SplitDown, SplitRight, StartBackgroundSessions, StopBackgroundSessions,
+        ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane, ToggleNotifications,
+        TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
+        apply_shortcut_overrides, chord_from_keystroke, effective_shortcut, shortcut_display,
+        validate_shortcut,
     },
     font_family_available,
     motion::{SpringValue, close_config, focus_config, overlay_config, split_config},
     native_window, normalized_font_family_names,
-    pane::migrate_snapshot_output_to_store,
+    pane::{GitBadge, TabActivity, migrate_snapshot_output_to_store},
     resolve_runtime_terminal_font_family,
     services::{AppServices, AppToast},
     split_tree::{PaneId, SplitAxis, SplitId, SplitNode, SplitOutcome, SplitTree},
     terminal_font_family_name_is_usable,
-    theme::Palette,
+    theme::{Palette, TextScale},
 };
 use gpui::{
     AnimationExt, AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, SharedString, Task, TextRun, Window, WindowControlArea, canvas,
-    div, font, point, prelude::*, px,
+    Point, Render, ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window,
+    WindowControlArea, canvas, div, font, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
@@ -44,11 +45,12 @@ use nexus_activity::{
 use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
-    AiProviderProfile, AiProviderProfileKind, AppConfig, LayoutAxis, LayoutCommand, LayoutPane,
-    LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit, LayoutTab, PaneKind,
-    RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord, SessionStatus,
-    TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind, WorkspaceLayout,
-    diff_layouts, generated_session_label, parse_terminal_line_height, step_terminal_line_height,
+    AiProviderProfile, AiProviderProfileKind, AppConfig, CursorStyle, LayoutAxis, LayoutCommand,
+    LayoutFloatingPane, LayoutPane, LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit,
+    LayoutTab, PaneKind, RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord,
+    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind,
+    WorkspaceLayout, diff_layouts, generated_session_label, parse_terminal_line_height,
+    step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -70,6 +72,7 @@ use nexus_update::{InstallMode, detect_install_mode};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    fmt::Write as _,
     hash::{Hash, Hasher},
     path::PathBuf,
     rc::Rc,
@@ -853,7 +856,7 @@ struct VerticalTabsDragPreview;
 enum PaneHeaderAction {
     SplitRight,
     SplitDown,
-    Duplicate,
+    Float,
     Maximize,
     Close,
 }
@@ -863,7 +866,7 @@ impl PaneHeaderAction {
         match self {
             Self::SplitRight => "Split Right  ⌘D",
             Self::SplitDown => "Split Down  ⇧⌘D",
-            Self::Duplicate => "Duplicate Pane",
+            Self::Float => "Float / Dock Pane",
             Self::Maximize => "Maximize Pane  ⇧⌘↩",
             Self::Close => "Close Pane",
         }
@@ -909,6 +912,50 @@ fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
         SplitNode::Axis { children, .. } => children
             .iter()
             .any(|child| split_node_contains(child, pane_id)),
+    }
+}
+
+/// True when this subtree is exactly the floating leaf, so the tiled layout can skip its slot.
+fn split_node_is_floating(node: &SplitNode, floating: Option<PaneId>) -> bool {
+    match (node, floating) {
+        (SplitNode::Leaf { pane_id, .. }, Some(floating)) => *pane_id == floating,
+        _ => false,
+    }
+}
+
+/// Move a floating rect by a pointer delta, clamped to the tab body.
+fn floating_moved_rect(
+    start: FloatingRect,
+    delta_x: f32,
+    delta_y: f32,
+    max_width: f32,
+    max_height: f32,
+) -> FloatingRect {
+    FloatingRect {
+        x: (start.x + delta_x).clamp(0.0, (max_width - start.width).max(0.0)),
+        y: (start.y + delta_y).clamp(0.0, (max_height - start.height).max(0.0)),
+        ..start
+    }
+}
+
+/// Resize a floating rect from its bottom-right handle, clamped to a usable minimum and the tab.
+fn floating_resized_rect(
+    start: FloatingRect,
+    delta_x: f32,
+    delta_y: f32,
+    max_width: f32,
+    max_height: f32,
+) -> FloatingRect {
+    FloatingRect {
+        width: (start.width + delta_x).clamp(320.0, (max_width - start.x).max(320.0)),
+        height: (start.height + delta_y).clamp(200.0, (max_height - start.y).max(200.0)),
+        ..start
+    }
+}
+
+impl Render for FloatingDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.0))
     }
 }
 
@@ -995,6 +1042,35 @@ struct TabMenuState {
     color_submenu_open: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FloatingPane {
+    pane_id: PaneId,
+    rect: FloatingRect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FloatingRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FloatingDragState {
+    pane_id: PaneId,
+    start_pointer: Point<Pixels>,
+    start_rect: FloatingRect,
+    resizing: bool,
+}
+
+/// Drag payload for moving/resizing a floating pane. The gesture state lives on the workspace;
+/// the payload only tells `on_drag_move` which interaction is in flight.
+#[derive(Clone, Copy)]
+struct FloatingDragPayload;
+
+struct FloatingDragPreview;
+
 struct Tab {
     id: TabId,
     /// Owning workspace session. Every tab belongs to exactly one session; the UI filters the flat
@@ -1008,6 +1084,9 @@ struct Tab {
     color: TabColor,
     dormant: Option<PersistedTabState>,
     maximized: Option<PaneId>,
+    /// Presentation-only floating card for this tab. The leaf stays in `group`, so focus and the
+    /// pane entity remain valid while the tiled layout skips its slot.
+    floating: Option<FloatingPane>,
 }
 
 impl Tab {
@@ -1198,6 +1277,14 @@ impl SystemFontCatalog {
 }
 
 // Workspace state mirrors many independent UI toggles by design.
+thread_local! {
+    /// The most recently created workspace, used by the macOS notification response handler.
+    /// GPUI delivers responses on the foreground executor, so a thread-local weak handle is
+    /// enough and keeps the notification path free of a global mutex.
+    static NOTIFICATION_WORKSPACE: RefCell<Option<WeakEntity<WorkspaceView>>> =
+        const { RefCell::new(None) };
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceView {
     config: AppConfig,
@@ -1235,6 +1322,10 @@ pub struct WorkspaceView {
     tab_scroll: ScrollHandle,
     tab_menu: Option<TabMenuState>,
     tab_drag: Option<TabDragState>,
+    /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
+    /// removes it from the tiled layout and draws it as a card.
+    floating_drag: Option<FloatingDragState>,
+    tab_group_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
     appearance_subscription: Option<gpui::Subscription>,
@@ -1262,6 +1353,12 @@ pub struct WorkspaceView {
     hovered_pane: Option<PaneId>,
     pending_pane_closes: Vec<PaneCloseTransition>,
     settings_search: Entity<InputState>,
+    /// Local filter for the shortcut list, independent of the global settings search.
+    shortcut_filter: Entity<InputState>,
+    /// Action id currently waiting for a recorded chord.
+    shortcut_recording: Option<&'static str>,
+    shortcut_notice: Option<String>,
+    shortcut_capture: FocusHandle,
     theme_dark_scroll: ScrollHandle,
     theme_light_scroll: ScrollHandle,
     terminal_font_search: Entity<InputState>,
@@ -1284,6 +1381,9 @@ pub struct WorkspaceView {
     opened_at: Instant,
     diagnostics_running: bool,
     close_confirmation: Option<TabId>,
+    /// A tab close removed the focused view. The survivor is selected synchronously, but the
+    /// keyboard can only be moved with a `Window`; the next render performs the focus.
+    focus_after_tab_close: bool,
     window_close_pending: bool,
     allow_window_close_once: bool,
     side_panel_open: bool,
@@ -2101,7 +2201,11 @@ impl WorkspaceView {
         config: AppConfig,
         launch: &LaunchRequest,
     ) -> Self {
-        window.set_rem_size(px(16.0 * config.appearance.zoom));
+        window.set_rem_size(px(TextScale::from_ui_font_size(
+            config.effective_ui_font_size(),
+        )
+        .rem()));
+        nexus_i18n::set_language(config.language);
         let installed_font_names =
             normalized_font_family_names(window.text_system().all_font_names());
         let system_font_catalog = SystemFontCatalog::new(installed_font_names);
@@ -2218,6 +2322,7 @@ impl WorkspaceView {
                 session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: state.pinned,
                 ssh_host_id,
                 ssh_title: ssh_host_id.map(|_| state.title.clone()),
@@ -2251,6 +2356,7 @@ impl WorkspaceView {
                 session_id: default_session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: false,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -2292,6 +2398,17 @@ impl WorkspaceView {
                 .placeholder("Search settings")
                 .clean_on_escape()
         });
+        let shortcut_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter shortcuts")
+                .clean_on_escape()
+        });
+        cx.subscribe_in(&shortcut_filter, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let terminal_font_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search installed monospace fonts")
@@ -2353,7 +2470,7 @@ impl WorkspaceView {
         });
         let hosts_manager_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search by name, address, user or tag")
+                .placeholder("Filter hosts")
                 .clean_on_escape()
         });
         let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
@@ -2481,6 +2598,8 @@ impl WorkspaceView {
             tab_scroll: ScrollHandle::new(),
             tab_menu: None,
             tab_drag: None,
+            floating_drag: None,
+            tab_group_bounds: Rc::new(Cell::new(None)),
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
             appearance_subscription: None,
@@ -2499,6 +2618,10 @@ impl WorkspaceView {
             hovered_pane: None,
             pending_pane_closes: Vec::new(),
             settings_search,
+            shortcut_filter,
+            shortcut_recording: None,
+            shortcut_notice: None,
+            shortcut_capture: cx.focus_handle(),
             theme_dark_scroll: ScrollHandle::new(),
             theme_light_scroll: ScrollHandle::new(),
             terminal_font_search,
@@ -2517,6 +2640,7 @@ impl WorkspaceView {
             opened_at: Instant::now(),
             diagnostics_running: false,
             close_confirmation: None,
+            focus_after_tab_close: false,
             window_close_pending: false,
             allow_window_close_once: false,
             side_panel_open: false,
@@ -2617,7 +2741,7 @@ impl WorkspaceView {
                         },
                     );
                     tracing::info!(
-                        target: "nexus::key_trace",
+                        target: "nexus_ui::key_trace",
                         keystroke = %event.keystroke,
                         action_dispatched = event.action.is_some(),
                         state = %pane_state
@@ -2627,6 +2751,9 @@ impl WorkspaceView {
         };
 
         view.rebuild_session_links();
+        NOTIFICATION_WORKSPACE.with(|slot| {
+            *slot.borrow_mut() = Some(cx.entity().downgrade());
+        });
 
         // Panes own reconnect state; the window owns where an alert appears. A small channel keeps
         // that direction explicit without reaching from a pane into a workspace entity.
@@ -3513,12 +3640,25 @@ impl WorkspaceView {
             .filter(|id| leaf_ids.contains(id))
             .or_else(|| leaf_ids.first().copied())?;
         let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
+        let floating = tab_layout.floating.as_ref().and_then(|floating| {
+            let pane_id = *ids.get(&floating.pane_key)?;
+            Some(FloatingPane {
+                pane_id,
+                rect: FloatingRect {
+                    x: floating.x,
+                    y: floating.y,
+                    width: floating.width,
+                    height: floating.height,
+                },
+            })
+        });
 
         Some(Tab {
             id: tab_layout.id,
             session_id: session.id,
             group: SplitTree::from_parts(root, focused),
             maximized: None,
+            floating,
             pinned: tab_layout.pinned,
             ssh_host_id,
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
@@ -3561,6 +3701,7 @@ impl WorkspaceView {
             session_id: session.id,
             group: SplitTree::new(pane),
             maximized: None,
+            floating: None,
             pinned: tab_layout.pinned,
             ssh_host_id,
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
@@ -3656,6 +3797,16 @@ impl WorkspaceView {
                     .as_ref()
                     .and_then(|previous| previous.tab_lineage_id)
                     .or_else(|| Some(tab.active_pane().read(cx).tab_lineage_id()));
+                let floating = tab.floating.and_then(|floating| {
+                    let pane_key = keys.get(&floating.pane_id)?.clone();
+                    Some(LayoutFloatingPane {
+                        pane_key,
+                        x: floating.rect.x,
+                        y: floating.rect.y,
+                        width: floating.rect.width,
+                        height: floating.rect.height,
+                    })
+                });
                 layout_session.tabs.push(LayoutTab {
                     id: tab.id,
                     title,
@@ -3665,6 +3816,7 @@ impl WorkspaceView {
                     focused_pane,
                     panes,
                     split,
+                    floating,
                 });
             }
             layout.sessions.push(layout_session);
@@ -3730,6 +3882,13 @@ impl WorkspaceView {
             tab.pinned.hash(&mut hasher);
             tab.color.storage_name().hash(&mut hasher);
             tab.ssh_host_id.map(|id| id.to_string()).hash(&mut hasher);
+            if let Some(floating) = tab.floating {
+                floating.pane_id.0.hash(&mut hasher);
+                floating.rect.x.to_bits().hash(&mut hasher);
+                floating.rect.y.to_bits().hash(&mut hasher);
+                floating.rect.width.to_bits().hash(&mut hasher);
+                floating.rect.height.to_bits().hash(&mut hasher);
+            }
             if let Some(dormant) = &tab.dormant {
                 dormant.snapshot.generation.hash(&mut hasher);
                 true.hash(&mut hasher);
@@ -3950,6 +4109,17 @@ impl WorkspaceView {
                     .flatten();
                 let focused = tab.active_pane().read(cx);
                 let primary = panes.get(focused_pane);
+                let floating = tab.floating.and_then(|floating| {
+                    let index = index_of.get(&floating.pane_id).copied()?;
+                    let pane_key = panes.get(index)?.pane_key.clone();
+                    Some(LayoutFloatingPane {
+                        pane_key,
+                        x: floating.rect.x,
+                        y: floating.rect.y,
+                        width: floating.rect.width,
+                        height: floating.rect.height,
+                    })
+                });
                 PersistedTabState {
                     tab_id: tab.id,
                     pane_key: primary.map_or_else(
@@ -3986,6 +4156,7 @@ impl WorkspaceView {
                     split,
                     focused_pane,
                     session_id: Some(tab.session_id.to_string()),
+                    floating,
                 }
             })
             .collect();
@@ -4109,6 +4280,8 @@ impl WorkspaceView {
                             tab.group = SplitTree::from_parts(root, focused);
                             tab.maximized = None;
                             tab.dormant = None;
+                            tab.floating = floating_from_persisted(&state)
+                                .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                         }
                     }
                 } else {
@@ -4141,6 +4314,8 @@ impl WorkspaceView {
                         tab.group = SplitTree::new(pane);
                         tab.maximized = None;
                         tab.dormant = None;
+                        tab.floating = floating_from_persisted(&state)
+                            .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                     }
                 }
                 self.settings_notice = Some(
@@ -4220,6 +4395,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5235,6 +5411,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5249,6 +5426,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: None,
                 ssh_title: None,
@@ -5299,6 +5477,8 @@ impl WorkspaceView {
         tab.group = SplitTree::from_parts(root, focused);
         tab.maximized = None;
         tab.dormant = None;
+        tab.floating = floating_from_persisted(&pending.state)
+            .filter(|floating| tab.group.pane(floating.pane_id).is_some());
         Some(focused)
     }
 
@@ -5529,6 +5709,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: pending.state.pinned,
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -5543,6 +5724,7 @@ impl WorkspaceView {
                 session_id: self.active_session_id(),
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: restored.as_ref().is_some_and(|closed| closed.pinned),
                 ssh_host_id: Some(host_id),
                 ssh_title: Some(ssh_title),
@@ -5789,6 +5971,7 @@ impl WorkspaceView {
                 session_id,
                 group: SplitTree::new(pane),
                 maximized: None,
+                floating: None,
                 pinned: false,
                 ssh_host_id: None,
                 ssh_title: Some(host.label.clone()),
@@ -5912,6 +6095,8 @@ impl WorkspaceView {
                             tab.group = SplitTree::new(pane);
                             tab.maximized = None;
                             tab.dormant = None;
+                            tab.floating = floating_from_persisted(&state)
+                                .filter(|floating| tab.group.pane(floating.pane_id).is_some());
                         }
                         this.pending_persisted_activation = None;
                         this.activate_tab_index(index);
@@ -6043,6 +6228,7 @@ impl WorkspaceView {
                             session_id,
                             group: SplitTree::new(pane),
                             maximized: None,
+                            floating: None,
                             pinned: closed.pinned,
                             ssh_host_id: None,
                             ssh_title: Some(host.label.clone()),
@@ -6432,57 +6618,6 @@ impl WorkspaceView {
         ) {
             self.reconnect_ssh_tab(self.active_tab, window, cx);
         }
-    }
-
-    fn set_theme_horizon_action(
-        &mut self,
-        _: &SetThemeHorizon,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_product_theme(nexus_domain::theme::ThemeId::Horizon, window, cx);
-    }
-
-    fn set_theme_horizon_bright_action(
-        &mut self,
-        _: &SetThemeHorizonBright,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_product_theme(nexus_domain::theme::ThemeId::HorizonBright, window, cx);
-    }
-
-    fn set_theme_legacy_action(
-        &mut self,
-        _: &SetThemeLegacy,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_product_theme(nexus_domain::theme::ThemeId::Legacy, window, cx);
-    }
-
-    fn apply_product_theme(
-        &mut self,
-        theme: nexus_domain::theme::ThemeId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = theme.key();
-        match nexus_domain::theme::theme(theme).appearance {
-            nexus_domain::theme::ThemeAppearance::Dark => {
-                key.clone_into(&mut self.config.appearance.dark_theme);
-                self.config.appearance.appearance_mode = nexus_domain::config::AppearanceMode::Dark;
-            }
-            nexus_domain::theme::ThemeAppearance::Light => {
-                key.clone_into(&mut self.config.appearance.light_theme);
-                self.config.appearance.appearance_mode =
-                    nexus_domain::config::AppearanceMode::Light;
-            }
-        }
-        let _ = nexus_domain::theme::set_active_theme_key(key);
-        crate::theme::apply_component_theme(cx);
-        self.save_config(window, cx);
-        cx.notify();
     }
 
     fn apply_system_appearance(
@@ -7895,6 +8030,7 @@ impl WorkspaceView {
             return;
         }
         let tab = self.tabs.remove(index);
+        self.floating_drag = None;
         let ghost_width = self
             .tab_widths
             .get(&tab.id)
@@ -7975,6 +8111,9 @@ impl WorkspaceView {
         self.rebuild_session_links();
         self.sync_tab_activity(cx);
         self.close_confirmation = None;
+        // The removed pane owned the keyboard focus. Focus is restored on the next render,
+        // where a `Window` is available; selecting the survivor here is not enough.
+        self.focus_after_tab_close = true;
         cx.notify();
     }
 
@@ -8030,6 +8169,7 @@ impl WorkspaceView {
                     session_id: active_id,
                     group: SplitTree::new(pane),
                     maximized: None,
+                    floating: None,
                     pinned: closed.pinned,
                     ssh_host_id: None,
                     ssh_title: None,
@@ -8336,6 +8476,26 @@ impl WorkspaceView {
         self.open_settings(cx);
     }
 
+    /// Apply a language choice immediately and persist it.
+    ///
+    /// The global catalog switch happens before the save so the repaint that follows the notice
+    /// already renders the new language.
+    fn choose_language(
+        &mut self,
+        language: nexus_i18n::Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.language == language {
+            return;
+        }
+        self.config.language = language;
+        nexus_i18n::set_language(language);
+        self.save_config(window, cx);
+        self.settings_notice = Some(format!("Language set to {}.", language.native_name()));
+        cx.notify();
+    }
+
     fn open_keyboard_shortcuts(
         &mut self,
         _: &OpenKeyboardShortcuts,
@@ -8437,6 +8597,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Option<(PaneId, Entity<PaneView>)> {
         let index = self.tabs.get(self.active_tab).map(|_| self.active_tab)?;
+        // A split leaves maximize mode. Seed the restore springs first so the maximized pane
+        // springs back into its real share instead of popping when the new leaf appears.
+        self.seed_maximize_restore_for_split();
+        self.dock_floating_pane();
         if self.tabs[index].dormant.is_some() {
             self.settings_notice = Some("Restore this tab before splitting it.".to_owned());
             cx.notify();
@@ -8648,6 +8812,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dock_floating_pane();
         let Some(host_id) = self
             .ssh_hosts
             .iter()
@@ -8781,6 +8946,28 @@ impl WorkspaceView {
     /// makes the prompt visibly twitch. The flush is driven by the settled spring in
     /// `render_split_node`, so the one reflow happens on the frame the divider stops moving.
     /// A slow fallback timer only exists so a hidden window cannot leave the flag stuck.
+    /// Seed the split springs from the maximized state before a split docks the pane again.
+    ///
+    /// `apply_split_outcome` clears `maximized`; without these seeds the first frame after the
+    /// split would already show the final flexes, which reads as a pop rather than the same
+    /// spring used by an explicit unmaximize.
+    fn seed_maximize_restore_for_split(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(focused) = tab.maximized else {
+            return;
+        };
+        let root = tab.group.root().clone();
+        let mut seeds = Vec::new();
+        seed_restore_springs(&root, focused, &mut seeds);
+        let config = close_config();
+        for (split_id, index, start) in seeds {
+            self.split_motion
+                .insert((split_id, index), SpringValue::new(start, config));
+        }
+    }
+
     fn begin_pane_layout_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes: Vec<Entity<PaneView>> = self
             .tabs
@@ -8828,6 +9015,15 @@ impl WorkspaceView {
         if pane_count <= 1 {
             self.request_close_active(cx);
             return;
+        }
+        // Closing the floating pane drops its presentation entry first; the leaf itself goes
+        // through the normal animated close below.
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let focused = tab.group.focused();
+            if tab.floating.map(|floating| floating.pane_id) == Some(focused) {
+                tab.floating = None;
+                self.floating_drag = None;
+            }
         }
         // A second close while one is still animating would retarget the same axes and resurrect
         // the first leaf's flex. Land the previous close first; the user sees at most one spring
@@ -8965,6 +9161,12 @@ impl WorkspaceView {
         if tab.pane_count() <= 1 {
             return;
         }
+        // Maximize and float are mutually exclusive: docking first puts the floating leaf back
+        // into the tiled layout before the maximize springs are seeded.
+        self.dock_floating_pane();
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
         let focused = tab.group.focused();
         let restoring = tab.maximized == Some(focused);
         let root = restoring.then(|| tab.group.root().clone());
@@ -9561,7 +9763,10 @@ impl WorkspaceView {
         self.settings_notice = Some(match self.config.clone().validated() {
             Ok(value) => match value.save() {
                 Ok(path) => {
-                    window.set_rem_size(px(16.0 * value.appearance.zoom));
+                    window.set_rem_size(px(TextScale::from_ui_font_size(
+                        value.effective_ui_font_size(),
+                    )
+                    .rem()));
                     self.config.clone_from(&value);
                     let panes = self
                         .tabs
@@ -10850,7 +11055,6 @@ impl WorkspaceView {
                                 &host,
                                 self.ssh_runtime_platform(host_id, cx),
                             );
-                            let platform_color = ssh_host_platform_color(platform);
                             let focus = self
                                 .ssh_host_row_focus
                                 .entry(host_id)
@@ -10948,19 +11152,7 @@ impl WorkspaceView {
                                         this.connect_new_ssh_session(host_id, window, cx);
                                     }
                                 }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(26.0))
-                                        .flex_shrink_0()
-                                        .rounded_md()
-                                        .bg(platform_color)
-                                        .text_size(px(12.0))
-                                        .text_color(Palette::foreground())
-                                        .child(ssh_host_platform_icon(platform)),
-                                )
+                                .child(ssh_host_platform_tile(platform, 26.0, 1.0))
                                 .child(
                                     div()
                                         .flex()
@@ -11179,8 +11371,7 @@ impl WorkspaceView {
                                 };
                                 let eta = transfer
                                     .eta
-                                    .map(|eta| format!(" · {}s left", eta.as_secs()))
-                                    .unwrap_or_default();
+                                    .map_or_default(|eta| format!(" · {}s left", eta.as_secs()));
                                 let error = transfer.error.clone();
                                 let transfer_id = transfer.id;
                                 let retry = transfer.clone();
@@ -11364,11 +11555,11 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_00aa))
+            .bg(rgba_opacity(Palette::background(), 0.55))
             .child(
                 div()
                     .w(px(470.0))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
@@ -11507,99 +11698,97 @@ impl WorkspaceView {
                 .cloned()
                 .unwrap_or_else(|| connection_status_stage(connection_status).to_owned())
         };
+        let color = if connecting {
+            Palette::accent()
+        } else {
+            Palette::warning()
+        };
+        let title = if connecting {
+            "Restoring SSH connection"
+        } else {
+            "SSH connection closed"
+        };
+        // Bottom-right alert rather than a centered modal: it matches the reconnect toast, does
+        // not blank the whole tab, and stays visible on a direct (classic) SSH tab where the
+        // dead terminal would otherwise leave no way back.
         div()
             .id("ssh-connection-overlay")
             .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(Palette::background())
+            .right(px(18.0))
+            .bottom(px(18.0))
+            .w(px(390.0))
             .child(
                 div()
                     .id("ssh-reconnect-card")
-                    .w(px(500.0))
-                    .rounded_lg()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .p_3()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(Palette::border())
-                    .bg(Palette::surface_muted())
+                    .border_color(rgba_opacity(color, 0.38))
+                    .bg(Palette::surface_raised())
                     .shadow_lg()
-                    .p_4()
                     .cursor_pointer()
+                    .hover(|this| this.border_color(rgba_opacity(color, 0.62)))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba_opacity(color, 0.18))
+                            .when(connecting, |this| this.child(Spinner::new()))
+                            .when(!connecting, |this| {
+                                this.text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child("↻")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.0))
-                                    .rounded_full()
-                                    .bg(Palette::accent_soft())
-                                    .when(connecting, |this| this.child(Spinner::new()))
-                                    .when(!connecting, |this| {
-                                        this.text_size(px(17.0))
-                                            .text_color(Palette::accent())
-                                            .child("↻")
-                                    }),
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(title),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(Palette::foreground())
-                                            .child(if connecting {
-                                                "Restoring SSH connection"
-                                            } else {
-                                                "SSH connection closed"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_1()
-                                            .text_size(px(10.0))
-                                            .text_color(Palette::muted())
-                                            .child(host_title),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_3()
-                            .py_2()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(host_title),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .text_color(if connecting {
-                                        Palette::accent()
-                                    } else {
-                                        Palette::warning()
-                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::muted())
                                     .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::faint())
+                                    .child(if connecting {
+                                        "Keep this tab open; no command will be replayed automatically."
+                                    } else {
+                                        "Click this alert or press any key to reconnect in the same tab."
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_size(px(10.5))
-                            .text_color(Palette::faint())
-                            .child(if connecting {
-                                "Keep this tab open; no command will be replayed automatically."
-                            } else {
-                                "Press any key or click this panel to reconnect in the same tab."
-                            }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !connecting {
@@ -12362,7 +12551,6 @@ impl WorkspaceView {
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.active_pane().read(cx);
                         let running_command = pane.active_command_name();
-                        let command_running = running_command.is_some();
                         // The label always names the tab after its focused pane: a split moves
                         // focus between panes without changing the tab, so a cached title would
                         // keep naming the pane that happened to be active when the tab opened.
@@ -12400,7 +12588,7 @@ impl WorkspaceView {
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
-                        let background_completion_failed = pane.background_completion_failed();
+                        let tab_activity = pane.tab_activity();
                         let remote = tab.ssh_host_id.is_some();
                         let icon_kind = if remote {
                             TabKindIcon::Ssh
@@ -12450,7 +12638,12 @@ impl WorkspaceView {
                             .overflow_hidden()
                             .rounded_md()
                             .cursor_pointer()
-                            .text_size(px(11.0 * zoom))
+                            .text_size(px(
+                                TextScale::from_ui_font_size(
+                                    self.config.effective_ui_font_size(),
+                                )
+                                .tab(),
+                            ))
                             .text_color(if selected {
                                 Palette::foreground()
                             } else {
@@ -12597,19 +12790,15 @@ impl WorkspaceView {
                                                 ))
                                             }),
                                     )
-                                    .when(!command_running && !connection_busy, |this| {
-                                        this.when_some(
-                                            background_completion_failed,
-                                            |this, failed| {
-                                                this.child(div().size(px(6.0 * zoom)).rounded_full().bg(
-                                                    if failed {
-                                                        Palette::danger()
-                                                    } else {
-                                                        Palette::success()
-                                                    },
-                                                ))
-                                            },
-                                        )
+                                    .when(!connection_busy, |this| {
+                                        this.when(tab_activity != TabActivity::Idle, |this| {
+                                            this.child(
+                                                div()
+                                                    .size(px(6.0 * zoom))
+                                                    .rounded_full()
+                                                    .bg(tab_activity_color(tab_activity)),
+                                            )
+                                        })
                                     }),
                             )
                             .child(
@@ -12867,7 +13056,14 @@ impl WorkspaceView {
                 };
                 let leaf_count = tab.group.leaf_count();
                 (
-                    index, tab.id, title, tab.color, tab.pinned, icon_kind, leaf_count,
+                    index,
+                    tab.id,
+                    title,
+                    tab.color,
+                    tab.pinned,
+                    icon_kind,
+                    leaf_count,
+                    pane.tab_activity(),
                 )
             })
             .collect::<Vec<_>>();
@@ -12911,7 +13107,7 @@ impl WorkspaceView {
             }))
             .child(session_pill);
         let session_id = self.active_session_id();
-        for (index, tab_id, title, color, pinned, icon_kind, leaf_count) in rows {
+        for (index, tab_id, title, color, pinned, icon_kind, leaf_count, activity) in rows {
             for ghost in self
                 .closing_tabs
                 .iter()
@@ -12933,7 +13129,10 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .overflow_hidden()
-                    .text_size(px(11.0 * zoom))
+                    .text_size(px(TextScale::from_ui_font_size(
+                        self.config.effective_ui_font_size(),
+                    )
+                    .tab()))
                     .text_color(if selected {
                         Palette::foreground()
                     } else {
@@ -12962,6 +13161,15 @@ impl WorkspaceView {
                             .flex_shrink_0()
                             .child(tab_kind_icon(icon_kind, leaf_count, zoom)),
                     )
+                    .when(activity != TabActivity::Idle, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.0 * zoom))
+                                .rounded_full()
+                                .bg(tab_activity_color(activity)),
+                        )
+                    })
                     .when(pinned, |this| this.child("⌖"))
                     .child(
                         div()
@@ -13205,10 +13413,24 @@ impl WorkspaceView {
                 true,
             )
         };
-        let body = self.render_split_node(&root, focused, maximized, chrome, window, cx);
+        // Maximize and float are mutually exclusive; toggling maximize docks first, so a stale
+        // floating entry never competes with the maximized leaf.
+        let floating = self.active_floating_pane().filter(|_| maximized.is_none());
+        let body = self.render_split_node(
+            &root,
+            focused,
+            maximized,
+            floating.map(|floating| floating.pane_id),
+            chrome,
+            window,
+            cx,
+        );
+        let floating_card =
+            floating.map(|floating| self.render_floating_pane(floating, focused, window, cx));
         if !self.pending_pane_closes.is_empty() {
             window.request_animation_frame();
         }
+        let bounds_sink = Rc::clone(&self.tab_group_bounds);
         div()
             .relative()
             .flex()
@@ -13218,15 +13440,47 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .on_drag_move::<FloatingDragPayload>(cx.listener(
+                |this, event: &DragMoveEvent<FloatingDragPayload>, _, cx| {
+                    this.update_floating_drag(event.event.position, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.floating_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.floating_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(body)
+            .when_some(floating_card, gpui::ParentElement::child)
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_split_node(
         &mut self,
         node: &SplitNode,
         focused: PaneId,
         maximized: Option<PaneId>,
+        floating: Option<PaneId>,
         chrome: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -13237,14 +13491,22 @@ impl WorkspaceView {
             return div().flex_1().min_w_0().min_h_0().into_any_element();
         }
         match node {
-            SplitNode::Leaf { pane_id, pane } => self.render_pane_card(
-                *pane_id,
-                pane.clone(),
-                *pane_id == focused,
-                chrome,
-                window,
-                cx,
-            ),
+            SplitNode::Leaf { pane_id, pane } => {
+                // A floating leaf keeps its place in the split tree so focus, ids and the pane
+                // entity stay valid, but the tiled layout gives it no room. The floating card is
+                // painted separately on top of this container.
+                if floating == Some(*pane_id) {
+                    return div().flex_1().min_w_0().min_h_0().into_any_element();
+                }
+                self.render_pane_card(
+                    *pane_id,
+                    pane.clone(),
+                    *pane_id == focused,
+                    chrome,
+                    window,
+                    cx,
+                )
+            }
             SplitNode::Axis {
                 id,
                 axis,
@@ -13324,11 +13586,17 @@ impl WorkspaceView {
                 });
                 let visible_total = children
                     .iter()
-                    .filter(|child| maximized.is_none_or(|pane| split_node_contains(child, pane)))
+                    .filter(|child| {
+                        maximized.is_none_or(|pane| split_node_contains(child, pane))
+                            && !split_node_is_floating(child, floating)
+                    })
                     .count();
                 let mut visible_children = 0usize;
                 for (index, child) in children.iter().enumerate() {
                     if maximized.is_some_and(|pane| !split_node_contains(child, pane)) {
+                        continue;
+                    }
+                    if split_node_is_floating(child, floating) {
                         continue;
                     }
                     visible_children += 1;
@@ -13348,18 +13616,17 @@ impl WorkspaceView {
                             divider_factor,
                         ));
                     }
-                    container =
-                        container.child(
-                            div()
-                                .flex_grow(weight)
-                                .flex_basis(px(0.0))
-                                .min_w_0()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(self.render_split_node(
-                                    child, focused, maximized, chrome, window, cx,
-                                )),
-                        );
+                    container = container.child(
+                        div()
+                            .flex_grow(weight)
+                            .flex_basis(px(0.0))
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.render_split_node(
+                                child, focused, maximized, floating, chrome, window, cx,
+                            )),
+                    );
                 }
                 let axis_id = *id;
                 container = container.on_drag_move::<SplitDragPayload>(cx.listener(
@@ -13506,6 +13773,9 @@ impl WorkspaceView {
             .filter(|transition| transition.axis.is_horizontal())
             .and(frozen_size)
             .map(|size| size.width);
+        let floating = self
+            .active_floating_pane()
+            .is_some_and(|floating| floating.pane_id == pane_id);
         let header = if chrome {
             Some(self.render_pane_header(
                 pane_id,
@@ -13518,6 +13788,7 @@ impl WorkspaceView {
                     content_opacity
                 },
                 frozen_width,
+                floating,
                 zoom,
                 cx,
             ))
@@ -13609,6 +13880,83 @@ impl WorkspaceView {
         .into_any_element()
     }
 
+    /// Paint the floating pane as a card above the tiled layout.
+    ///
+    /// The leaf keeps its slot in the split tree (so ids, focus and the pane entity survive a
+    /// dock), but the tiled renderer skips it. This card is the only place it is visible while
+    /// floating, which is why the drag affordance is attached to the header title here.
+    fn render_floating_pane(
+        &mut self,
+        floating: FloatingPane,
+        focused: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return div().into_any_element();
+        };
+        let Some(pane) = tab.group.pane(floating.pane_id).cloned() else {
+            return div().into_any_element();
+        };
+        let pane_id = floating.pane_id;
+        // A card restored from a larger window (or a different display) is clamped into the
+        // current tab body so it can never become unreachable.
+        let bounds = self
+            .tab_group_bounds
+            .get()
+            .map_or(gpui::size(px(900.0), px(600.0)), |bounds| bounds.size);
+        let max_width = f32::from(bounds.width).max(320.0);
+        let max_height = f32::from(bounds.height).max(200.0);
+        let width = floating.rect.width.clamp(320.0, max_width);
+        let height = floating.rect.height.clamp(200.0, max_height);
+        let rect = FloatingRect {
+            x: floating.rect.x.clamp(0.0, (max_width - width).max(0.0)),
+            y: floating.rect.y.clamp(0.0, (max_height - height).max(0.0)),
+            width,
+            height,
+        };
+        let zoom = self.config.appearance.zoom;
+        let active = pane_id == focused;
+        let card = self.render_pane_card(pane_id, pane, active, true, window, cx);
+        let resize = div()
+            .id((
+                "floating-pane-resize",
+                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+            ))
+            .absolute()
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .size(px(18.0 * zoom))
+            .cursor_nwse_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_floating_drag(pane_id, event.position, true);
+                }),
+            )
+            .on_drag(FloatingDragPayload, |_, _, _, cx| {
+                cx.new(|_| FloatingDragPreview)
+            });
+        div()
+            .id((
+                "floating-pane",
+                usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+            ))
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.width))
+            .h(px(rect.height))
+            .rounded(px(10.0 * zoom))
+            .shadow_lg()
+            .bg(Palette::surface())
+            .overflow_hidden()
+            .child(card)
+            .child(resize)
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_pane_header(
         &mut self,
@@ -13618,6 +13966,7 @@ impl WorkspaceView {
         show_controls: bool,
         content_opacity: f32,
         frozen_width: Option<Pixels>,
+        floating: bool,
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -13629,11 +13978,14 @@ impl WorkspaceView {
             title,
             cwd,
             cwd_path,
-            git_changes,
+            git_badge,
             running,
             force_classic,
+            blocks_available,
             connection_id,
             restored_context,
+            private,
+            bootstrap_ready,
         ) = {
             let pane = pane.read(cx);
             (
@@ -13641,21 +13993,35 @@ impl WorkspaceView {
                     .unwrap_or_else(|| pane.tab_directory_name()),
                 pane.current_cwd().display().to_string(),
                 pane.current_cwd(),
-                pane.git_changes_summary(),
+                pane.git_badge(),
                 pane.has_running_job(),
                 pane.force_classic_mode(),
+                // A classic SSH host was launched without the Bash integration, so switching the
+                // presentation back to Blocks would only flip a label without restoring block
+                // projection. Keep that pane in Classic and expose it as a static status.
+                !matches!(
+                    pane.pane_kind(),
+                    PaneKind::Ssh {
+                        remote_mode: nexus_domain::RemoteInteractionMode::Classic,
+                        ..
+                    }
+                ),
                 match pane.pane_kind() {
                     PaneKind::Ssh { connection_id, .. } => Some(connection_id),
                     PaneKind::LocalShell => None,
                 },
                 pane.restored_session().cloned(),
+                pane.is_private(),
+                pane.bootstrap_ready(),
             )
         };
         let leaf_status = connection_id
             .as_deref()
             .and_then(|connection_id| self.ssh_connection_status.get(connection_id).copied());
         let (title, _) = tail_tab_title(&title, 28);
-        let (cwd, _) = tail_tab_title(&cwd, 40);
+        // Keep the full cwd: the header's `text_ellipsis_start` trims the front and keeps the
+        // visible tail. Pre-truncating the string here removed the ellipsis entirely and made a
+        // long path look like it began with a stray separator.
         let index = self.active_tab;
         let tab_id = self.tabs.get(index).map(|tab| tab.id);
         // Width cascade. The same thresholds drive active, hovered and inactive headers, so a
@@ -13675,16 +14041,24 @@ impl WorkspaceView {
         let show_git = fit.git;
         let show_status = fit.status;
         let show_restored = fit.restored && restored_context.is_some();
+        let show_private = fit.private && private;
         let show_blocks = fit.blocks;
         let show_duplicate = fit.duplicate;
         let show_maximize = fit.maximize;
         let show_splits = fit.splits;
-        let git_changes = if show_git { git_changes } else { None };
+        // A Git context requested during shell bootstrap can describe the launch directory; hide
+        // the chip until the first prompt reports the directory the shell actually uses.
+        let git_badge = git_badge.filter(|_| bootstrap_ready).filter(|_| show_git);
         let running = running && show_status;
+        let maximized = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.maximized == Some(pane_id));
         let button_opacity = if active { 0.82 } else { 0.52 };
         let icon = |data: &'static [u8],
                     id: (&'static str, usize),
                     action: PaneHeaderAction,
+                    tint: Option<gpui::Rgba>,
                     cx: &mut Context<Self>| {
             let mut button = div()
                 .id(id)
@@ -13696,7 +14070,11 @@ impl WorkspaceView {
                 .cursor_pointer()
                 .opacity(button_opacity)
                 .hover(|this| this.bg(Palette::surface_raised()).opacity(1.0))
-                .child(action_icon(data, 13.0 * zoom))
+                .child(action_icon_tinted(
+                    data,
+                    13.0 * zoom,
+                    tint.unwrap_or_else(Palette::muted),
+                ))
                 .tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::element(move |_, _| action.tooltip())
                         .build(window, cx)
@@ -13710,8 +14088,8 @@ impl WorkspaceView {
                     PaneHeaderAction::SplitDown => {
                         this.split_focused_pane(SplitAxis::Vertical, window, cx);
                     }
-                    PaneHeaderAction::Duplicate => {
-                        this.duplicate_focused_pane(window, cx);
+                    PaneHeaderAction::Float => {
+                        this.toggle_floating_pane(pane_id, window, cx);
                     }
                     PaneHeaderAction::Maximize => {
                         this.toggle_maximize_pane(&ToggleMaximizePane, window, cx);
@@ -13740,6 +14118,10 @@ impl WorkspaceView {
             .pr_1()
             .child(
                 div()
+                    .id((
+                        "pane-header-drag",
+                        usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                    ))
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -13747,13 +14129,28 @@ impl WorkspaceView {
                     .gap_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(10.0 * zoom))
+                    .text_size(px(
+                        TextScale::from_ui_font_size(self.config.effective_ui_font_size())
+                            .pane_header(),
+                    ))
                     .text_color(if active {
                         Palette::foreground()
                     } else {
                         Palette::muted()
                     })
                     .opacity(if active { 1.0 } else { content_opacity })
+                    .when(floating, |this| {
+                        this.cursor_move()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                                    this.begin_floating_drag(pane_id, event.position, false);
+                                }),
+                            )
+                            .on_drag(FloatingDragPayload, |_, _, _, cx| {
+                                cx.new(|_| FloatingDragPreview)
+                            })
+                    })
                     .when(show_prompt, |this| {
                         this.child(
                             div()
@@ -13811,7 +14208,9 @@ impl WorkspaceView {
                                 .flex_shrink(1.0)
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_ellipsis()
+                                // A long cwd must keep its tail readable; clipping the end hides
+                                // the folder the user is actually in.
+                                .text_ellipsis_start()
                                 .text_color(Palette::faint())
                                 .when(!remote, |this| {
                                     this.cursor_pointer()
@@ -13852,7 +14251,7 @@ impl WorkspaceView {
                         .gap_1()
                         .flex_shrink_0()
                         .justify_end()
-                        .when_some(git_changes, |this, (files, additions, deletions)| {
+                        .when_some(git_badge, |this, badge| {
                             this.child(
                                 div()
                                     .id((
@@ -13867,20 +14266,44 @@ impl WorkspaceView {
                                     .text_size(px(9.5 * zoom))
                                     .cursor_pointer()
                                     .hover(|this| this.bg(Palette::surface_raised()))
-                                    .child(
-                                        div().text_color(Palette::muted()).child(files.to_string()),
-                                    )
-                                    .child(div().text_color(Palette::faint()).child("•"))
-                                    .child(
-                                        div()
-                                            .text_color(Palette::success())
-                                            .child(format!("+{additions}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(Palette::danger())
-                                            .child(format!("-{deletions}")),
-                                    )
+                                    .child(match badge {
+                                        GitBadge::Clean { branch } => div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div().text_color(Palette::faint()).child("⎇"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(branch),
+                                            ),
+                                        GitBadge::Changes {
+                                            files,
+                                            additions,
+                                            deletions,
+                                        } => div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(files.to_string()),
+                                            )
+                                            .child(div().text_color(Palette::faint()).child("•"))
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::success())
+                                                    .child(format!("+{additions}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::danger())
+                                                    .child(format!("-{deletions}")),
+                                            ),
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.open_git_review_split(window, cx);
@@ -13965,7 +14388,56 @@ impl WorkspaceView {
                                     }),
                             )
                         })
-                        .when(show_blocks, |this| this.child({
+                        .when(show_private, |this| {
+                            this.child(
+                                div()
+                                    .id((
+                                        "pane-private-badge",
+                                        usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(18.0 * zoom))
+                                    .min_w(px(18.0 * zoom))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_size(px(9.5 * zoom))
+                                    .text_color(Palette::muted())
+                                    .bg(rgba_opacity(Palette::foreground(), 0.10))
+                                    .child("P")
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::element(|_, _| {
+                                            "Private mode: commands are excluded from history"
+                                        })
+                                        .build(window, cx)
+                                    }),
+                            )
+                        })
+                        .when(show_blocks && !blocks_available, |this| this.child(
+                            div()
+                                .id((
+                                    "pane-mode-status",
+                                    usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(20.0 * zoom))
+                                .px_2()
+                                .rounded_md()
+                                .text_size(px(9.5 * zoom))
+                                .text_color(Palette::faint())
+                                .bg(rgba_opacity(Palette::foreground(), 0.06))
+                                .child("Classic")
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::element(|_, _| {
+                                        "Classic SSH: block mode needs Bash integration on the remote host"
+                                    })
+                                    .build(window, cx)
+                                }),
+                        ))
+                        .when(show_blocks && blocks_available, |this| this.child({
                             let pane = pane.clone();
                             div()
                                 .id((
@@ -14000,6 +14472,7 @@ impl WorkspaceView {
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
                             PaneHeaderAction::SplitRight,
+                            None,
                             cx,
                         )))
                         .when(show_splits, |this| this.child(icon(
@@ -14009,6 +14482,7 @@ impl WorkspaceView {
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
                             PaneHeaderAction::SplitDown,
+                            None,
                             cx,
                         )))
                         .when(show_duplicate, |this| this.child(icon(
@@ -14017,7 +14491,8 @@ impl WorkspaceView {
                                 "pane-duplicate",
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
-                            PaneHeaderAction::Duplicate,
+                            PaneHeaderAction::Float,
+                            None,
                             cx,
                         )))
                         .when(show_maximize, |this| this.child(icon(
@@ -14027,6 +14502,7 @@ impl WorkspaceView {
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
                             PaneHeaderAction::Maximize,
+                            maximized.then_some(Palette::accent()),
                             cx,
                         )))
                         // The close button is pinned last and never shrinks, so it stays visible
@@ -14038,6 +14514,7 @@ impl WorkspaceView {
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
                             PaneHeaderAction::Close,
+                            None,
                             cx,
                         )),
                 )
@@ -14071,32 +14548,167 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn duplicate_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
+    /// Activate the tab and pane encoded in a `nexus-completion:` notification tag.
+    fn focus_notification_tag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_tag_session, pane_key)) = notification_tag_target(tag) else {
             return;
         };
-        if self.tabs[index].dormant.is_some() {
-            self.settings_notice = Some("Restore this tab before duplicating it.".to_owned());
-            cx.notify();
-            return;
+        // The tag carries the pane's *terminal* session id, which is not the workspace
+        // `SessionRecord` id. Pane keys are globally unique, so search every tab by key instead of
+        // requiring the two session namespaces to match. This is what makes a click land on the
+        // finished tab instead of merely activating the window.
+        let mut target = None;
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            if let Some((pane_id, _)) = tab
+                .panes()
+                .into_iter()
+                .find(|(_, pane)| pane.read(cx).pane_key() == pane_key)
+            {
+                target = Some((tab_index, pane_id));
+                break;
+            }
         }
-        let tab_id = self.tabs[index].id;
-        let target = self.tabs[index].group.focused();
-        let source = self.tabs[index].active_pane().clone();
-        let kind = source.read(cx).pane_kind();
-        if let PaneKind::Ssh { host_id, .. } = kind {
-            self.begin_async_ssh_split(tab_id, target, SplitAxis::Horizontal, &host_id, window, cx);
+        let Some((tab_index, pane_id)) = target else {
+            tracing::warn!(
+                target: "nexus::notifications",
+                %tag,
+                "notification click did not match a live tab"
+            );
             return;
-        }
-        let pane = self.new_pane_like(&source, window, cx);
-        let Some(outcome) =
-            self.tabs[index]
-                .group
-                .split_at(target, SplitAxis::Horizontal, pane, [1.0, 1.0])
+        };
+        let Some(session_index) = self
+            .sessions
+            .iter()
+            .position(|session| session.id == self.tabs[tab_index].session_id)
         else {
             return;
         };
-        self.apply_split_outcome(index, &outcome, window, cx);
+        self.active_session = session_index;
+        self.active_tab = tab_index;
+        self.screen = WorkspaceScreen::Terminal;
+        tracing::info!(
+            target: "nexus::notifications",
+            %tag,
+            tab = %self.tabs[tab_index].id,
+            "focused the tab for a notification click"
+        );
+        self.focus_pane_in_tab(tab_index, pane_id, window, cx);
+        cx.notify();
+    }
+
+    fn toggle_floating_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.get(self.active_tab).is_none() {
+            return;
+        }
+        if self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.floating)
+            .map(|floating| floating.pane_id)
+            == Some(pane_id)
+        {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.floating = None;
+            }
+            self.floating_drag = None;
+            cx.notify();
+            return;
+        }
+        let bounds = self
+            .tab_group_bounds
+            .get()
+            .map_or(gpui::size(px(900.0), px(600.0)), |bounds| bounds.size);
+        let max_width = f32::from(bounds.width).max(320.0);
+        let max_height = f32::from(bounds.height).max(200.0);
+        let width = (max_width * 0.68).clamp(320.0, max_width);
+        let height = (max_height * 0.62).clamp(200.0, max_height);
+        let x = ((max_width - width) * 0.5).max(0.0);
+        let y = ((max_height - height) * 0.4).max(0.0);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.maximized = None;
+            let _ = tab.group.set_focused(pane_id);
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.floating = Some(FloatingPane {
+                pane_id,
+                rect: FloatingRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            });
+        }
+        self.floating_drag = None;
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Dock the active tab's floating pane before a split/maximize changes the tiled layout.
+    fn dock_floating_pane(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.floating = None;
+            self.floating_drag = None;
+        }
+    }
+
+    fn active_floating_pane(&self) -> Option<FloatingPane> {
+        self.tabs.get(self.active_tab).and_then(|tab| tab.floating)
+    }
+
+    fn begin_floating_drag(&mut self, pane_id: PaneId, pointer: Point<Pixels>, resizing: bool) {
+        let Some(floating) = self.active_floating_pane() else {
+            return;
+        };
+        if floating.pane_id != pane_id {
+            return;
+        }
+        self.floating_drag = Some(FloatingDragState {
+            pane_id,
+            start_pointer: pointer,
+            start_rect: floating.rect,
+            resizing,
+        });
+    }
+
+    /// Follow the pointer for a floating drag/resize. The rect is clamped to the tab body so a
+    /// card can never be dragged fully off-screen or resized past the edge.
+    fn update_floating_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.floating_drag else {
+            return;
+        };
+        let bounds = self
+            .tab_group_bounds
+            .get()
+            .map_or(gpui::size(px(900.0), px(600.0)), |bounds| bounds.size);
+        let max_width = f32::from(bounds.width).max(320.0);
+        let max_height = f32::from(bounds.height).max(200.0);
+        let delta_x = f32::from(pointer.x - drag.start_pointer.x);
+        let delta_y = f32::from(pointer.y - drag.start_pointer.y);
+        let Some(floating) = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(|tab| tab.floating.as_mut())
+        else {
+            return;
+        };
+        if floating.pane_id != drag.pane_id {
+            return;
+        }
+        if drag.resizing {
+            floating.rect =
+                floating_resized_rect(drag.start_rect, delta_x, delta_y, max_width, max_height);
+        } else {
+            floating.rect =
+                floating_moved_rect(drag.start_rect, delta_x, delta_y, max_width, max_height);
+        }
+        cx.notify();
     }
 
     fn session_shortcut_label(index: usize) -> Option<String> {
@@ -14784,11 +15396,11 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_0099))
+            .bg(rgba_opacity(Palette::background(), 0.55))
             .child(
                 div()
                     .w(px(440.0))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
@@ -14828,20 +15440,15 @@ impl WorkspaceView {
                                 "Cancel",
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    this.session_close_confirmation = None;
-                                    cx.notify();
+                                    this.cancel_close_confirmation(cx);
                                 }),
                             ))
                             .child(dialog_button(
                                 "confirm-close-session",
                                 "Terminate and close",
                                 true,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(session_id) = session_id {
-                                        this.close_session(session_id, cx);
-                                    }
-                                    this.session_close_confirmation = None;
-                                    cx.notify();
+                                cx.listener(|this, _, window, cx| {
+                                    this.confirm_close_confirmation(window, cx);
                                 }),
                             )),
                     ),
@@ -14858,7 +15465,7 @@ impl WorkspaceView {
         };
         let workspace = cx.entity();
         let mut command = Command::new(&palette)
-            .placeholder("Search commands, tabs and settings…")
+            .placeholder(nexus_i18n::tr("Search commands, tabs and settings…"))
             .max_h(px(380.0))
             .bg(Palette::surface())
             .text_color(Palette::foreground())
@@ -14866,7 +15473,7 @@ impl WorkspaceView {
         for spec in crate::actions::COMMANDS {
             command = command.item(
                 CommandItem::new()
-                    .label(spec.label)
+                    .label(nexus_i18n::tr(spec.label))
                     .keywords(spec.keywords.iter().copied())
                     .action(spec.action()),
             );
@@ -15217,31 +15824,47 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_hosts_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hosts_manager(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let editor = self
             .ssh_form_open
             .then(|| self.render_ssh_host_editor_drawer(cx).into_any_element());
+        // The host inventory is a terminal-adjacent surface: one mono family and one body size
+        // keep the search field, addresses, status and buttons visually consistent. Only the
+        // small metadata badge is allowed to use a different size.
+        let mono_family = self.config.terminal.resolved_font_family().to_owned();
         div()
             .relative()
             .flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .font_family(mono_family)
             .bg(Palette::background())
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .w_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_hosts_manager_hosts(cx)),
+                    .child(self.render_hosts_manager_hosts(window, cx)),
             )
             .when_some(editor, gpui::ParentElement::child)
     }
 
-    fn render_hosts_manager_hosts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hosts_manager_hosts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let query = self.hosts_manager_filter.read(cx).value().clone();
         let hosts = self
             .ssh_hosts
@@ -15253,18 +15876,26 @@ impl WorkspaceView {
         let total_count = self.ssh_hosts.len();
         let empty = hosts.is_empty();
         let notice = self.settings_notice.clone();
+        // Responsive host cards: the manager is a grid, not a single stacked list.
+        let window_width = f32::from(window.bounds().size.width);
+        let row_width = hosts_grid_card_width(window_width);
 
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .w_full()
+                    .min_w_0()
                     .px_5()
                     .py_3()
                     .border_b_1()
@@ -15284,7 +15915,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15309,7 +15940,11 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .bg(Palette::background())
                             .px_3()
-                            .child(Input::new(&self.hosts_manager_filter).appearance(false)),
+                            .child(
+                                Input::new(&self.hosts_manager_filter)
+                                    .appearance(false)
+                                    .text_size(px(10.5)),
+                            ),
                     )
                     .child(
                         div()
@@ -15323,7 +15958,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15346,7 +15981,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15366,12 +16001,16 @@ impl WorkspaceView {
                             .gap_1()
                             .h(px(34.0))
                             .rounded_md()
-                            .bg(Palette::accent())
+                            .border_1()
+                            .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
-                            .text_color(Palette::background())
-                            .hover(|this| this.opacity(0.9))
+                            .text_size(px(10.5))
+                            .text_color(Palette::accent())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .border_color(rgba_opacity(Palette::accent(), 0.45))
+                            })
                             .child("+")
                             .child("New host")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -15394,14 +16033,14 @@ impl WorkspaceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::foreground())
                                     .child("Hosts"),
                             )
                             .child(
                                 div()
                                     .pb(px(1.0))
-                                    .text_size(px(9.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::faint())
                                     .child(if query.trim().is_empty() {
                                         format!("{total_count} saved")
@@ -15414,7 +16053,7 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .max_w(px(520.0))
-                                .text_size(px(8.5))
+                                .text_size(px(10.5))
                                 .text_color(Palette::muted())
                                 .child(ellipsize_middle(&notice, 76)),
                         )
@@ -15423,7 +16062,10 @@ impl WorkspaceView {
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .px_5()
@@ -15440,7 +16082,7 @@ impl WorkspaceView {
                                 .text_color(Palette::muted())
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(10.5))
                                         .text_color(Palette::foreground())
                                         .child(if total_count == 0 {
                                             "No saved hosts yet"
@@ -15450,7 +16092,7 @@ impl WorkspaceView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(10.5))
                                         .child(if total_count == 0 {
                                             "Create a managed host or import aliases from ~/.ssh/config."
                                         } else {
@@ -15463,8 +16105,12 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_start()
+                                .content_start()
                                 .gap_2()
+                                .w_full()
                                 .children(hosts.into_iter().enumerate().map(|(index, host)| {
                                     let host_id = host.id;
                                     let edit_host = host.clone();
@@ -15517,7 +16163,7 @@ impl WorkspaceView {
                                         .flex()
                                         .items_center()
                                         .gap_3()
-                                        .w_full()
+                                        .w(px(row_width))
                                         .min_h(px(58.0))
                                         .rounded_lg()
                                         .border_1()
@@ -15540,19 +16186,7 @@ impl WorkspaceView {
                                                 this.connect_new_ssh_session(host_id, window, cx);
                                             }
                                         }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(34.0))
-                                                .flex_shrink_0()
-                                                .rounded_lg()
-                                                .bg(platform_color)
-                                                .text_size(px(14.0))
-                                                .text_color(Palette::foreground())
-                                                .child(ssh_host_platform_icon(platform)),
-                                        )
+                                        .child(ssh_host_platform_tile(platform, 34.0, 1.0))
                                         .child(
                                             div()
                                                 .flex()
@@ -15561,7 +16195,7 @@ impl WorkspaceView {
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::foreground())
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
@@ -15571,7 +16205,7 @@ impl WorkspaceView {
                                                 .child(
                                                     div()
                                                         .mt(px(2.0))
-                                                        .text_size(px(9.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
@@ -15585,7 +16219,7 @@ impl WorkspaceView {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(8.5))
+                                                .text_size(px(10.5))
                                                 .text_color(platform_color)
                                                 .child(ssh_host_platform_card_label(platform)),
                                         )
@@ -15603,7 +16237,7 @@ impl WorkspaceView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .child(status_label),
                                                 ),
@@ -15612,7 +16246,7 @@ impl WorkspaceView {
                                             this.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(8.0))
+                                                    .text_size(px(10.5))
                                                     .text_color(Palette::faint())
                                                     .child(summary),
                                             )
@@ -15632,7 +16266,7 @@ impl WorkspaceView {
                                                         .size(px(26.0))
                                                         .rounded_md()
                                                         .cursor_pointer()
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(if favorite {
                                                             Palette::warning()
                                                         } else {
@@ -15654,7 +16288,7 @@ impl WorkspaceView {
                                                         .size(px(26.0))
                                                         .rounded_md()
                                                         .cursor_pointer()
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .hover(|this| {
                                                             this.bg(Palette::surface())
@@ -15691,9 +16325,9 @@ impl WorkspaceView {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(px(404.0))
-            .min_w(px(404.0))
-            .max_w(px(404.0))
+            .w(px(372.0))
+            .min_w(px(372.0))
+            .max_w(px(372.0))
             .flex()
             .flex_col()
             .border_l_1()
@@ -15706,8 +16340,8 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::border())
                     .child(
@@ -15716,17 +16350,10 @@ impl WorkspaceView {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::foreground())
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .text_size(px(8.5))
-                                    .text_color(Palette::faint())
-                                    .child("Saved locally in the infrastructure workspace"),
-                            ),
                     )
                     .child(
                         div()
@@ -15756,10 +16383,10 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_4()
-                    .gap_3()
-                    .child(form_input("Label", &self.ssh_label))
-                    .child(form_input("Hostname", &self.ssh_hostname))
+                    .p_3()
+                    .gap_2()
+                    .child(hosts_form_input("Label", &self.ssh_label))
+                    .child(hosts_form_input("Hostname", &self.ssh_hostname))
                     .child(
                         div()
                             .flex()
@@ -15768,17 +16395,17 @@ impl WorkspaceView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(form_input("Port", &self.ssh_port)),
+                                    .child(hosts_form_input("Port", &self.ssh_port)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(form_input("Username", &self.ssh_username)),
+                                    .child(hosts_form_input("Username", &self.ssh_username)),
                             ),
                     )
-                    .child(form_input("Folder", &self.ssh_folder))
-                    .child(form_input("Tags (comma separated)", &self.ssh_tags))
+                    .child(hosts_form_input("Folder", &self.ssh_folder))
+                    .child(hosts_form_input("Tags (comma separated)", &self.ssh_tags))
                     .child(
                         div()
                             .flex()
@@ -15786,7 +16413,7 @@ impl WorkspaceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(9.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::faint())
                                     .child("Operating system"),
                             )
@@ -15824,7 +16451,7 @@ impl WorkspaceView {
                                                     .px_2()
                                                     .py_1()
                                                     .cursor_pointer()
-                                                    .text_size(px(8.5))
+                                                    .text_size(px(10.5))
                                                     .text_color(if selected {
                                                         Palette::foreground()
                                                     } else {
@@ -15859,21 +16486,9 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(Palette::foreground())
-                                            .child("Favorite host"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_1()
-                                            .text_size(px(8.0))
-                                            .text_color(Palette::faint())
-                                            .child("Favorites stay at the top of the host inventory."),
-                                    ),
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .child("Favorite host"),
                             )
                             .child(
                                 div()
@@ -15927,17 +16542,17 @@ impl WorkspaceView {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(10.5))
                                             .text_color(Palette::foreground())
                                             .child("Enhanced Bash blocks"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(8.0))
-                                            .line_height(px(13.0))
+                                            .text_size(px(10.5))
+                                            .line_height(px(15.0))
                                             .text_color(Palette::muted())
                                             .child(
-                                                "Use the ephemeral remote integration for native composer and semantic blocks; unsupported hosts fall back to classic SSH.",
+                                                "Native blocks when the host supports Bash; otherwise classic SSH.",
                                             ),
                                     ),
                             )
@@ -15965,7 +16580,7 @@ impl WorkspaceView {
                                 .px_3()
                                 .py_2()
                                 .cursor_pointer()
-                                .text_size(px(9.0))
+                                .text_size(px(10.5))
                                 .text_color(if confirming_delete {
                                     Palette::background()
                                 } else {
@@ -15988,8 +16603,8 @@ impl WorkspaceView {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .border_t_1()
                     .border_color(Palette::border())
                     .child(
@@ -16001,7 +16616,7 @@ impl WorkspaceView {
                             .px_3()
                             .py_2()
                             .cursor_pointer()
-                            .text_size(px(9.0))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| this.bg(Palette::surface_raised()))
                             .child("Cancel")
@@ -16017,7 +16632,7 @@ impl WorkspaceView {
                             .px_4()
                             .py_2()
                             .cursor_pointer()
-                            .text_size(px(9.0))
+                            .text_size(px(10.5))
                             .text_color(Palette::background())
                             .hover(|this| this.opacity(0.9))
                             .child(if editing_host.is_some() {
@@ -16044,7 +16659,11 @@ impl WorkspaceView {
         let content = if search.is_empty() {
             self.render_settings_content(cx)
         } else {
-            Self::render_settings_search_results(&search, cx)
+            Self::render_settings_search_results(
+                &search,
+                TextScale::from_ui_font_size(self.config.effective_ui_font_size()),
+                cx,
+            )
         };
 
         div()
@@ -16052,6 +16671,26 @@ impl WorkspaceView {
             .flex_1()
             .min_h_0()
             .bg(Palette::background())
+            .track_focus(&self.shortcut_capture)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let Some(id) = this.shortcut_recording else {
+                    return;
+                };
+                if event.keystroke.key == "escape" {
+                    this.shortcut_recording = None;
+                    this.shortcut_notice = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                let Some(chord) = chord_from_keystroke(&event.keystroke) else {
+                    // A bare modifier: keep waiting for the real key.
+                    cx.stop_propagation();
+                    return;
+                };
+                cx.stop_propagation();
+                this.commit_shortcut(id, &chord, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -16104,7 +16743,7 @@ impl WorkspaceView {
                                             }
                                         })
                                         .child(settings_section_icon(section))
-                                        .child(label)
+                                        .child(nexus_i18n::tr(label))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.settings_section = section;
                                             this.settings_notice = None;
@@ -16651,7 +17290,11 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_settings_search_results(search: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_search_results(
+        search: &str,
+        scale: TextScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let results = SETTINGS_SEARCH_ENTRIES
             .iter()
             .copied()
@@ -16661,12 +17304,12 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
-            .child(section_title("Search settings"))
+            .child(section_title("Search settings", scale))
             .child(
                 div()
                     .mt_2()
                     .mb_5()
-                    .text_size(px(10.5))
+                    .text_size(px(scale.settings()))
                     .text_color(Palette::faint())
                     .child(format!(
                         "{count} matching setting{} across all sections",
@@ -16681,7 +17324,7 @@ impl WorkspaceView {
                         .border_color(Palette::border())
                         .bg(Palette::surface())
                         .p_5()
-                        .text_size(px(11.0))
+                        .text_size(px(scale.settings()))
                         .text_color(Palette::muted())
                         .child("No setting name or description matches this query."),
                 )
@@ -16709,14 +17352,14 @@ impl WorkspaceView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(scale.tab()))
                                     .text_color(Palette::accent())
                                     .child(entry.title),
                             )
                             .child(
                                 div()
                                     .mt_1()
-                                    .text_size(px(9.5))
+                                    .text_size(px(scale.pane_header()))
                                     .text_color(Palette::muted())
                                     .child(entry.keywords),
                             ),
@@ -16728,9 +17371,9 @@ impl WorkspaceView {
                             .bg(Palette::surface())
                             .px_2()
                             .py_1()
-                            .text_size(px(9.5))
+                            .text_size(px(scale.pane_header()))
                             .text_color(Palette::foreground())
-                            .child(entry.section.title()),
+                            .child(nexus_i18n::tr(entry.section.title())),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = entry.section;
@@ -16744,17 +17387,374 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Rex-style shortcut editor: grouped rows, effective chord, record/reset, filter and copy as
+    /// a Lua script for the future config layer.
+    fn render_shortcut_settings(&mut self, scale: TextScale, cx: &mut Context<Self>) -> AnyElement {
+        let filter = self.shortcut_filter.read(cx).value().trim().to_lowercase();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_group = "";
+        for spec in SHORTCUTS {
+            let matches = filter.is_empty()
+                || spec.label.to_lowercase().contains(&filter)
+                || spec.group.to_lowercase().contains(&filter)
+                || spec.id.contains(&filter);
+            if !matches {
+                continue;
+            }
+            if spec.group != last_group {
+                last_group = spec.group;
+                rows.push(
+                    div()
+                        .mt_4()
+                        .mb_1()
+                        .text_size(px(scale.settings() * 0.82))
+                        .text_color(Palette::faint())
+                        .child(spec.group.to_uppercase())
+                        .into_any_element(),
+                );
+            }
+            let chord = effective_shortcut(&self.config.shortcuts, spec).to_owned();
+            let custom = self.config.shortcuts.contains_key(spec.id);
+            rows.push(Self::render_shortcut_row(spec, &chord, custom, scale, cx));
+        }
+        let has_overrides = !self.config.shortcuts.is_empty();
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .mt_4()
+                    .text_size(px(scale.settings()))
+                    .text_color(Palette::muted())
+                    .child("No shortcut matches this filter.")
+                    .into_any_element(),
+            );
+        }
+        let mut this = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(scale.settings()))
+                            .text_color(Palette::muted())
+                            .child(
+                                "Click Record, then press the new combination. Changes are saved \
+                                 to config.toml and apply immediately.",
+                            ),
+                    )
+                    .when(has_overrides, |this| {
+                        this.child(
+                            div()
+                                .id("shortcuts-reset-all")
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgba_opacity(Palette::danger(), 0.45))
+                                .px_3()
+                                .py_1()
+                                .cursor_pointer()
+                                .text_size(px(scale.settings()))
+                                .text_color(Palette::danger())
+                                .hover(|this| this.bg(Palette::surface_raised()))
+                                .child("Reset all")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_all_shortcuts(cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::surface())
+                            .px_2()
+                            .py_1()
+                            .child(Input::new(&self.shortcut_filter).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .id("shortcuts-copy-lua")
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .px_3()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_size(px(scale.settings()))
+                            .text_color(Palette::muted())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .text_color(Palette::foreground())
+                            })
+                            .child("Copy as Lua")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_shortcuts_as_lua(cx);
+                            })),
+                    ),
+            )
+            .children(rows)
+            .when_some(self.shortcut_notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .mt_3()
+                        .rounded_md()
+                        .bg(Palette::surface_muted())
+                        .px_3()
+                        .py_2()
+                        .text_size(px(scale.settings()))
+                        .text_color(Palette::muted())
+                        .child(notice),
+                )
+            });
+        this = this.when_some(self.shortcut_recording, |this, id| {
+            this.child(Self::render_shortcut_capture(id, scale, cx))
+        });
+        this.into_any_element()
+    }
+
+    fn render_shortcut_row(
+        spec: &'static crate::actions::ShortcutSpec,
+        chord: &str,
+        custom: bool,
+        scale: TextScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .mt_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if custom {
+                rgba_opacity(Palette::accent(), 0.45)
+            } else {
+                Palette::border()
+            })
+            .bg(Palette::surface())
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(scale.settings()))
+                            .text_color(Palette::foreground())
+                            .child(spec.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(scale.settings() * 0.82))
+                            .text_color(Palette::faint())
+                            .child(if custom {
+                                format!("{} · custom", spec.id)
+                            } else {
+                                format!("{} · default", spec.id)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(scale.settings() * 0.95))
+                            .text_color(if custom {
+                                Palette::accent()
+                            } else {
+                                Palette::muted()
+                            })
+                            .child(shortcut_display(chord)),
+                    )
+                    .when(custom, |this| {
+                        this.child(
+                            div()
+                                .id((
+                                    "shortcut-reset",
+                                    SHORTCUTS
+                                        .iter()
+                                        .position(|candidate| candidate.id == spec.id)
+                                        .unwrap_or(usize::MAX),
+                                ))
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .text_size(px(scale.settings() * 0.9))
+                                .text_color(Palette::muted())
+                                .hover(|this| {
+                                    this.bg(Palette::surface_raised())
+                                        .text_color(Palette::danger())
+                                })
+                                .child("Reset")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reset_shortcut(spec.id, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id((
+                                "shortcut-record",
+                                SHORTCUTS
+                                    .iter()
+                                    .position(|candidate| candidate.id == spec.id)
+                                    .unwrap_or(usize::MAX),
+                            ))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_size(px(scale.settings() * 0.9))
+                            .text_color(Palette::foreground())
+                            .hover(|this| this.bg(Palette::surface_raised()))
+                            .child("Record")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.shortcut_recording = Some(spec.id);
+                                this.shortcut_notice =
+                                    Some(format!("Press a shortcut for {}…", spec.label));
+                                window.focus(&this.shortcut_capture, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_shortcut_capture(
+        id: &'static str,
+        scale: TextScale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba_opacity(Palette::background(), 0.72))
+            .child(
+                div()
+                    .w(px(380.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(Palette::accent())
+                    .bg(Palette::surface_raised())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(scale.settings_title() * 0.7))
+                            .text_color(Palette::foreground())
+                            .child(format!("Press a shortcut for {label}")),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(scale.settings()))
+                            .text_color(Palette::muted())
+                            .child("Esc cancels. Click outside this card to stop recording."),
+                    ),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.shortcut_recording = None;
+                    this.shortcut_notice = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn commit_shortcut(&mut self, id: &'static str, chord: &str, cx: &mut Context<Self>) {
+        match validate_shortcut(&self.config.shortcuts, id, chord) {
+            Ok(()) => {
+                self.config
+                    .shortcuts
+                    .insert(id.to_owned(), chord.to_owned());
+                apply_shortcut_overrides(cx, &self.config.shortcuts);
+                self.shortcut_recording = None;
+                let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
+                self.shortcut_notice = Some(format!("{label} is now {}.", shortcut_display(chord)));
+                self.save_config_async(cx);
+            }
+            Err(message) => {
+                self.shortcut_notice = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn reset_shortcut(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.config.shortcuts.remove(id).is_some() {
+            apply_shortcut_overrides(cx, &self.config.shortcuts);
+            let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
+            self.shortcut_notice = Some(format!("{label} is back to its default."));
+            self.save_config_async(cx);
+        }
+    }
+
+    fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if self.config.shortcuts.is_empty() {
+            return;
+        }
+        self.config.shortcuts.clear();
+        apply_shortcut_overrides(cx, &self.config.shortcuts);
+        self.shortcut_notice = Some("All shortcuts are back to their defaults.".to_owned());
+        self.save_config_async(cx);
+    }
+
+    fn copy_shortcuts_as_lua(&mut self, cx: &mut Context<Self>) {
+        let mut script = String::from("-- Nexus shortcuts. Paste into a future init.lua.\n");
+        for spec in SHORTCUTS {
+            let chord = effective_shortcut(&self.config.shortcuts, spec);
+            let _ = writeln!(script, "nexus.bind(\"{chord}\", \"{}\")", spec.id);
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(script));
+        self.shortcut_notice = Some("Shortcut bindings copied as a Lua script.".to_owned());
+        cx.notify();
+    }
+
     fn render_settings_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
-        let heading = div().child(section_title(section.title())).child(
-            div()
-                .mt_1()
-                .mb_5()
-                .max_w(px(620.0))
-                .text_size(px(11.0))
-                .text_color(Palette::muted())
-                .child(settings_section_description(section)),
-        );
+        let scale = TextScale::from_ui_font_size(self.config.effective_ui_font_size());
+        let heading = div()
+            .child(section_title(nexus_i18n::tr(section.title()), scale))
+            .child(
+                div()
+                    .mt_1()
+                    .mb_5()
+                    .max_w(px(620.0))
+                    .text_size(px(scale.settings()))
+                    .text_color(Palette::muted())
+                    .child(nexus_i18n::tr(settings_section_description(section))),
+            );
         // Rows are appended to this card by every section below, so the existing 11 sections
         // share one Rex-style grouped surface without repeating the container in each arm.
         let header = div()
@@ -16815,6 +17815,17 @@ impl WorkspaceView {
                         this.save_config(window, cx);
                     }),
                 ))
+                .when(nexus_i18n::available().len() > 1, |this| {
+                    this.child(language_row(
+                        self.config.language,
+                        cx.listener(|this, _, window, cx| {
+                            this.choose_language(nexus_i18n::Language::En, window, cx);
+                        }),
+                        cx.listener(|this, _, window, cx| {
+                            this.choose_language(nexus_i18n::Language::Ru, window, cx);
+                        }),
+                    ))
+                })
                 .child(setting_value_row(
                     "Update channel",
                     format!(
@@ -17061,6 +18072,21 @@ impl WorkspaceView {
                     "terminal-cursor-blink-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_blink = !this.config.terminal.cursor_blink;
+                        this.save_config(window, cx);
+                    }),
+                ))
+                .child(cursor_style_row(
+                    self.config.terminal.cursor_style,
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.cursor_style = CursorStyle::Beam;
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.cursor_style = CursorStyle::Block;
+                        this.save_config(window, cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.config.terminal.cursor_style = CursorStyle::Underline;
                         this.save_config(window, cx);
                     }),
                 ))
@@ -17806,17 +18832,7 @@ impl WorkspaceView {
                         ),
                 ),
             SettingsSection::KeyboardShortcuts => header
-                .child(shortcut_row("Command palette", "⌘P"))
-                .child(shortcut_row("Quick open (files/folders)", "⌘T"))
-                .child(shortcut_row("New tab", "⌘N"))
-                .child(shortcut_row("Close pane / tab", "⌘W"))
-                .child(shortcut_row("Split right", "⌘D"))
-                .child(shortcut_row("Split down", "⇧⌘D"))
-                .child(shortcut_row("Maximize pane", "⇧⌘↩"))
-                .child(shortcut_row("Reopen closed tab", "⇧⌘T"))
-                .child(shortcut_row("Switch tab", "Ctrl+Tab"))
-                .child(shortcut_row("History search", "⌘R"))
-                .child(shortcut_row("Accept suggestion", "Tab / →")),
+                .child(self.render_shortcut_settings(scale, cx)),
             SettingsSection::About => header
                 .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
                 .child(setting_value_row("Version", env!("CARGO_PKG_VERSION").to_owned()))
@@ -18575,7 +19591,7 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_00aa))
+            .bg(rgba_opacity(Palette::background(), 0.55))
             .when_some(definition, |this, definition| {
                 let startup = definition
                     .startup
@@ -18680,6 +19696,54 @@ impl WorkspaceView {
             })
     }
 
+    fn active_close_confirmation(&self) -> bool {
+        self.close_confirmation.is_some() || self.session_close_confirmation.is_some()
+    }
+
+    /// Esc/click-outside path for either close confirmation. The window-close intent is cleared
+    /// with the tab dialog so a cancelled close does not resume later.
+    fn cancel_close_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.close_confirmation.is_some() {
+            self.close_confirmation = None;
+            self.window_close_pending = false;
+        } else {
+            self.session_close_confirmation = None;
+        }
+        cx.notify();
+    }
+
+    /// Enter path for either close confirmation. Mirrors the destructive button exactly.
+    fn confirm_close_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirmation.is_some()
+            || (self.session_close_confirmation.is_none()
+                && self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tab| tab.requires_close_confirmation(cx)))
+        {
+            let tab_id = self
+                .close_confirmation
+                .or_else(|| self.tabs.get(self.active_tab).map(|tab| tab.id));
+            if let Some(tab_id) = tab_id
+                && let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id)
+            {
+                self.close_tab_at(index, cx);
+            } else {
+                self.close_confirmation = None;
+            }
+            if self.window_close_pending {
+                self.continue_window_close(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(session_id) = self.session_close_confirmation {
+            self.close_session(session_id, cx);
+            self.session_close_confirmation = None;
+            cx.notify();
+        }
+    }
+
     fn render_close_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = self
             .close_confirmation
@@ -18703,11 +19767,11 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_0099))
+            .bg(rgba_opacity(Palette::background(), 0.55))
             .child(
                 div()
                     .w(px(430.0))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
@@ -18745,27 +19809,15 @@ impl WorkspaceView {
                                 "Cancel",
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    this.close_confirmation = None;
-                                    this.window_close_pending = false;
-                                    cx.notify();
+                                    this.cancel_close_confirmation(cx);
                                 }),
                             ))
                             .child(dialog_button(
                                 "confirm-close",
                                 "Terminate and close",
                                 true,
-                                cx.listener(move |this, _, window, cx| {
-                                    if let Some(tab_id) = tab_id
-                                        && let Some(index) =
-                                            this.tabs.iter().position(|tab| tab.id == tab_id)
-                                    {
-                                        this.close_tab_at(index, cx);
-                                    } else {
-                                        this.close_confirmation = None;
-                                    }
-                                    if this.window_close_pending {
-                                        this.continue_window_close(window, cx);
-                                    }
+                                cx.listener(|this, _, window, cx| {
+                                    this.confirm_close_confirmation(window, cx);
                                 }),
                             )),
                     ),
@@ -18952,7 +20004,37 @@ fn persisted_tab_from_layout(session: &LayoutSession, tab: &LayoutTab) -> Persis
             split: None,
             focused_pane: 0,
             session_id: Some(session_id.to_string()),
+            floating: tab.floating.clone(),
         })
+}
+
+/// Rebuild the presentation-only floating card from an archived tab.
+///
+/// Pane ids are assigned by pane index when a dormant tab is materialized (`index + 1`), so the
+/// stored `pane_key` is the only stable reference. A stale key simply restores the tab tiled.
+fn floating_from_persisted(state: &PersistedTabState) -> Option<FloatingPane> {
+    let floating = state.floating.as_ref()?;
+    let index = if state.panes.is_empty() {
+        if floating.pane_key.is_empty() || floating.pane_key == state.pane_key {
+            0
+        } else {
+            return None;
+        }
+    } else {
+        state
+            .panes
+            .iter()
+            .position(|pane| pane.pane_key == floating.pane_key)?
+    };
+    Some(FloatingPane {
+        pane_id: PaneId((index + 1) as u64),
+        rect: FloatingRect {
+            x: floating.x,
+            y: floating.y,
+            width: floating.width,
+            height: floating.height,
+        },
+    })
 }
 
 fn layout_batch_key(revision: u64, commands: &[LayoutCommand]) -> String {
@@ -19140,6 +20222,7 @@ struct PaneHeaderFit {
     git: bool,
     status: bool,
     restored: bool,
+    private: bool,
     blocks: bool,
     duplicate: bool,
     maximize: bool,
@@ -19154,6 +20237,7 @@ fn pane_header_fit(width: f32, zoom: f32) -> PaneHeaderFit {
         git: at(460.0),
         status: at(390.0),
         restored: at(240.0),
+        private: at(240.0),
         blocks: at(390.0),
         duplicate: at(270.0),
         maximize: at(240.0),
@@ -19207,6 +20291,13 @@ impl Render for WorkspaceView {
                 frame_ms,
                 "visual-test interaction reached render"
             );
+        }
+        // Closing a tab removes the entity that owned the keyboard focus. The close path has no
+        // `Window`, so it records the intent and the first render after the close moves focus to
+        // the surviving pane before any keystroke can land nowhere.
+        if self.focus_after_tab_close {
+            self.focus_after_tab_close = false;
+            self.focus_active(window, cx);
         }
         #[cfg(feature = "mascot")]
         self.ensure_mascot_clock(window, cx);
@@ -19298,9 +20389,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::toggle_side_panel_action))
             .on_action(cx.listener(Self::toggle_notifications_action))
             .on_action(cx.listener(Self::toggle_vertical_tabs_action))
-            .on_action(cx.listener(Self::set_theme_horizon_action))
-            .on_action(cx.listener(Self::set_theme_horizon_bright_action))
-            .on_action(cx.listener(Self::set_theme_legacy_action))
             .on_action(cx.listener(Self::toggle_private_mode_action))
             .on_action(cx.listener(Self::toggle_classic_terminal_action))
             .on_action(cx.listener(Self::reset_composer_height_action))
@@ -19314,6 +20402,18 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::decrease_text_size))
             .on_action(cx.listener(Self::reset_text_size))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Close confirmations are modal: no key reaches the terminal behind the scrim.
+                // Escape cancels, Enter confirms the destructive action, everything else is
+                // swallowed until the dialog is resolved.
+                if this.active_close_confirmation() {
+                    cx.stop_propagation();
+                    match event.keystroke.key.as_str() {
+                        "escape" => this.cancel_close_confirmation(cx),
+                        "enter" => this.confirm_close_confirmation(window, cx),
+                        _ => {}
+                    }
+                    return;
+                }
                 // Escape must always close the palette, even when a foreground program had
                 // managed to keep focus. Capture runs root-first so the TUI never sees it.
                 if this.screen == WorkspaceScreen::Settings && event.keystroke.key == "escape" {
@@ -19347,7 +20447,10 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(Palette::background())
             .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
-            .text_size(px(self.config.effective_ui_font_size()))
+            .text_size(px(TextScale::from_ui_font_size(
+                self.config.effective_ui_font_size(),
+            )
+            .body()))
             .text_color(Palette::foreground())
             .child({
                 let zoom = self.config.appearance.zoom;
@@ -19363,7 +20466,9 @@ impl Render for WorkspaceView {
                         .child(ssh_connection_overlay)
                         .child(self.render_side_panel_overlay(alternate_screen_capture, cx))
                         .into_any_element(),
-                    WorkspaceScreen::Hosts => self.render_hosts_manager(cx).into_any_element(),
+                    WorkspaceScreen::Hosts => {
+                        self.render_hosts_manager(window, cx).into_any_element()
+                    }
                     WorkspaceScreen::Settings => self.render_settings(cx).into_any_element(),
                 };
                 // Vertical tabs own the full window height. The old compact top strip is gone,
@@ -19786,11 +20891,15 @@ fn traffic_light_inset(window: &Window, zoom: f32) -> f32 {
 
 /// Tintable line icon for the chrome.
 fn action_icon(data: &'static [u8], size: f32) -> impl IntoElement {
+    action_icon_tinted(data, size, Palette::muted())
+}
+
+fn action_icon_tinted(data: &'static [u8], size: f32, color: gpui::Rgba) -> impl IntoElement {
     gpui::svg()
         .data(data)
         .w(px(size))
         .h(px(size))
-        .text_color(Palette::muted())
+        .text_color(color)
 }
 
 /// Kind glyph for a tab pill. Assets, not font glyphs, so every platform renders them the same.
@@ -19799,6 +20908,18 @@ enum TabKindIcon {
     Terminal,
     Ssh,
     Project,
+}
+
+/// Colour of the tab activity dot. Running is the accent (blue in every bundled theme),
+/// completed-unread is green, failed-unread is red. The dot never carries the only signal:
+/// the tooltip and the pane header repeat the state.
+fn tab_activity_color(activity: TabActivity) -> gpui::Rgba {
+    match activity {
+        TabActivity::Idle => Palette::faint(),
+        TabActivity::Running => Palette::accent(),
+        TabActivity::SucceededRecently => Palette::success(),
+        TabActivity::FailedRecently => Palette::danger(),
+    }
 }
 
 fn tab_kind_icon(kind: TabKindIcon, leaf_count: usize, zoom: f32) -> impl IntoElement {
@@ -20069,7 +21190,10 @@ fn settings_section_description(section: SettingsSection) -> &'static str {
 
 fn settings_section_matches(section: SettingsSection, label: &str, search: &str) -> bool {
     label.to_lowercase().contains(search)
-        || settings_section_description(section)
+        || nexus_i18n::tr(section.title())
+            .to_lowercase()
+            .contains(search)
+        || nexus_i18n::tr(settings_section_description(section))
             .to_lowercase()
             .contains(search)
         || SETTINGS_SEARCH_ENTRIES
@@ -20084,36 +21208,50 @@ fn settings_entry_matches(entry: SettingsSearchEntry, search: &str) -> bool {
         || entry.section.title().to_lowercase().contains(search)
 }
 
-fn shortcut_row(title: &'static str, shortcut: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .mt_3()
-        .rounded_md()
-        .border_1()
-        .border_color(Palette::border())
-        .bg(Palette::surface())
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(Palette::foreground())
-                .child(title),
-        )
-        .child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(10.0))
-                .text_color(Palette::muted())
-                .child(shortcut),
-        )
+/// Split a `nexus-completion:<session>:<pane>` tag into its two stable ids.
+fn notification_tag_target(tag: &str) -> Option<(&str, &str)> {
+    tag.strip_prefix("nexus-completion:")?.split_once(':')
 }
 
-fn section_title(label: &'static str) -> impl IntoElement {
+/// Focus the tab and pane named by a `nexus-completion:` notification tag and bring the window
+/// forward. Returns `false` when there is no live workspace or no window, so the caller can
+/// reopen a window before retrying.
+pub fn focus_notification_target(tag: &str, cx: &mut gpui::App) -> bool {
+    tracing::info!(
+        target: "nexus::notifications",
+        %tag,
+        "macOS notification click received"
+    );
+    let workspace = NOTIFICATION_WORKSPACE
+        .with(|slot| slot.borrow().as_ref().and_then(gpui::WeakEntity::upgrade));
+    let Some(workspace) = workspace else {
+        return false;
+    };
+    let Some(window) = cx.windows().first().copied() else {
+        return false;
+    };
+    let tag = tag.to_owned();
+    window
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            cx.activate(true);
+            // macOS activates the app asynchronously. Focusing the composer in the same event
+            // leaves it without first responder until the next click, so do the tab switch and
+            // prompt focus after activation has settled.
+            let workspace = workspace.clone();
+            let tag = tag.clone();
+            window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_notification_tag(&tag, window, cx);
+                });
+            });
+        })
+        .is_ok()
+}
+
+fn section_title(label: &'static str, scale: TextScale) -> impl IntoElement {
     div()
-        .text_size(px(20.0))
+        .text_size(px(scale.settings_title()))
         .text_color(Palette::foreground())
         .child(label)
 }
@@ -20413,33 +21551,63 @@ fn pane_preview(background: gpui::Rgba, line: gpui::Rgba) -> impl IntoElement {
         .child(div().h(px(2.0)).w(px(17.0)).rounded_full().bg(line))
 }
 
-fn theme_preview() -> impl IntoElement {
+/// Language picker row. Rendered only when more than one catalog is available, so a build
+/// without translations never shows a dead control.
+fn language_row(
+    selected: nexus_i18n::Language,
+    english_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    russian_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
-        .relative()
-        .w(px(132.0))
-        .h(px(62.0))
-        .rounded_md()
-        .bg(Palette::surface_muted())
-        .border_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .px_4()
+        .py_3()
+        .border_b_1()
         .border_color(Palette::border())
         .child(
             div()
-                .absolute()
-                .left(px(12.0))
-                .top(px(13.0))
-                .font_family("Menlo")
-                .text_size(px(8.5))
-                .text_color(Palette::success())
-                .child("❯ cargo run"),
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(Palette::foreground())
+                        .child(nexus_i18n::tr("Language")),
+                )
+                .child(
+                    div()
+                        .max_w(px(500.0))
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child("Interface language. Missing translations fall back to English."),
+                ),
         )
         .child(
             div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .w(px(2.0))
-                .h(px(12.0))
-                .bg(Palette::accent()),
+                .flex()
+                .w(px(260.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::background())
+                .p_1()
+                .child(running_command_layout_option(
+                    "settings-language-en",
+                    "English",
+                    selected == nexus_i18n::Language::En,
+                    english_listener,
+                ))
+                .child(running_command_layout_option(
+                    "settings-language-ru",
+                    "Русский",
+                    selected == nexus_i18n::Language::Ru,
+                    russian_listener,
+                )),
         )
 }
 
@@ -20497,6 +21665,74 @@ fn running_command_layout_row(
                     "Warp-style blocks",
                     matches!(selected, RunningCommandPresentation::WarpLike),
                     warp_listener,
+                )),
+        )
+}
+
+fn cursor_style_row(
+    selected: CursorStyle,
+    beam_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    block_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    underline_listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(Palette::border())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(Palette::foreground())
+                        .child("Cursor style"),
+                )
+                .child(
+                    div()
+                        .max_w(px(500.0))
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child(
+                            "Beam, block or underline for the terminal grid. The composer caret stays \
+                             a beam and uses the same theme accent.",
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .w(px(300.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::background())
+                .p_1()
+                .child(running_command_layout_option(
+                    "cursor-style-beam",
+                    "Beam",
+                    matches!(selected, CursorStyle::Beam),
+                    beam_listener,
+                ))
+                .child(running_command_layout_option(
+                    "cursor-style-block",
+                    "Block",
+                    matches!(selected, CursorStyle::Block),
+                    block_listener,
+                ))
+                .child(running_command_layout_option(
+                    "cursor-style-underline",
+                    "Underline",
+                    matches!(selected, CursorStyle::Underline),
+                    underline_listener,
                 )),
         )
 }
@@ -21036,20 +22272,23 @@ fn dialog_button(
     div()
         .id(id)
         .rounded_md()
+        .border_1()
+        .border_color(if destructive {
+            rgba_opacity(Palette::danger(), 0.45)
+        } else {
+            Palette::border()
+        })
         .px_3()
         .py_2()
         .cursor_pointer()
-        .bg(if destructive {
-            Palette::danger()
-        } else {
-            Palette::surface()
-        })
+        .bg(Palette::surface())
         .text_size(px(10.5))
         .text_color(if destructive {
-            Palette::foreground()
+            Palette::danger()
         } else {
             Palette::muted()
         })
+        .hover(|this| this.bg(Palette::surface_raised()))
         .child(label)
         .on_click(listener)
 }
@@ -21377,6 +22616,30 @@ fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoEleme
     form_field(label, Input::new(input).appearance(false))
 }
 
+/// Compact host-editor field: the inventory uses one small mono size for labels and values.
+fn hosts_form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(Palette::faint())
+                .child(label),
+        )
+        .child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::background())
+                .px_2()
+                .py(px(1.0))
+                .child(Input::new(input).appearance(false).text_size(px(10.5))),
+        )
+}
+
 /// The multi-line sibling of [`form_input`]: the composer/assistant fields are `TextareaState`, and
 /// gpui-base renders a different element for that kind.
 fn form_textarea(label: &'static str, input: &Entity<TextareaState>) -> impl IntoElement {
@@ -21407,16 +22670,31 @@ fn form_field(label: &'static str, input: impl IntoElement) -> impl IntoElement 
 }
 
 fn host_meta_chip(label: String) -> impl IntoElement {
+    // The imported-config/folder badge is deliberately the only smaller text on the hosts screen.
+    let imported = label.contains("imported-ssh-config");
     div()
+        .flex()
+        .items_center()
+        .gap_1()
         .rounded_md()
         .border_1()
         .border_color(Palette::border())
         .bg(Palette::background())
         .px_2()
         .py(px(2.0))
-        .text_size(px(8.0))
+        .text_size(px(7.5))
         .text_color(Palette::faint())
-        .child(label)
+        .when(imported, |this| {
+            this.child(
+                gpui::svg()
+                    .data(include_bytes!("../assets/icons/import.svg"))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .text_color(Palette::faint()),
+            )
+            .child("imported")
+        })
+        .when(!imported, |this| this.child(label))
 }
 
 fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {
@@ -21630,6 +22908,35 @@ const fn ssh_host_platform_editor_label(platform: SshHostPlatform) -> &'static s
     }
 }
 
+/// Page padding and the scrollbar gutter are not available to cards.
+const HOSTS_GRID_INSET: f32 = 64.0;
+const HOSTS_GRID_GAP: f32 = 8.0;
+const HOSTS_GRID_MIN_CARD: f32 = 240.0;
+
+/// One card on a narrow window, two once two readable cards fit, three beyond that.
+fn hosts_grid_columns(window_width: f32) -> usize {
+    if window_width >= 1400.0 {
+        3
+    } else if window_width >= 900.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Card width that leaves normal gaps and still fits in one row. The extra point absorbs a
+/// rounding error that otherwise wrapped two exact-width cards one-per-row.
+fn hosts_grid_card_width(window_width: f32) -> f32 {
+    let columns = hosts_grid_columns(window_width);
+    let columns_f = match columns {
+        1 => 1.0,
+        2 => 2.0,
+        _ => 3.0,
+    };
+    let available = (window_width - HOSTS_GRID_INSET).max(HOSTS_GRID_MIN_CARD);
+    (((available - HOSTS_GRID_GAP * (columns_f - 1.0)) / columns_f) - 1.0).max(HOSTS_GRID_MIN_CARD)
+}
+
 const fn ssh_host_platform_card_label(platform: SshHostPlatform) -> &'static str {
     if matches!(platform, SshHostPlatform::Auto) {
         "Server"
@@ -21654,20 +22961,97 @@ const fn ssh_host_platform_icon(platform: SshHostPlatform) -> &'static str {
     }
 }
 
+/// Readable accent for the platform label next to the tile. The tile itself uses a saturated
+/// Oklab gradient; this value is the brighter companion used for text on the dark chrome.
 fn ssh_host_platform_color(platform: SshHostPlatform) -> gpui::Rgba {
-    match platform {
-        SshHostPlatform::Auto => Palette::accent_soft(),
-        SshHostPlatform::Linux => gpui::rgb(0x006d_6848),
-        SshHostPlatform::Ubuntu => gpui::rgb(0x00c8_4f26),
-        SshHostPlatform::Debian => gpui::rgb(0x0091_2441),
-        SshHostPlatform::Fedora => gpui::rgb(0x003f_7cac),
-        SshHostPlatform::Rhel => gpui::rgb(0x00a7_3333),
-        SshHostPlatform::Centos => gpui::rgb(0x006e_4a78),
-        SshHostPlatform::Alpine => gpui::rgb(0x0034_6683),
-        SshHostPlatform::Arch => gpui::rgb(0x002e_789c),
-        SshHostPlatform::Macos => gpui::rgb(0x005f_6a73),
-        SshHostPlatform::Windows => gpui::rgb(0x002d_6f9f),
+    // The tile keeps its saturated gradient; the text companion has to stay readable on both
+    // the dark chrome and the light product themes.
+    if nexus_domain::theme::active_theme().appearance == nexus_domain::theme::ThemeAppearance::Light
+    {
+        return match platform {
+            SshHostPlatform::Auto | SshHostPlatform::Macos => gpui::rgb(0x0047_5569),
+            SshHostPlatform::Linux => gpui::rgb(0x00b4_5309),
+            SshHostPlatform::Ubuntu => gpui::rgb(0x00c2_410c),
+            SshHostPlatform::Debian => gpui::rgb(0x00be_185d),
+            SshHostPlatform::Fedora => gpui::rgb(0x001d_4ed8),
+            SshHostPlatform::Rhel => gpui::rgb(0x00b9_1c1c),
+            SshHostPlatform::Centos => gpui::rgb(0x007e_22ce),
+            SshHostPlatform::Alpine | SshHostPlatform::Arch => gpui::rgb(0x000e_7490),
+            SshHostPlatform::Windows => gpui::rgb(0x0003_69a1),
+        };
     }
+    match platform {
+        SshHostPlatform::Auto => gpui::rgb(0x0094_a3b8),
+        SshHostPlatform::Linux => gpui::rgb(0x00fb_bf24),
+        SshHostPlatform::Ubuntu => gpui::rgb(0x00f9_7316),
+        SshHostPlatform::Debian => gpui::rgb(0x00f4_72b6),
+        SshHostPlatform::Fedora => gpui::rgb(0x0060_a5fa),
+        SshHostPlatform::Rhel => gpui::rgb(0x00f8_7171),
+        SshHostPlatform::Centos => gpui::rgb(0x00c0_84fc),
+        SshHostPlatform::Alpine => gpui::rgb(0x0022_d3ee),
+        SshHostPlatform::Arch => gpui::rgb(0x0067_e8f9),
+        SshHostPlatform::Macos => gpui::rgb(0x00cb_d5e1),
+        SshHostPlatform::Windows => gpui::rgb(0x0038_bdf8),
+    }
+}
+
+/// Saturated gradient pair for the platform tile. Fixed values rather than theme tokens: these
+/// are identity marks and should stay vivid on every theme, like the settings section icons.
+const fn ssh_host_platform_gradient(platform: SshHostPlatform) -> (u32, u32) {
+    match platform {
+        SshHostPlatform::Auto => (0x0063_66f1, 0x0006_b6d4),
+        SshHostPlatform::Linux => (0x001f_2937, 0x00f5_9e0b),
+        SshHostPlatform::Ubuntu => (0x00e9_5420, 0x00f5_9e0b),
+        SshHostPlatform::Debian => (0x00d7_0a53, 0x00a8_55f7),
+        SshHostPlatform::Fedora => (0x000b_5fff, 0x0006_b6d4),
+        SshHostPlatform::Rhel => (0x00dc_2626, 0x00f9_7316),
+        SshHostPlatform::Centos => (0x007c_3aed, 0x00db_2777),
+        SshHostPlatform::Alpine => (0x0003_69a1, 0x0006_b6d4),
+        SshHostPlatform::Arch => (0x0002_84c7, 0x0022_d3ee),
+        SshHostPlatform::Macos => (0x000e_a5e9, 0x0063_66f1),
+        SshHostPlatform::Windows => (0x0000_78d4, 0x0006_b6d4),
+    }
+}
+
+fn ssh_host_platform_icon_data(platform: SshHostPlatform) -> &'static [u8] {
+    match platform {
+        SshHostPlatform::Auto => include_bytes!("../assets/icons/platform/server.svg"),
+        SshHostPlatform::Linux => include_bytes!("../assets/icons/platform/linux.svg"),
+        SshHostPlatform::Ubuntu => include_bytes!("../assets/icons/platform/ubuntu.svg"),
+        SshHostPlatform::Debian => include_bytes!("../assets/icons/platform/debian.svg"),
+        SshHostPlatform::Fedora => include_bytes!("../assets/icons/platform/fedora.svg"),
+        SshHostPlatform::Rhel => include_bytes!("../assets/icons/platform/rhel.svg"),
+        SshHostPlatform::Centos => include_bytes!("../assets/icons/platform/centos.svg"),
+        SshHostPlatform::Alpine => include_bytes!("../assets/icons/platform/alpine.svg"),
+        SshHostPlatform::Arch => include_bytes!("../assets/icons/platform/arch.svg"),
+        SshHostPlatform::Macos => include_bytes!("../assets/icons/platform/macos.svg"),
+        SshHostPlatform::Windows => include_bytes!("../assets/icons/platform/windows.svg"),
+    }
+}
+
+/// Vivid Oklab gradient tile with a white platform glyph, matching the settings section icons.
+fn ssh_host_platform_tile(platform: SshHostPlatform, size: f32, zoom: f32) -> impl IntoElement {
+    let (from, to) = ssh_host_platform_gradient(platform);
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size * zoom))
+        .rounded(px(size * 0.28 * zoom))
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(gpui::rgba((from << 8) | 0xff), 0.0),
+            gpui::linear_color_stop(gpui::rgba((to << 8) | 0xff), 1.0),
+        )
+        .color_space(gpui::ColorSpace::Oklab))
+        .child(
+            gpui::svg()
+                .data(ssh_host_platform_icon_data(platform))
+                .w(px(size * 0.56 * zoom))
+                .h(px(size * 0.56 * zoom))
+                .text_color(gpui::rgba(0xffff_ffff)),
+        )
 }
 
 fn sort_ssh_hosts_for_manager(hosts: &mut [SshHost]) {
@@ -21972,21 +23356,23 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        FloatingRect, PaneId, SettingsSection, SshTabPresence, TabColor,
+        ai_provider_selection_label, closing_divider_factor, displayed_ssh_host_platform,
+        ellipsize_end, ellipsize_middle, ellipsize_tab_title, floating_from_persisted,
+        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
+        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
+        layout_batch_key, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
+        persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
+        resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
+        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
+        vertical_tab_drop_index,
+    };
     #[cfg(feature = "mascot")]
     use super::{
         MASCOT_EFFECTIVE_MAX_FPS, WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL,
         WORKSPACE_TOPOLOGY_POLL_INTERVAL, mascot_frame_delay, mascot_state_needs_animation,
-    };
-    use super::{
-        SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
-        closing_divider_factor, displayed_ssh_host_platform, ellipsize_end, ellipsize_middle,
-        ellipsize_tab_title, focused_pane_tab_title, format_bytes, human_bytes,
-        inferred_ssh_host_platform, layout_batch_key, pane_header_fit, parse_ssh_tags,
-        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
-        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
-        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
-        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
-        vertical_tab_drop_index,
     };
     use nexus_activity::{PersistedPaneKind, PersistedPaneState, PersistedTabState};
     use nexus_domain::{
@@ -22001,6 +23387,42 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn floating_card_restores_by_pane_key_and_drops_a_stale_one() {
+        let mut state = persisted_tab_with_kinds(
+            PersistedPaneKind::Local {
+                cwd: std::path::PathBuf::from("/tmp"),
+            },
+            vec![
+                PersistedPaneKind::Local {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                },
+                PersistedPaneKind::Local {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                },
+            ],
+        );
+        state.floating = Some(nexus_domain::LayoutFloatingPane {
+            pane_key: "pane-key-2".to_owned(),
+            x: 32.0,
+            y: 18.0,
+            width: 640.0,
+            height: 420.0,
+        });
+        let floating = floating_from_persisted(&state).expect("restored card");
+        assert_eq!(floating.pane_id, PaneId(2));
+        assert!((floating.rect.width - 640.0).abs() < f32::EPSILON);
+
+        state.floating = Some(nexus_domain::LayoutFloatingPane {
+            pane_key: "removed-pane".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        });
+        assert!(floating_from_persisted(&state).is_none());
+    }
 
     #[test]
     fn persisted_tab_from_layout_preserves_split_keys_and_focus() {
@@ -22047,6 +23469,7 @@ mod tests {
                     },
                 ],
             }),
+            floating: None,
         };
 
         let state = persisted_tab_from_layout(&session, &tab);
@@ -22640,6 +24063,7 @@ mod tests {
             split: None,
             focused_pane: 0,
             session_id: None,
+            floating: None,
         }
     }
 
@@ -22713,5 +24137,76 @@ mod tests {
             persisted_split_kind_conflict(&local).is_none(),
             "local leaves may use different working directories"
         );
+    }
+
+    #[test]
+    fn floating_move_clamps_to_the_tab_body() {
+        let start = FloatingRect {
+            x: 40.0,
+            y: 30.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let moved = floating_moved_rect(start, 10.0, -10.0, 900.0, 600.0);
+        assert_eq!(moved.x, 50.0);
+        assert_eq!(moved.y, 20.0);
+        let clamped = floating_moved_rect(start, 10_000.0, 10_000.0, 900.0, 600.0);
+        assert_eq!(clamped.x, 500.0);
+        assert_eq!(clamped.y, 300.0);
+        let negative = floating_moved_rect(start, -10_000.0, -10_000.0, 900.0, 600.0);
+        assert_eq!(negative.x, 0.0);
+        assert_eq!(negative.y, 0.0);
+    }
+
+    #[test]
+    fn floating_resize_keeps_a_usable_minimum_and_stays_inside_the_tab() {
+        let start = FloatingRect {
+            x: 100.0,
+            y: 100.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let grown = floating_resized_rect(start, 50.0, 50.0, 900.0, 600.0);
+        assert_eq!(grown.width, 450.0);
+        assert_eq!(grown.height, 350.0);
+        let shrunk = floating_resized_rect(start, -10_000.0, -10_000.0, 900.0, 600.0);
+        assert_eq!(shrunk.width, 320.0);
+        assert_eq!(shrunk.height, 200.0);
+        let clamped = floating_resized_rect(start, 10_000.0, 10_000.0, 900.0, 600.0);
+        assert_eq!(clamped.width, 800.0);
+        assert_eq!(clamped.height, 500.0);
+    }
+
+    #[test]
+    fn hosts_grid_uses_one_two_and_three_columns_at_the_documented_breakpoints() {
+        assert_eq!(hosts_grid_columns(700.0), 1);
+        assert_eq!(hosts_grid_columns(899.0), 1);
+        assert_eq!(hosts_grid_columns(900.0), 2);
+        assert_eq!(hosts_grid_columns(960.0), 2);
+        assert_eq!(hosts_grid_columns(1399.0), 2);
+        assert_eq!(hosts_grid_columns(1400.0), 3);
+    }
+
+    #[test]
+    fn hosts_grid_cards_fit_one_row_without_wrapping() {
+        for width in [700.0, 960.0, 1450.0, 1920.0] {
+            let columns = hosts_grid_columns(width);
+            let columns_f = match columns {
+                1 => 1.0,
+                2 => 2.0,
+                _ => 3.0,
+            };
+            let card = hosts_grid_card_width(width);
+            let available = (width - 64.0).max(240.0);
+            let used = card * columns_f + 8.0 * (columns_f - 1.0);
+            assert!(
+                used <= available,
+                "width {width}: {columns} cards of {card} use {used} > {available}"
+            );
+            assert!(
+                card >= 240.0,
+                "width {width}: card {card} below the readable minimum"
+            );
+        }
     }
 }

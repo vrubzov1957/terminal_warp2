@@ -4,7 +4,6 @@
 //! own authoritative domain models. This crate only orders lightweight typed
 //! references for a shared, virtualized timeline.
 
-use directories::ProjectDirs;
 use nexus_domain::{
     ActivityItemId, BlockId, ClosedSessionArchiveId, SearchActivityId, SessionId, TabLineageId,
 };
@@ -314,6 +313,10 @@ pub struct PersistedTabState {
     /// Owning session. Absent in schema ≤3, where every tab belongs to the migrated `Main`.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Presentation-only floating card copied from the daemon layout. Additive: an archive from
+    /// before floating panes simply restores a tiled tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<nexus_domain::LayoutFloatingPane>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -424,8 +427,8 @@ impl Default for SessionTopologyStore {
 impl SessionTopologyStore {
     #[must_use]
     pub fn open_default() -> Self {
-        let path = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .map(|dirs| dirs.data_local_dir().join("open-sessions.json"));
+        let path =
+            nexus_domain::paths::data_dir().map(|directory| directory.join("open-sessions.json"));
         Self {
             path,
             save_lock: Arc::new(Mutex::new(())),
@@ -950,6 +953,7 @@ mod topology_tests {
             split: None,
             focused_pane: 0,
             session_id: None,
+            floating: None,
         }
     }
 

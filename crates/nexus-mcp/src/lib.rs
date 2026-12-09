@@ -5,7 +5,6 @@
 //! local Unix socket. No `SQLite` connection or GPUI entity crosses this boundary.
 
 #[cfg(unix)]
-use directories::ProjectDirs;
 #[cfg(unix)]
 use keyring::Entry;
 use nexus_context::{
@@ -679,8 +678,8 @@ pub fn bridge_request(profile_id: &str, message: Value) -> Result<Value, McpErro
 
 #[cfg(unix)]
 fn runtime_dir() -> Result<PathBuf, McpError> {
-    ProjectDirs::from("dev", "nexus", "NexusTerminal")
-        .map(|dirs| dirs.data_local_dir().join("runtime").join("mcp"))
+    nexus_domain::paths::data_dir()
+        .map(|directory| directory.join("runtime").join("mcp"))
         .ok_or(McpError::NoRuntimeDirectory)
 }
 

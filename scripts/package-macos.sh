@@ -2,9 +2,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/package.sh"
 APP_NAME="Nexus Terminal"
 BUNDLE="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
+
+# Optional app features; see scripts/lib/package.sh. Off by default so their payloads are not
+# staged unless the binary actually compiles them in.
+BUNDLE_FEATURE_ARGS=()
+if [[ -n "${NEXUS_BUNDLE_EXTRA_FEATURES:-}" ]]; then
+  BUNDLE_FEATURE_ARGS=(--features "$NEXUS_BUNDLE_EXTRA_FEATURES")
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "[package-macos] FAIL: macOS packaging must run on macOS (found $(uname -s))" >&2
@@ -34,8 +42,14 @@ if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$ROOT/target" ]]; 
 fi
 require_file "assets/icons/NexusTerminal.icns" \
   "app icon is a generated artifact; regenerate with \`just icons\` (or \`make icons\`)"
-for asset in assets/themes assets/shell-integration assets/skills; do
+for asset in assets/themes assets/shell-integration; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
+done
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    require_dir "assets/$feature" \
+      "the $feature feature is enabled but its payload is missing; restore with \`git restore assets/$feature\`"
+  fi
 done
 require_file "packaging/macos/Info.plist" \
   "tracked bundle metadata is missing; restore with \`git restore packaging/macos/Info.plist\`"
@@ -43,6 +57,8 @@ require_file "third_party/cactus/LICENSE-CACTUS" \
   "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
 require_file "third_party/needle/LICENSE-NEEDLE" \
   "tracked license file is missing; restore with \`git restore third_party/needle/LICENSE-NEEDLE\`"
+command -v python3 >/dev/null 2>&1 ||
+  fail "python3 is required for the post-package verifier" "install Python 3 and make sure 'python3' resolves"
 
 cd "$ROOT"
 if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
@@ -51,7 +67,7 @@ fi
 # Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
 export NEXUS_LIBGHOSTTY_VT=1
-"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
 # The CLI is a thin client of the daemon; it ships in both bundle locations: next to the GUI (for
 # the stable ~/.local/bin symlink) and next to the daemon (NEXUS_BIN_DIR/PATH inside panes).
@@ -73,38 +89,39 @@ cp target/release/nexus-daemon "$SERVER_APP/Contents/MacOS/nexus-daemon"
 cp target/release/nexus "$SERVER_APP/Contents/MacOS/nexus"
 cp packaging/macos/NexusServer-Info.plist "$SERVER_APP/Contents/Info.plist"
 cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
+python3 "$ROOT/scripts/stamp-bundle-version.py" \
+  "$SERVER_APP/Contents/Info.plist" "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
-cp -R assets/skills "$CONTENTS/Resources/skills"
+for feature in skills mascot; do
+  if bundle_feature_enabled "$feature"; then
+    cp -R "assets/$feature" "$CONTENTS/Resources/$feature"
+  fi
+done
 
-# The Linux helper is what `nexus server install ssh://...` uploads. It is built separately with
-# scripts/build-linux-helper.sh so packaging the macOS app does not require a cross toolchain.
-# Missing artifacts are a warning: the CLI can still point at --daemon-binary or target/release.
-if [[ -d dist/linux-helper ]]; then
-  mkdir -p "$CONTENTS/Resources/linux"
-  cp -R dist/linux-helper/. "$CONTENTS/Resources/linux/"
-else
-  echo "Warning: dist/linux-helper is missing; remote-install will need --daemon-binary" >&2
-  echo "         optional fix: scripts/build-linux-helper.sh" >&2
-fi
+# The Linux helper is what `nexus server install ssh://...` uploads. The shared helper uses a
+# prebuilt dist/linux-helper (release jobs download it) or builds the x86_64 musl artifact.
+stage_linux_helper "$CONTENTS/Resources/linux"
 
 # Local command tips are progressive enhancement. If the pinned Cactus/Needle
 # artifacts were prepared, bundle them; otherwise the app remains fully usable
 # and logs that the optional backend is unavailable.
-if [[ -d assets/models/needle-cq4 ]]; then
-  mkdir -p "$CONTENTS/Resources/models"
-  cp -R assets/models/needle-cq4 "$CONTENTS/Resources/models/needle-cq4"
-else
-  echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
-fi
-if [[ -d assets/cactus/macos ]]; then
-  mkdir -p "$CONTENTS/Resources/cactus"
-  cp -R assets/cactus/macos/. "$CONTENTS/Resources/cactus/"
-else
-  echo "Warning: Cactus macOS runtime not staged; local command tips will gracefully remain unavailable" >&2
-  echo "         optional fix: make setup-cactus" >&2
+if bundle_feature_enabled cactus; then
+  if [[ -d assets/models/needle-cq4 ]]; then
+    mkdir -p "$CONTENTS/Resources/models"
+    cp -R assets/models/needle-cq4 "$CONTENTS/Resources/models/needle-cq4"
+  else
+    echo "Warning: Needle CQ4 model not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
+  if [[ -d assets/cactus/macos ]]; then
+    mkdir -p "$CONTENTS/Resources/cactus"
+    cp -R assets/cactus/macos/. "$CONTENTS/Resources/cactus/"
+  else
+    echo "Warning: Cactus macOS runtime not staged; local command tips will gracefully remain unavailable" >&2
+    echo "         optional fix: make setup-cactus" >&2
+  fi
 fi
 mkdir -p "$CONTENTS/Resources/licenses"
 cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
@@ -118,5 +135,9 @@ codesign --force --sign - "$SERVER_APP"
 codesign --force --deep --sign - "$BUNDLE"
 mkdir -p dist
 
+codesign --verify --deep --strict "$BUNDLE"
 ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "dist/Nexus-Terminal-macos-unsigned.zip"
+python3 "$ROOT/scripts/verify-package.py" macos "$BUNDLE" \
+  --archive "dist/Nexus-Terminal-macos-unsigned.zip" \
+  --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/Nexus-Terminal-macos-unsigned.zip"

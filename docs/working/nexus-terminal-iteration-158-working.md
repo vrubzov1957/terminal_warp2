@@ -6,6 +6,12 @@
 > Predecessors: `nexus-terminal-iteration-153-working.md` (A2/logical-line triggers),
 > `nexus-terminal-iteration-154-working.md` (Settings fallback and contrast candidates), ADR 0046,
 > ADR 0047.
+>
+> **159 is planned separately** in `nexus-terminal-iteration-159-working.md`. 158 stays the
+> cleanup/perf gate and keeps 158-A; 159 carries the interface polish, localization, floating
+> panes and shortcut settings. 159 writes its settings pages behind the `SettingsView` boundary so
+> 158-A remains a move, not a rewrite, whichever iteration runs first. The recommended execution
+> order is 159 before the remaining 158 work; 158-A may run before 159's settings stage.
 
 ## 1. Why this iteration exists
 

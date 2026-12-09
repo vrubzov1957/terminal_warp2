@@ -334,6 +334,15 @@ just release
 
 # Собрать macOS .app/.zip
 just package-macos
+
+# Собрать портативную Windows-сборку (.exe + daemon + CLI + Linux helper)
+just package-windows
+
+# Собрать портативную Linux-сборку (.tar.gz + desktop entry + helper)
+just package-linux
+
+# Собрать только статический Linux-хелпер для remote install
+just linux-helper
 ```
 
 Прямые canonical Rust gates:

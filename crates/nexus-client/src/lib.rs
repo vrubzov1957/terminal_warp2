@@ -8,9 +8,9 @@ pub mod remote;
 
 pub use remote::{
     HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteHost,
-    RemoteHostStore, SshEndpoint, check_hosts, connect_endpoint, connect_remote,
-    find_remote_helper, host_matches, looks_like_endpoint, spawn_remote_helper_updater,
-    update_remote_helper,
+    RemoteHostStore, SshEndpoint, capture_command, check_hosts, connect_endpoint, connect_remote,
+    find_remote_helper, host_matches, linux_helper_candidates, looks_like_endpoint,
+    spawn_remote_helper_updater, update_remote_helper,
 };
 
 use flume::{Receiver, Sender};
@@ -263,7 +263,7 @@ const LEGACY_MIN_PROTOCOL: u32 = 1;
 const LEGACY_MAX_PROTOCOL: u32 = 4;
 
 /// Compare dotted numeric versions. A missing component and a trailing zero are equal
-/// (`0.3` == `0.3.0`); a non-numeric suffix is ignored (`1.2.0-beta` == `1.2.0`).
+/// (`1.2` == `1.2.0`); a non-numeric suffix is ignored (`1.2.0-beta` == `1.2.0`).
 fn version_is_older(candidate: &str, reference: &str) -> bool {
     fn parts(value: &str) -> Vec<u64> {
         let mut parts: Vec<u64> = value
@@ -471,6 +471,17 @@ fn control_request(endpoint: &str, action: ControlAction) -> Result<ControlReply
 /// the process predates this build. Never signals a pid from a record: a reused pid would belong
 /// to another process. A daemon that is already gone is success (`Ok(false)`).
 pub fn stop_daemon(endpoint: &str) -> Result<bool, DaemonError> {
+    let stopped = stop_daemon_inner(endpoint)?;
+    if stopped {
+        // A clean stop is also the end of the local launchd job. Without this the job stays
+        // loaded (with no process) and the plist stays on disk until the next start, which looks
+        // like a leftover daemon to the user. Explicit and remote endpoints own no local job.
+        forget_local_daemon_job(endpoint);
+    }
+    Ok(stopped)
+}
+
+fn stop_daemon_inner(endpoint: &str) -> Result<bool, DaemonError> {
     if endpoint.starts_with("ssh://") {
         let client = connect_endpoint(endpoint, "nexus-stop")?;
         let result = client.kill_all();
@@ -510,6 +521,19 @@ pub fn stop_daemon(endpoint: &str) -> Result<bool, DaemonError> {
         Err(DaemonError::Io(error)) if is_not_running(&error) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Remove the launchd job and record that belong to the resolved local endpoint. A caller-supplied
+/// endpoint has no job, and the default endpoint is the only one `remove_daemon_job` can address.
+fn forget_local_daemon_job(endpoint: &str) {
+    let Ok(paths) = DaemonPaths::resolve() else {
+        return;
+    };
+    if normalize_local_endpoint(endpoint) != normalize_local_endpoint(&paths.endpoint) {
+        return;
+    }
+    remove_daemon_job(&paths);
+    paths.remove_record();
 }
 
 fn retire_outdated_daemon(
@@ -912,7 +936,17 @@ impl DaemonClient {
         client_name: &str,
         tunnel: Option<Arc<remote::SshTunnel>>,
     ) -> Result<Self, DaemonError> {
-        let mut stream = platform::connect(endpoint)?;
+        let stream = platform::connect(endpoint)?;
+        Self::from_stream(stream, client_name, tunnel)
+    }
+
+    /// Build a client over an already-connected stream. Remote tunnels use this so a Windows
+    /// loopback TCP forward and a Unix local socket share one handshake and one client.
+    pub(crate) fn from_stream(
+        mut stream: platform::LocalStream,
+        client_name: &str,
+        tunnel: Option<Arc<remote::SshTunnel>>,
+    ) -> Result<Self, DaemonError> {
         platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         let client = ClientInfo {
@@ -1666,6 +1700,13 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
             "nexus-daemon binary not found next to the app or on PATH".to_owned(),
         )
     })?;
+    // Windows locks a running executable, so a portable package update cannot replace the daemon
+    // that is already serving panes. Spawn from a versioned copy under the data directory instead:
+    // the new GUI can install and start the new build while the old daemon still owns its file.
+    let binary = prepare_daemon_binary(paths, &binary).unwrap_or_else(|error| {
+        warn!(%error, binary = %binary.display(), "cannot stage a versioned daemon; using the package binary");
+        binary
+    });
     paths.ensure_directory()?;
     rotate_daemon_log(&paths.log);
     launch_daemon(paths, &binary)?;
@@ -1673,6 +1714,12 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
         paths.remove_record();
     }
     Ok(())
+}
+
+/// Non-macOS hosts have no launchd ownership problem: a detached child is already independent.
+#[cfg(not(target_os = "macos"))]
+fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
+    spawn_direct(paths, binary)
 }
 
 /// Arguments every platform uses to start the daemon. The daemon derives its own record, log
@@ -1951,6 +1998,117 @@ fn exe_name(stem: &str) -> String {
     }
 }
 
+/// Unix can replace a running executable in place, so the package binary is the daemon binary.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // Same fallible signature as the Windows staging path.
+fn prepare_daemon_binary(_paths: &DaemonPaths, binary: &Path) -> io::Result<PathBuf> {
+    Ok(binary.to_path_buf())
+}
+
+/// Stage the Windows daemon in `<data>/daemon/bin/<version>-<build-hash>/`.
+///
+/// A running `.exe` is locked on Windows, so extracting a new portable package over the old folder
+/// would fail while the daemon is alive. Rex solves the same problem with a versioned server
+/// bundle; Nexus needs only the daemon executable and its sibling DLLs, so it stages those.
+///
+/// Debug builds and `target/` binaries keep the direct path (fast iteration). Release package
+/// builds are staged; `NEXUS_DAEMON_VERSIONED=1|0` overrides the heuristic for tests.
+#[cfg(windows)]
+fn prepare_daemon_binary(paths: &DaemonPaths, binary: &Path) -> io::Result<PathBuf> {
+    if env::var_os("NEXUS_DAEMON_BIN").is_some() {
+        return Ok(binary.to_path_buf());
+    }
+    let in_cargo_target = binary.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("target")
+    });
+    let enabled = match env::var("NEXUS_DAEMON_VERSIONED").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !in_cargo_target && !cfg!(debug_assertions),
+    };
+    if !enabled {
+        return Ok(binary.to_path_buf());
+    }
+
+    let key = daemon_build_key(binary)?;
+    let root = paths.directory.join("bin");
+    let directory = root.join(&key);
+    let target = directory.join(exe_name("nexus-daemon"));
+    if target.is_file() {
+        prune_versioned_daemons(&root, &directory);
+        return Ok(target);
+    }
+
+    fs::create_dir_all(&directory)?;
+    let temporary = directory.join(format!("{}.tmp", exe_name("nexus-daemon")));
+    fs::copy(binary, &temporary)?;
+    if let Some(parent) = binary.parent() {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_dll = path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+            if is_dll {
+                // The daemon loads Ghostty (and any future runtime DLL) from its own directory.
+                let _ = fs::copy(&path, directory.join(entry.file_name()));
+            }
+        }
+    }
+    if target.exists() {
+        fs::remove_file(&target)?;
+    }
+    fs::rename(&temporary, &target)?;
+    info!(binary = %target.display(), key = %key, "staged a versioned nexus-daemon");
+    prune_versioned_daemons(&root, &directory);
+    Ok(target)
+}
+
+/// Stable per-build key: the semver plus the executable size and modification time. A rebuild
+/// with the same semver still gets a fresh directory, so a running old daemon never blocks it.
+#[cfg(windows)]
+fn daemon_build_key(binary: &Path) -> io::Result<String> {
+    let metadata = fs::metadata(binary)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in metadata
+        .len()
+        .to_le_bytes()
+        .iter()
+        .chain(modified.to_le_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!(
+        "{}-{hash:016x}",
+        nexus_ipc::paths::product_version()
+    ))
+}
+
+/// Best-effort cleanup of older staged daemons. A directory whose executable is still running
+/// cannot be removed on Windows; it is retried on the next start after that daemon exits.
+#[cfg(windows)]
+fn prune_versioned_daemons(root: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != current {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Write a daemon record only from the daemon itself; exposed so integration tests can inspect it.
 pub fn write_daemon_record(paths: &DaemonPaths, record: &DaemonRecord) -> io::Result<()> {
     paths.write_record(record)
@@ -1971,11 +2129,11 @@ mod tests {
 
     #[test]
     fn semver_comparison_ignores_missing_or_trailing_zero_parts() {
-        assert!(version_is_older("0.2.9", "0.3.0"));
-        assert!(version_is_older("0.2", "0.2.1"));
-        assert!(!version_is_older("0.3", "0.3.0"));
-        assert!(!version_is_older("0.3.0", "0.3"));
-        assert!(!version_is_older("not a version", "0.3.0"));
+        assert!(version_is_older("1.2.2", "1.2.3"));
+        assert!(version_is_older("1.2", "1.2.1"));
+        assert!(!version_is_older("1.2.3", "1.2.3"));
+        assert!(!version_is_older("1.2.3", "1.2"));
+        assert!(!version_is_older("not a version", "1.2.3"));
     }
 
     #[test]
@@ -1984,7 +2142,7 @@ mod tests {
             endpoint: "/tmp/x".to_owned(),
             protocol: 3,
             required_protocol: 4,
-            product_version: "0.3.0".to_owned(),
+            product_version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: 1,
             panes: 1,
             alive_panes: 1,
@@ -1997,7 +2155,7 @@ mod tests {
         assert!(!info.is_outdated());
         assert!(info.is_newer());
         info.protocol = 4;
-        info.product_version = "0.2.1".to_owned();
+        info.product_version = "0.0.1".to_owned();
         assert!(info.is_outdated());
     }
 

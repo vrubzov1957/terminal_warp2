@@ -8,7 +8,7 @@ pub mod next_command;
 use flume::{Receiver, Sender};
 use next_command::{
     NextCommandCandidate, NextCommandFeedback, NextCommandSource, NextCommandState,
-    NextCommandSuppressReason, ZeroStatePredictionContext,
+    NextCommandSuppressReason, ZeroStatePredictionContext, command_reintroduces_draft,
 };
 use nexus_domain::{
     ByteRange, CandidateId, CompletionConfig, InteractionMode, RequestId, SessionId, ShellFamily,
@@ -1229,7 +1229,11 @@ impl ErgonomicsController {
         max_suggestion_bytes: usize,
     ) {
         let prefix = self.editor_snapshot.text.as_ref();
-        if !candidate.command.starts_with(prefix) || candidate.command.as_ref() == prefix {
+        if !candidate.command.starts_with(prefix)
+            || candidate.command.as_ref() == prefix
+            || nexus_domain::collapsed_repeated_command(&candidate.command).is_some()
+            || command_reintroduces_draft(prefix, &candidate.command)
+        {
             return;
         }
         let suffix = &candidate.command[prefix.len()..];
@@ -1261,6 +1265,11 @@ impl ErgonomicsController {
     ) -> Option<Suggestion> {
         let candidate = self.contextual_candidate_for_current_snapshot(max_suggestion_bytes)?;
         let prefix = self.editor_snapshot.text.as_ref();
+        if nexus_domain::collapsed_repeated_command(&candidate.command).is_some()
+            || command_reintroduces_draft(prefix, &candidate.command)
+        {
+            return None;
+        }
         let suffix: Arc<str> = Arc::from(&candidate.command[prefix.len()..]);
         let source = match candidate.source {
             NextCommandSource::ContextualHistory => CompletionSource::ContextualHistory,
@@ -1449,6 +1458,15 @@ fn history_candidates(
             request.trigger != CompletionTrigger::Tab
                 || completion_prefix_matches(&entry.command, typed_prefix)
         })
+        // A history row that glues or repeats the whole draft is the residue of an earlier
+        // full-line acceptance on top of an unchanged buffer. Replacing the draft with it would
+        // turn `sleep 20` into `sleep 20sleep 20`; never offer it, whichever trigger opened the
+        // overlay. The internal-duplication check also catches the row when the draft is only a
+        // prefix (`sleep`).
+        .filter(|entry| {
+            nexus_domain::collapsed_repeated_command(&entry.command).is_none()
+                && !command_reintroduces_draft(typed_prefix, &entry.command)
+        })
         .filter_map(|entry| candidate_from_history(request, token, &entry))
         .collect()
 }
@@ -1459,6 +1477,15 @@ fn candidate_from_history(
     entry: &HistoryEntry,
 ) -> Option<CompletionCandidate> {
     if entry.command.chars().any(char::is_control) {
+        return None;
+    }
+    let typed_prefix = request
+        .buffer
+        .get(..request.cursor_byte.min(request.buffer.len()))
+        .unwrap_or_default();
+    if nexus_domain::collapsed_repeated_command(&entry.command).is_some()
+        || command_reintroduces_draft(typed_prefix, &entry.command)
+    {
         return None;
     }
     // History candidates represent complete command lines. Replacing only the
@@ -3535,6 +3562,59 @@ mod tests {
             candidate.apply("git ch"),
             Some("git checkout feature".to_owned())
         );
+    }
+
+    #[test]
+    fn history_candidate_rejects_a_repeated_draft() {
+        let request = CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from("sleep 20"),
+            cursor_byte: 8,
+            cwd: Arc::new(PathBuf::from("/tmp")),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(1),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        };
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let now = time::OffsetDateTime::now_utc();
+        for command in ["sleep 20sleep 20", "sleep 20 sleep 20"] {
+            let entry = HistoryEntry {
+                id: nexus_domain::HistoryEntryId::new(),
+                command: command.to_owned(),
+                normalized_command: command.to_lowercase(),
+                shell_family: "zsh".to_owned(),
+                profile_id: None,
+                session_id: Some(request.session_id),
+                tab_lineage_id: None,
+                block_id: None,
+                source: nexus_domain::CommandSource::History,
+                cwd: Some(PathBuf::from("/tmp")),
+                git_root: None,
+                git_branch: None,
+                project_workspace_id: None,
+                session_template_id: None,
+                workspace_generation: None,
+                remote_context: false,
+                started_at: now,
+                duration_ms: Some(10),
+                exit_code: Some(0),
+                signal: None,
+                repeated_count: 1,
+                first_seen_at: now,
+                last_seen_at: now,
+                privacy_class: nexus_history::HistoryPrivacyClass::Normal,
+            };
+            assert!(
+                candidate_from_history(&request, &token, &entry).is_none(),
+                "duplicated history row {command:?} must not be offered"
+            );
+        }
     }
 
     #[test]

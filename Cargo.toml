@@ -2,6 +2,7 @@
 members = [
   "crates/nexus-app",
   "crates/nexus-domain",
+  "crates/nexus-i18n",
   "crates/nexus-process",
   "crates/nexus-session",
   "crates/nexus-ssh",
@@ -41,7 +42,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.1.159"
 edition = "2024"
 rust-version = "1.99.0"
 license = "Apache-2.0"

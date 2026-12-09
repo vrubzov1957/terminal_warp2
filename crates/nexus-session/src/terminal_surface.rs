@@ -461,6 +461,10 @@ struct BlockAnchor {
     /// the anchor; this boundary instead lets completion freeze the block's pre-alt
     /// output from the restored primary grid.
     alt_entry_absolute: Option<i64>,
+    /// Row of the next prompt, recorded when the trusted `OSC 133;A` boundary is consumed.
+    /// `None` until a fresh prompt arrives; the freeze clamp then falls back to the cell/cursor
+    /// heuristic used by classic integrations.
+    prompt_absolute_line: Option<i64>,
     geometry_epoch: u64,
 }
 
@@ -764,7 +768,17 @@ fn leave_dead_alternate_screen(state: &mut TerminalSurfaceState) -> bool {
 
 fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: BlockId) {
     let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
-    let anchor_absolute = state.scroll_total.saturating_add(cursor_line);
+    let cursor_absolute = state.scroll_total.saturating_add(cursor_line);
+    // The trusted C boundary is the output start and can never sit above the submit anchor
+    // (the row after the prompt). ConPTY can deliver the marker before the echoed command row,
+    // so the cursor is still on the prompt when C arrives; accepting that row would freeze the
+    // prompt and command echo into the block. Keep the conservative `begin_block` row as a floor.
+    let anchor_absolute = state
+        .anchors
+        .get(&block_id)
+        .map_or(cursor_absolute, |anchor| {
+            cursor_absolute.max(anchor.absolute_line)
+        });
     state.active_block = Some(block_id);
     let geometry_epoch = state.geometry_epoch;
     state.anchors.insert(
@@ -775,6 +789,7 @@ fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: Blo
             min_absolute_line: anchor_absolute,
             output_boundary_confirmed: true,
             alt_entry_absolute: None,
+            prompt_absolute_line: None,
             geometry_epoch,
         },
     );
@@ -1103,6 +1118,7 @@ impl AlacrittySurface {
             min_absolute_line: anchor_line,
             output_boundary_confirmed: false,
             alt_entry_absolute: None,
+            prompt_absolute_line: None,
             geometry_epoch: state.geometry_epoch,
         };
         state.active_block = Some(block_id);
@@ -1153,6 +1169,24 @@ impl AlacrittySurface {
         anchor_block_at_cursor_locked(&mut state, block_id);
         state.term.reset_damage();
         true
+    }
+
+    /// Record the row of the next prompt at a trusted `OSC 133;A` boundary.
+    ///
+    /// The byte scanner calls this after consuming the marker, before the PS1 text is parsed.
+    /// The row is the hard upper bound for the block's frozen output: the prompt row itself is
+    /// chrome, never output, even when the completing batch delivered output, `D`, `A` and the
+    /// next PS1 in one coalesced read.
+    pub fn note_prompt_row_at_cursor(&self) {
+        let mut state = self.inner.lock();
+        let Some(block_id) = state.active_block else {
+            return;
+        };
+        let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
+        let prompt_absolute = state.scroll_total.saturating_add(cursor_line);
+        if let Some(anchor) = state.anchors.get_mut(&block_id) {
+            anchor.prompt_absolute_line = Some(prompt_absolute);
+        }
     }
 
     /// Rows the live capture has already handed to the durable store for this block, plus the
@@ -1580,10 +1614,45 @@ fn frame_for_block_locked(
     // prompt signal left is that the row under the cursor is the shell's own prompt row.
     let clamps_prompt_row = prompt_under_cursor
         || prompt_cells.is_some_and(|cells| state.term.grid().cursor.point.column.0 == cells);
+    let cursor_absolute =
+        scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
     let anchor = match anchor {
+        Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
+            let mut anchor = anchor;
+            if prompt_under_cursor {
+                // The deferred settle path is the only one where the output rows arrive after
+                // the trusted markers. Damage from those late rows can lower `min` onto the
+                // prompt/echo row that sits above the submit anchor; the block must start at the
+                // output boundary, never above it.
+                anchor.min_absolute_line = anchor.min_absolute_line.max(anchor.absolute_line);
+            }
+            // `prompt_under_cursor` is the deferred-completion settle path. Windows ConPTY
+            // delivers the markers before the output rows, so the A row recorded earlier is
+            // stale; by settle time the row under the cursor is the prompt the shell drew after
+            // the rows landed, and it must win over the stored anchor. Without this override the
+            // unconditional clamp below would drop the whole output body. Otherwise the trusted
+            // A row is exact, and the cell-count fallback names the cursor row.
+            let prompt_absolute = if prompt_under_cursor {
+                Some(cursor_absolute)
+            } else {
+                anchor
+                    .prompt_absolute_line
+                    .or_else(|| clamps_prompt_row.then_some(cursor_absolute))
+            };
+            if let Some(prompt_absolute) = prompt_absolute {
+                anchor.prompt_absolute_line = Some(prompt_absolute);
+                // Clamp unconditionally, including below the extent floor: an empty-output
+                // one-line command (`true`, a silent builtin) anchors C and A on the same row,
+                // and the block must freeze with no body rather than keep the prompt row because
+                // the floor was not reached. The floor still protects unterminated output only
+                // when there is no prompt signal at all.
+                anchor.max_absolute_line = anchor
+                    .max_absolute_line
+                    .min(prompt_absolute.saturating_sub(1));
+            }
+            Some(anchor)
+        }
         Some(anchor) if clamps_prompt_row => {
-            let cursor_absolute =
-                scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
             let clamped_max = cursor_absolute.saturating_sub(1);
             let mut anchor = anchor;
             if clamped_max >= anchor.min_absolute_line {
@@ -1638,13 +1707,25 @@ fn frame_for_block_locked(
             && previous.alt_screen == alt_screen_active
             && !trim_trailing_blank_rows
     });
-    let (grid_lines, first_grid_line, grid_changed) = snapshot_rows_incremental(
-        state,
-        start_line,
-        end_line,
-        grid_budget,
-        trim_trailing_blank_rows,
-    );
+    let (grid_lines, first_grid_line, grid_changed) = if anchor.is_some_and(|anchor| {
+        anchor.geometry_epoch == state.geometry_epoch
+            && anchor
+                .prompt_absolute_line
+                .is_some_and(|prompt| prompt.saturating_sub(1) < anchor.min_absolute_line)
+    }) {
+        // The trusted prompt row is the first row after the output boundary, so the block has
+        // no body at all (e.g. `true`). Snapshotting would force `end >= start` and re-include
+        // the prompt row, so produce an explicitly empty range instead.
+        (Vec::new(), end_line, None)
+    } else {
+        snapshot_rows_incremental(
+            state,
+            start_line,
+            end_line,
+            grid_budget,
+            trim_trailing_blank_rows,
+        )
+    };
     let first_absolute = scroll_total.saturating_add(i64::from(first_grid_line));
     let anchor_absolute = anchor.map_or(first_absolute, |anchor| anchor.absolute_line);
     let front_loss = usize::try_from(first_absolute.saturating_sub(anchor_absolute).max(0))
@@ -2433,6 +2514,14 @@ impl TerminalSurfaceHandle {
         }
     }
 
+    pub fn note_prompt_row_at_cursor(&self) {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.note_prompt_row_at_cursor(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.note_prompt_row_at_cursor(),
+        }
+    }
+
     #[must_use]
     pub fn capture_progress(&self, block_id: BlockId) -> Option<(usize, u16)> {
         match &self.inner {
@@ -2751,6 +2840,123 @@ mod tests {
             plain,
             vec!["/root".to_owned()],
             "the frozen block must contain only the command output"
+        );
+    }
+
+    /// The trusted A anchor is the hard boundary: a prompt painted after the output row must
+    /// never be part of the frozen block, on either VT engine. This is the engine-level half of
+    /// the coalesced SSH/ConPTY fix; the byte scanner records the row in `session.rs`.
+    #[test]
+    fn prompt_anchor_excludes_the_next_prompt_row_on_both_engines() {
+        #[allow(unused_mut)]
+        let mut engines = vec![VtEngineKind::Alacritty];
+        #[cfg(feature = "vt-ghostty")]
+        engines.push(VtEngineKind::Ghostty);
+        for engine in engines {
+            let (writer, _reader) = flume::bounded(8);
+            let surface = TerminalSurfaceHandle::new_budgeted_with_writer_for_engine(
+                TerminalDimensions {
+                    cols: 40,
+                    rows: 8,
+                    ..TerminalDimensions::default()
+                },
+                1_000,
+                usize::MAX,
+                GridBudget::unlimited(),
+                writer,
+                engine,
+            );
+            let block = BlockId::new();
+            // Submit happens while the prompt still owns the current row; the PTY echoes the
+            // command after the anchor and output starts on the next row.
+            surface.advance(b"$ ");
+            let _ = surface.begin_block(block);
+            surface.advance(b"pwd\r\none-line\r\n");
+            // The scanner calls this after consuming the trusted A marker, before the PS1 bytes.
+            surface.note_prompt_row_at_cursor();
+            surface.advance(b"root@host:~# ");
+            let frame = surface.frame_for_completed_block(100, None, false);
+            let plain = frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text().trim_end().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(plain, vec!["one-line".to_owned()], "{engine:?}: {plain:?}");
+            assert!(
+                plain.iter().all(|line| !line.contains("root@")),
+                "{engine:?} leaked the prompt row: {plain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_settle_prefers_the_prompt_under_the_cursor_over_a_stale_anchor() {
+        // Windows ConPTY delivers the OSC 133 markers ahead of the screen rows: the trusted A is
+        // recorded while the cursor is still on the command echo row, so its absolute row is
+        // stale by the time the output arrives. The deferred settle path passes
+        // `prompt_under_cursor = true`; the current cursor row (the freshly drawn prompt) must win
+        // or the unconditional clamp freezes an empty body.
+        let surface = AlacrittySurface::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.advance(b"$ ");
+        let _ = surface.begin_block(block);
+        surface.advance(b"cmd\r\n");
+        // Trusted C confirms the output boundary at the echo row.
+        let _ = surface.confirm_active_block_output_boundary_at_cursor();
+        // Stale trusted A: still on the echo row because the rows have not arrived yet.
+        surface.note_prompt_row_at_cursor();
+        // Now the marker-preceded rows land, then the shell draws its prompt under the cursor.
+        surface.advance(b"line1\r\nline2\r\n$ ");
+        let frame = surface.frame_for_completed_block(100, Some(2), true);
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plain,
+            vec!["line1".to_owned(), "line2".to_owned()],
+            "the settle path must keep the rows that arrived after the markers"
+        );
+    }
+
+    #[test]
+    fn conpty_marker_before_echo_keeps_the_prompt_and_echo_out_of_the_block() {
+        // On Windows ConPTY the trusted C can arrive before the echoed command row. The cursor is
+        // still on the prompt row, so trusting it verbatim would put "PS C:\...> command" into the
+        // frozen body. The submit anchor (row after the prompt) is the floor for the output start.
+        let surface = AlacrittySurface::new(
+            TerminalDimensions {
+                cols: 60,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.advance(b"PS C:\\Users\\User> ");
+        let _ = surface.begin_block(block);
+        // C arrives before the echo rows.
+        let _ = surface.confirm_active_block_output_boundary_at_cursor();
+        // The rows land: prompt + echo on the submit row, then the output, then the next prompt.
+        surface.advance(b"Write-Output 'one-line'\r\none-line\r\nPS C:\\Users\\User> ");
+        let frame = surface.frame_for_completed_block(100, Some(2), true);
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(plain, vec!["one-line".to_owned()], "{plain:?}");
+        assert!(
+            plain.iter().all(|line| !line.contains("PS ")),
+            "the prompt/echo row leaked into the block: {plain:?}"
         );
     }
 

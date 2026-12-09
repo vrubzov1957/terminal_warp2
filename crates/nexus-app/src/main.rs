@@ -18,7 +18,7 @@ use nexus_process::install_console_termination_handler;
 #[cfg(unix)]
 use nexus_process::{exit_immediately, restore_default_dispositions};
 use nexus_ui::{
-    LaunchRequest, WorkspaceView, normalized_font_family_names,
+    LaunchRequest, OpenSettings, WorkspaceView, normalized_font_family_names,
     resolve_runtime_terminal_font_family,
 };
 use std::{borrow::Cow, sync::Arc};
@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
         AppConfig::default()
     });
     init_tracing(&config);
+    nexus_i18n::set_language(config.language);
     cli_path::spawn_install();
     install_signal_watchdog();
 
@@ -97,6 +98,33 @@ fn main() -> anyhow::Result<()> {
         register_bundled_hack(cx);
         register_terminal_fallback_pack(cx);
         nexus_ui::init(cx);
+        // A notification click must land on the finished tab, not on whatever window happens to
+        // be frontmost. GPUI delivers the response on the foreground executor; reopen a window
+        // when the app is resident with none.
+        cx.on_system_notification_response(|response, cx| {
+            cx.activate(true);
+            let tag = response.tag.to_string();
+            if !nexus_ui::focus_notification_target(&tag, cx) && cx.windows().is_empty() {
+                match open_main_window(cx, &LaunchRequest::default(), None) {
+                    Ok(_) => {
+                        // The new workspace is built during the open; retry on the next tick so
+                        // the click lands on the finished tab instead of the restored default.
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            cx.update(|cx| {
+                                nexus_ui::focus_notification_target(&tag, cx);
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to open a window for a notification click");
+                    }
+                }
+            }
+        });
         configure_native_application(cx);
         // A packaged macOS app behaves like Rex: the red traffic light only closes the window,
         // the icon stays in the Dock and clicking it reopens the window attached to the same
@@ -324,13 +352,18 @@ fn configure_native_application(cx: &mut App) {
     cx.on_action(quit_nexus);
     cx.on_action(quit_and_kill_background);
     cx.set_menus(vec![Menu {
-        name: "Nexus Terminal".into(),
+        name: nexus_i18n::tr("Nexus Terminal").into(),
         disabled: false,
         items: vec![
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Quit Nexus Terminal", QuitNexus),
-            MenuItem::action("Quit & Kill Background Sessions", QuitAndKillBackground),
+            MenuItem::action(nexus_i18n::tr("Settings…"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(nexus_i18n::tr("Quit Nexus Terminal"), QuitNexus),
+            MenuItem::action(
+                nexus_i18n::tr("Quit & Kill Background Sessions"),
+                QuitAndKillBackground,
+            ),
         ],
     }]);
 }
@@ -738,7 +771,8 @@ fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
 /// Synthesise pointer and keyboard input for the visual harness.
 ///
 /// `NEXUS_VISUAL_TEST_INPUT` is newline-separated and supports:
-/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `move:720,350`,
+/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `rclick:720,350`, `move:720,350`,
+/// `drag:720,350,860,470` (press/glide/release),
 /// `scroll:480,300,0,120` (pixel delta) and `scroll:480,300,0,1,lines` (notched wheel lines).
 /// Coordinates are GPUI window points (the self-capture image is 2x on Retina). This exercises
 /// the real hit-testing/focus/keybinding paths instead of calling action handlers directly.
@@ -825,7 +859,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 );
             }
         }
-        "move" | "click" => {
+        "move" | "click" | "rclick" | "drag" => {
             let mut parts = payload.split(',');
             let x = parts
                 .next()
@@ -838,12 +872,36 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 return;
             };
             let position = gpui::point(gpui::px(x), gpui::px(y));
+            if kind == "drag" {
+                let x2 = parts
+                    .next()
+                    .and_then(|value| value.trim().parse::<f32>().ok());
+                let y2 = parts
+                    .next()
+                    .and_then(|value| value.trim().parse::<f32>().ok());
+                let (Some(x2), Some(y2)) = (x2, y2) else {
+                    tracing::warn!(%payload, "drag needs x1,y1,x2,y2");
+                    return;
+                };
+                drag_visual_pointer(
+                    position,
+                    gpui::point(gpui::px(x2), gpui::px(y2)),
+                    window,
+                    cx,
+                );
+                return;
+            }
             window.simulate_mouse_move(position, cx);
-            if kind == "click" {
+            if kind == "click" || kind == "rclick" {
                 let modifiers = Modifiers::none();
+                let button = if kind == "rclick" {
+                    MouseButton::Right
+                } else {
+                    MouseButton::Left
+                };
                 window.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left,
+                        button,
                         position,
                         modifiers,
                         click_count: 1,
@@ -853,7 +911,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 );
                 window.dispatch_event(
                     PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
+                        button,
                         position,
                         modifiers,
                         click_count: 1,
@@ -892,6 +950,59 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
         }
         other => tracing::warn!(%other, "unknown visual-test input kind"),
     }
+}
+
+/// Press, glide and release the pointer, for drag-only affordances such as the floating pane.
+///
+/// The press/move/up sequence is split across an effect so GPUI can paint the drag payload before
+/// the interpolated moves arrive; a mouse-up in the same tick would cancel it before `on_drag_move`.
+#[cfg(feature = "visual-test-capture")]
+fn drag_visual_pointer(
+    start: gpui::Point<gpui::Pixels>,
+    end: gpui::Point<gpui::Pixels>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput};
+
+    window.simulate_mouse_move(start, cx);
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.defer(cx, move |window, cx| {
+        const STEPS: u8 = 8;
+        for step in 1..=STEPS {
+            let t = f32::from(step) / f32::from(STEPS);
+            let position = gpui::point(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        }
+        window.dispatch_event(
+            PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: end,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
 }
 
 /// Drive the shell from the visual test harness.
@@ -945,7 +1056,7 @@ fn spawn_visual_test_commands(workspace: gpui::WeakEntity<WorkspaceView>, cx: &m
 }
 
 /// Ask the GUI to perform a normal application quit after a delay. This is the visual-test twin
-/// of the Dock/menu Quit path, which closes windows and asks AppKit to terminate the process; it
+/// of the Dock/menu Quit path, which closes windows and asks `AppKit` to terminate the process; it
 /// is deliberately not `SIGTERM`, so the daemon's detached lifetime is exercised for real.
 #[cfg(feature = "visual-test-capture")]
 fn spawn_visual_test_quit(cx: &mut App) {

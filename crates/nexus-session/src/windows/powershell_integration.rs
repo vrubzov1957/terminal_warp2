@@ -122,10 +122,9 @@ mod tests {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("valid base64");
-        let units: Vec<u16> = decoded
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, remainder) = decoded.as_chunks::<2>();
+        assert!(remainder.is_empty(), "UTF-16LE payload has an odd byte");
+        let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         assert_eq!(
             String::from_utf16(&units).expect("utf16"),
             ". 'C:\\Temp\\x.ps1'"
@@ -138,10 +137,9 @@ mod tests {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(prepared.args[2].to_string_lossy().as_bytes())
             .expect("valid base64 payload");
-        let units: Vec<u16> = decoded
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, remainder) = decoded.as_chunks::<2>();
+        assert!(remainder.is_empty(), "UTF-16LE payload has an odd byte");
+        let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         let command = String::from_utf16(&units).expect("utf16");
         assert!(command.starts_with(". '"));
         assert!(command.contains(INTEGRATION_FILE));

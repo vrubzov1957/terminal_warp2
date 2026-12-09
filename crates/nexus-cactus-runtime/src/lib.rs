@@ -374,6 +374,9 @@ fn discover_model_path() -> Option<PathBuf> {
     let candidates = [
         exe.as_deref()
             .and_then(|path| path.parent())
+            .map(|path| path.join("Resources/models/needle-cq4")),
+        exe.as_deref()
+            .and_then(|path| path.parent())
             .map(|path| path.join("../Resources/models/needle-cq4")),
         exe.as_deref()
             .and_then(|path| path.parent())
@@ -396,6 +399,8 @@ fn discover_library_path() -> Option<PathBuf> {
     let cache = cactus_cache_root();
     let mut roots = Vec::new();
     if let Some(parent) = exe.as_deref().and_then(|path| path.parent()) {
+        // Portable Windows/Linux folder first, then the macOS bundle layout.
+        roots.push(parent.join("Resources/cactus"));
         roots.push(parent.join("../Resources/cactus"));
         roots.push(parent.to_path_buf());
     }

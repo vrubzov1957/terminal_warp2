@@ -1260,6 +1260,7 @@ fn secure_directory(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Keep the signature identical to the Unix implementation.
 fn secure_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
@@ -1273,13 +1274,13 @@ fn secure_file(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // Keep the signature identical to the Unix implementation.
 fn secure_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
 fn default_database_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("dev", "nexus", "NexusTerminal")
-        .map(|directories| directories.data_local_dir().join("output.sqlite3"))
+    nexus_domain::paths::data_dir().map(|directory| directory.join("output.sqlite3"))
 }
 
 fn now_ms() -> i64 {

@@ -13,8 +13,8 @@ pub struct DaemonPaths {
     pub directory: PathBuf,
     /// Full Unix socket path, or the Windows named-pipe name.
     pub endpoint: String,
-    /// Private directory that owns the Unix socket, when the endpoint is not overridden.
-    /// `None` for Windows and for a caller-supplied `--socket`.
+    /// Private directory that owns the local socket, when the endpoint is not overridden.
+    /// `None` for a caller-supplied `--socket`.
     pub endpoint_directory: Option<PathBuf>,
     pub record: PathBuf,
     pub log: PathBuf,
@@ -47,10 +47,14 @@ impl DaemonPaths {
             (runtime.join("d.sock").display().to_string(), Some(runtime))
         };
         #[cfg(windows)]
-        let (endpoint, endpoint_directory) = (
-            format!(r"\\.\pipe\nexus-daemon-{}", windows_user_token()),
-            None,
-        );
+        let (endpoint, endpoint_directory) = {
+            // Windows 10 1803+ supports AF_UNIX sockets. Keeping the endpoint as a short path in
+            // the per-user temp directory gives the daemon the same nonblocking accept, timeout,
+            // clone and shutdown semantics as the Unix socket, without a hand-written Win32 FFI
+            // module. The temp directory inherits the account's private ACL.
+            let runtime = runtime_endpoint_directory(data_dir.as_ref());
+            (runtime.join("d.sock").display().to_string(), Some(runtime))
+        };
         Self {
             record: directory.join("daemon.json"),
             log: directory.join("daemon.log"),
@@ -67,8 +71,12 @@ impl DaemonPaths {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700))?;
-            if let Some(directory) = &self.endpoint_directory {
-                fs::create_dir_all(directory)?;
+        }
+        if let Some(directory) = &self.endpoint_directory {
+            fs::create_dir_all(directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
             }
         }
@@ -98,6 +106,12 @@ impl DaemonPaths {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
         }
+        // Windows `rename` refuses to replace an existing file. A crashed daemon can leave a
+        // record behind; the replacement daemon must be able to overwrite it.
+        #[cfg(windows)]
+        if self.record.exists() {
+            fs::remove_file(&self.record)?;
+        }
         fs::rename(temporary, &self.record)
     }
 
@@ -116,7 +130,7 @@ impl DaemonPaths {
 /// while `~/Library/Application Support/dev.nexus.NexusTerminal/daemon/daemon.sock` can exceed it
 /// for long user names or isolated HOMEs. Hash the data directory so concurrent isolated runs
 /// never share a socket, and keep the name short enough for every supported platform.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn runtime_endpoint_directory(data_dir: &Path) -> PathBuf {
     // FNV-1a is deterministic across processes and Rust versions, unlike a randomly seeded hasher.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -124,8 +138,11 @@ fn runtime_endpoint_directory(data_dir: &Path) -> PathBuf {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let uid = nexus_process::current_uid().unwrap_or(0);
-    std::env::temp_dir().join(format!("nexus-{uid}-{hash:016x}"))
+    #[cfg(unix)]
+    let account = nexus_process::current_uid().unwrap_or(0).to_string();
+    #[cfg(windows)]
+    let account = windows_user_token();
+    std::env::temp_dir().join(format!("nexus-{account}-{hash:016x}"))
 }
 
 #[must_use]
@@ -145,9 +162,59 @@ pub fn now_unix_ms() -> i64 {
 #[cfg(windows)]
 fn windows_user_token() -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
-    user.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+    account_token(&user)
+}
+
+/// Normalize the account name for the endpoint directory. Windows user names are
+/// case-insensitive, and different launch paths (Explorer, Task Scheduler, SSH) can report the
+/// same account with different casing. The endpoint must not depend on that casing, or the GUI
+/// and the CLI would resolve different sockets for the same data directory.
+#[cfg(windows)]
+fn account_token(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::DaemonPaths;
+    use std::path::Path;
+
+    #[test]
+    fn windows_endpoint_is_a_short_af_unix_path() {
+        // `sockaddr_un` on Windows is limited to 108 bytes; the per-user temp directory plus the
+        // hash must stay comfortably below it even for a long isolated profile.
+        let long = Path::new(r"C:\Users\User\AppData\Local\Temp\nexus-visual-with-a-long-home");
+        let paths = DaemonPaths::under(long);
+        assert!(
+            paths.endpoint.len() < 100,
+            "socket path is {} bytes: {}",
+            paths.endpoint.len(),
+            paths.endpoint
+        );
+        assert!(paths.endpoint.ends_with("d.sock"));
+        assert!(paths.endpoint_directory.is_some());
+    }
+
+    #[test]
+    fn windows_isolated_data_dirs_get_distinct_endpoints() {
+        let first = DaemonPaths::under(Path::new(r"C:\one"));
+        let second = DaemonPaths::under(Path::new(r"C:\two"));
+        assert_ne!(first.endpoint, second.endpoint);
+    }
+
+    #[test]
+    fn windows_account_token_is_case_insensitive() {
+        assert_eq!(super::account_token("User"), super::account_token("user"));
+        assert_eq!(super::account_token(r"DOMAIN\User"), "domain_user");
+    }
 }
 
 #[cfg(all(test, unix))]

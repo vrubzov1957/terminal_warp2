@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-directories.workspace = true
 keyring.workspace = true
 nexus-context = { path = "../nexus-context" }
 nexus-domain = { path = "../nexus-domain" }

@@ -1,3 +1,109 @@
+# Iteration 156K — Remote parity, one product version and a green gate
+
+- **A desktop client can drive a remote Linux daemon over the user's SSH.** `nexus -S ssh://host`
+  (or a stored host label) resolves the remote endpoint, forwards it and speaks the same protocol
+  as a local session. macOS/Linux forward a private Unix socket; Windows forwards a loopback TCP
+  port because Windows OpenSSH cannot bind a local `AF_UNIX` listener (ADR-0067).
+- **Remote layout is a first-class operation.** `new`, `run` and `split` create panes on the remote
+  daemon with its own shell, home and `SessionEndpoint::RemoteDaemon`; the client never sends a
+  local Windows path to Linux.
+- **Windows OpenSSH pipe hangs are gone.** Endpoint discovery, helper upload, the systemd unit and
+  every remote command capture stdout/stderr in files with a deadline instead of waiting for a
+  pipe EOF that Windows OpenSSH never sends.
+- **The product version is centralized.** `Cargo.toml` owns `0.1.159`; every crate inherits it and
+  the macOS plists are stamped from it plus the git commit count. The wire protocol stays a
+  separate `PROTOCOL_VERSION` (4), matching Rex's product-version/API-revision split.
+- **`scripts/check.sh` is green again.** Point-in-time validators 58–127 are retired (ADR-0066);
+  `validate-current.py` holds the current contracts, and the canonical all-features cargo pass
+  stages the optional libghostty archive instead of failing on it.
+- **Packages follow the compiled features.** `skills`, `mascot` and `cactus` payloads are staged
+  only when the matching cargo feature is enabled, and `verify-package.py` rejects a folder that
+  ships a surface the binary cannot load.
+- **The Linux helper build provisions its own tools.** `cargo-zigbuild` and a repo-local Zig are
+  installed on demand, so `package-windows` no longer stops with a manual-install hint.
+
+# Iteration 156FG — Multiplatform local daemon
+
+- **Windows runs the daemon-backed model.** The GUI and CLI attach to one `nexus-daemon.exe` over
+  AF_UNIX (`uds_windows`, ADR-0064); closing the last window leaves the PTYs running and a relaunch
+  reattaches the same pane and scrollback. Named pipes were rejected because the protocol needs
+  cloned handles and read/write timeouts.
+- **Portable updates no longer fight a running daemon.** Release daemons are staged per build under
+  the data directory's `daemon/bin/<version>-<build-hash>/` with their DLLs, and old builds are
+  pruned (ADR-0065).
+- **Linux and Windows run the same e2e suites.** The daemon and CLI tests are no longer Unix-gated;
+  they isolate their data/config/cache directories and use cmd.exe or PowerShell where needed.
+  Ubuntu 22.04, Windows and macOS all pass.
+- **Restore is visually clean.** A hot-reattached pane is treated as past bootstrap and follows the
+  tail, so a running command no longer leaves a large empty area or a permanent "Starting shell…".
+- **New profiles default to dark.** The selector still offers system/light/dark and does not
+  overwrite an existing choice.
+
+# Iteration 159 — Interface polish, localization and interaction parity
+
+- **Composer selectors are compact.** Tab completion now shares the Cmd+T/Cmd+R single-line
+  geometry: no header, footer or two-sided badges, one row per candidate, the terminal mono family
+  and the composer text size. Non-selected rows have a pointer hover.
+- **Tab activity is one projection.** Running/blue, successful/green and failed/red dots come from
+  `PaneView::tab_activity()`; unread survives repaint and is acknowledged only by activating the
+  tab.
+- **Shortcuts are user data.** A Rust `SHORTCUTS` registry plus `AppConfig.shortcuts` drives the
+  Settings recorder, conflict validation, per-row/all reset, filtering and a Lua export; live
+  recording rebuilds only the owned GPUI bindings. ADR-0056.
+- **Localization is incremental and audited.** `nexus-i18n` has English ids, a Russian catalog and
+  `tr`/`tr_args`; the Settings language row appears only when a catalog exists. The catalog covers
+  the palette, settings, menus and idle composer (28/68 ids); the audit fails only on dead keys,
+  duplicates, empty values and placeholder mismatch. ADR-0059.
+- **Block boundaries are prompt-anchored.** Trusted `OSC 133;A` names the next prompt row; the
+  freeze clamps there on both VT engines and emits an empty body for `true`. ConPTY's
+  marker-before-rows order is handled by the submit-row floor and the deferred-settle override.
+  ADR-0060.
+- **Floating panes, git badge, type scale, notifications.** The header button floats a leaf without
+  removing it from `SplitTree` (drag/resize/clamp; persistence deferred to 160-F). The git chip
+  shows the branch when clean and counts when dirty and polls a 2 s `.git` signature instead of
+  spawning git. `TextScale`/`rem` move tabs, headers, settings and tooltips together; the terminal
+  cursor honours Block/Beam/Underline tokens. macOS completion notifications route a click back to
+  the finished pane. ADR-0057/0061/0062/0063/0058.
+- **Windows, macOS and WSL verified.** macOS: 80 workspace suites, 0 failed. Windows: 5/5
+  PowerShell integration tests (real ConPTY), clippy and fmt clean. WSL Ubuntu: session/i18n
+  check, 78 session tests and the `nexus-ui`/`nexus-app` check pass on the same commit.
+- **Icon candidates.** Five bright OKLCH-gradient variants and a contact sheet live in
+  `assets/icons/candidates/`; the shipping ICNS is untouched until a winner is chosen.
+
+# Iteration 156E — Desktop packaging completeness
+
+- **Every desktop artifact carries the full runtime.** The macOS `.app`/zip contain the GUI,
+  daemon, CLI, nested `Nexus Server.app` and the static Linux helper; the Windows portable folder
+  contains the GUI, daemon, CLI, `ghostty-vt.dll`, helper, assets, licenses and icon; the new Linux
+  packager stages the same runtime plus a desktop entry and `Nexus-Terminal-linux-<arch>.tar.gz`.
+  `scripts/verify-package.py` fails the build when a required executable, payload or archive
+  member is missing.
+- **One shared x86_64 static helper.** A release helper job builds it once and every packager
+  stages it under `Resources/linux/x86_64`; the client, CLI, skills and Cactus resolve portable
+  `Resources/...` paths next to the executable.
+- **Isolated directories.** `NEXUS_DATA_DIR`, `NEXUS_CONFIG_DIR` and `NEXUS_CACHE_DIR` route
+  `AppConfig` and all background stores, so portable folders and visual runs never depend on
+  Windows known folders.
+- **Windows is green.** The full suite passes 900 tests / 79 suites after fixing non-macOS daemon
+  launch, non-Unix forward-socket ownership, the Unix-only `signal-hook` dependency, the `whoami`
+  uid, Windows verbatim paths, and PowerShell prompt readiness races. The release GUI/daemon/CLI
+  package passes the verifier with 13 checks.
+- **The visual harness runs on Windows.** It launches through `Popen` with piped stdout, reads
+  with `read1` so the startup marker is not delayed, uses `taskkill` for the daemon, and treats
+  app-render captures as evidence. The macOS PTY/CoreGraphics path is unchanged. Because an SSH
+  shell runs in session 0, the real run is started in the interactive console with PsExec `-i 1`.
+- **Windows named pipes remain deferred (ADR-0048).** The package includes the daemon and CLI for
+  layout parity, but Windows currently uses in-process sessions; the portable README says so.
+- **Line endings are LF.** The single CRLF outlier became LF and `.gitattributes` enforces LF for
+  text files while keeping `.bat`/`.cmd` on CRLF.
+- **Verification.** macOS `cargo test --workspace` 904 passed / 78 suites / 0 failed; Windows
+  900 passed / 79 suites / 0 failed; macOS package verifier 15 checks; Windows package verifier
+  13 checks and 24 archive members with matching executable hashes; Linux package verifier
+  13 checks on WSL Ubuntu 22.04, with a 46 MB archive and a live packaged daemon+CLI round trip.
+- **Limits.** Windows named-pipe daemon mode remains the next platform step (ADR-0048); the
+  packaged Windows app uses in-process sessions. The macOS bundle is arm64-only and both desktop
+  artifacts are unsigned.
+
 # Iteration 156D — Client-resolved terminal colors
 
 - **ANSI colors now belong to the client.** `TextStyle.foreground/background` carry `TerminalColor::{Indexed, Rgb}`; the daemon and both VT adapters preserve palette indices, and the GUI resolves them through its own theme at paint time. A remote daemon can no longer tint output with its own palette, two clients can show different themes for one pane, and a theme switch recolors live and archived text without a daemon round-trip. ADR-0054.

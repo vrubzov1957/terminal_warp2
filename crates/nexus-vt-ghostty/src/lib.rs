@@ -990,7 +990,7 @@ impl GhosttyVt {
                     )
                 };
                 let cell_style = if status == GHOSTTY_SUCCESS {
-                    self.style_from_ghostty(style)
+                    Self::style_from_ghostty(style)
                 } else {
                     VtStyle::default()
                 };
@@ -1216,7 +1216,7 @@ impl GhosttyVt {
                     wrapped = wrap;
                 }
             }
-            let cell_style = self.style_from_ghostty(style);
+            let cell_style = Self::style_from_ghostty(style);
             let carries_paint =
                 text.trim() != "" || cell_style != VtStyle::default() || hyperlink.is_some();
             if carries_paint {
@@ -1286,10 +1286,10 @@ impl GhosttyVt {
         Ok(Some(String::from_utf8_lossy(&buffer).into_owned()))
     }
 
-    fn style_from_ghostty(&self, style: GhosttyStyle) -> VtStyle {
+    fn style_from_ghostty(style: GhosttyStyle) -> VtStyle {
         VtStyle {
-            foreground: self.color_from_ghostty(style.fg_color),
-            background: self.color_from_ghostty(style.bg_color),
+            foreground: Self::color_from_ghostty(style.fg_color),
+            background: Self::color_from_ghostty(style.bg_color),
             bold: style.flags & GHOSTTY_STYLE_FLAG_BOLD != 0,
             faint: style.flags & GHOSTTY_STYLE_FLAG_FAINT != 0,
             italic: style.flags & GHOSTTY_STYLE_FLAG_ITALIC != 0,
@@ -1299,7 +1299,7 @@ impl GhosttyVt {
         }
     }
 
-    fn color_from_ghostty(&self, color: GhosttyStyleColor) -> Option<VtColor> {
+    fn color_from_ghostty(color: GhosttyStyleColor) -> Option<VtColor> {
         match color.tag {
             0 => None,
             GHOSTTY_STYLE_COLOR_PALETTE => {

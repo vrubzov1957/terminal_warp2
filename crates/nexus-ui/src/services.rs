@@ -123,6 +123,7 @@ pub struct AppServices {
     >,
     /// Workspace toast surface. `None` in headless tests or before the first window attaches.
     toast_tx: std::sync::Arc<parking_lot::Mutex<Option<flume::Sender<AppToast>>>>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) desktop_notifications: DesktopNotificationService,
 }
 

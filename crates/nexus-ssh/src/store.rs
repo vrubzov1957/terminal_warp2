@@ -2,7 +2,6 @@ use crate::model::{
     AuthMode, HostKeyPolicy, RemoteMode, RemotePath, SshHost, SshHostDraft, SshHostId,
     SshHostPlatform,
 };
-use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,9 +27,8 @@ enum RuntimeBeforeDelete {
 }
 
 pub fn default_infrastructure_workspace_root() -> anyhow::Result<PathBuf> {
-    let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
+    let data_directory = nexus_domain::paths::data_dir()
         .ok_or_else(|| anyhow::anyhow!("unable to determine Nexus data directory"))?;
-    let data_directory = dirs.data_local_dir();
     Ok(std::env::var_os("NEXUS_INFRA_WORKSPACE").map_or_else(
         || data_directory.join("infrastructure").join("default"),
         PathBuf::from,
@@ -182,10 +180,9 @@ pub(crate) struct HostStore {
 
 impl HostStore {
     pub fn open_default() -> anyhow::Result<Self> {
-        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
+        let data_directory = nexus_domain::paths::data_dir()
             .ok_or_else(|| anyhow::anyhow!("unable to determine Nexus data directory"))?;
-        let data_directory = dirs.data_local_dir();
-        fs::create_dir_all(data_directory)?;
+        fs::create_dir_all(&data_directory)?;
         let workspace_root = default_infrastructure_workspace_root()?;
         let runtime_path = data_directory.join("ssh-runtime.sqlite3");
         let legacy_path = data_directory.join("ssh.sqlite3");

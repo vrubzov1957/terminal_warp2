@@ -787,6 +787,22 @@ fn capture_timeline_scroll_anchor(
     list: &ListState,
     model: &TimelineVirtualModel,
 ) -> Option<TimelineScrollAnchor> {
+    tracing::debug!(
+        target: "nexus::scroll",
+        list_items = list.item_count(),
+        following_tail = list.is_following_tail(),
+        top = ?list.logical_scroll_top(),
+        model_items = model.item_count,
+        "capture timeline scroll anchor"
+    );
+    // A list that is following the tail has no reading position to preserve: `reset` keeps the
+    // Tail follow state and the next layout pins the viewport to the end. This matters on the
+    // first frame of a hot reattach, where the list still reports item 0 while the model already
+    // contains the daemon's block; capturing item 0 there pinned the restored pane to the top
+    // and left the empty space below the last output row.
+    if list.item_count() == 0 || list.is_following_tail() {
+        return None;
+    }
     let saved = list.logical_scroll_top();
     if saved.item_ix < model.prefix_item_count() || saved.item_ix >= model.item_count {
         return None;
@@ -1392,6 +1408,8 @@ struct TerminalCursorOverlay {
     row: u16,
     column: u16,
     color: Hsla,
+    text_color: Hsla,
+    style: nexus_domain::config::CursorStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -3304,11 +3322,39 @@ impl BackgroundCompletionAttention {
     }
 }
 
+/// The activity a tab pill shows for its panes.
+///
+/// This is a read-only projection of the pane's block lifecycle and unread completion state, so
+/// the pill and the pane header cannot disagree about whether a command is running or failed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TabActivity {
+    #[default]
+    Idle,
+    /// At least one pane has a command in flight.
+    Running,
+    /// A hidden tab finished its last command successfully; cleared when the tab is activated.
+    SucceededRecently,
+    /// A hidden tab finished its last command with a failure; cleared when activated.
+    FailedRecently,
+}
+
+/// What the pane header shows for git: a clean branch, or the change counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GitBadge {
+    /// Repository is clean: show only the branch name (or short detached hash).
+    Clean { branch: String },
+    /// Repository has staged, modified or untracked files.
+    Changes {
+        files: u32,
+        additions: u32,
+        deletions: u32,
+    },
+}
+
 /// Maximum characters of a compacted completion-notification fragment before it is
 /// ellipsized. Desktop notifications stay readable only while they carry one informative
 /// line, mirroring how Warp previews the tail of finished command output.
 const NOTIFICATION_PREVIEW_LIMIT: usize = 120;
-
 fn compact_notification_preview(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= NOTIFICATION_PREVIEW_LIMIT {
@@ -5055,6 +5101,9 @@ pub struct PaneView {
     target_open_generation: u64,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
+    /// Signature of `.git/HEAD` and the current ref, polled every two seconds so a `git checkout`
+    /// in the pane (or in another terminal) updates the header without waiting for a block.
+    git_watch_signature: Option<String>,
     git_request_pending: bool,
     git_review_open: bool,
     git_review_loading: bool,
@@ -5102,6 +5151,10 @@ pub struct PaneView {
     pending_block_footer_reveal_passes: u8,
     hovered_timeline_block: Option<BlockId>,
     hovered_scroll_to_bottom_block: Option<BlockId>,
+    /// Window-space bounds of the pane content, recorded by a prepaint canvas. The block menu
+    /// receives window coordinates from `MouseDownEvent`; converting them to this element's
+    /// local space is what keeps the menu next to the pointer inside a split.
+    content_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
     timeline_selection_transcript: Option<Arc<TimelineTranscript>>,
@@ -5139,6 +5192,10 @@ pub struct PaneView {
     online_cactus_control: Option<AiTurnControl>,
     online_cactus_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
+    /// True when this view attached to a pane the daemon already owned. The shell's bootstrap
+    /// prompt marker belongs to the previous client, so the new client must not wait for another
+    /// one before leaving the "Starting shell…" gate.
+    reattached: bool,
     session_bootstrap_started_at: Instant,
     /// When the current bootstrap phase began, so a stall can name the phase that stalled
     /// rather than only how long the session has been starting.
@@ -5314,6 +5371,8 @@ struct PaneSpawnOutcome {
     io: SessionIo,
     /// False means the daemon attach failed and this pane runs in-process.
     daemon: bool,
+    /// True when the daemon already owned the pane (a hot reattach, not a fresh spawn).
+    reused: bool,
 }
 
 fn spawn_pane_io(
@@ -5363,6 +5422,7 @@ fn spawn_pane_io(
                 return Ok(PaneSpawnOutcome {
                     io: attachment.io,
                     daemon: true,
+                    reused: attachment.reused,
                 });
             }
             Err(error) if backend.is_remote() => {
@@ -5388,7 +5448,11 @@ fn spawn_pane_io(
         Some(command) => SessionManager::spawn_command(config, command),
         None => SessionManager::spawn(config),
     }
-    .map(|io| PaneSpawnOutcome { io, daemon: false })
+    .map(|io| PaneSpawnOutcome {
+        io,
+        daemon: false,
+        reused: false,
+    })
     .map_err(|error| error.to_string())
 }
 
@@ -5872,6 +5936,7 @@ impl PaneView {
             target_open_generation: 0,
             last_git_cwd: None,
             last_git_refresh_at: None,
+            git_watch_signature: None,
             git_request_pending: false,
             git_review_open: false,
             git_review_loading: false,
@@ -5928,6 +5993,7 @@ impl PaneView {
             pending_block_footer_reveal_passes: 0,
             hovered_timeline_block: None,
             hovered_scroll_to_bottom_block: None,
+            content_bounds: Rc::new(Cell::new(None)),
             background_completion_attention,
             timeline_selection: None,
             timeline_selection_transcript: None,
@@ -5958,6 +6024,7 @@ impl PaneView {
             } else {
                 SessionBootstrapPhase::Dormant
             },
+            reattached: false,
             session_bootstrap_started_at,
             session_bootstrap_phase_since,
             slow_bootstrap_notice: None,
@@ -6030,14 +6097,13 @@ impl PaneView {
                         session_command,
                         spawn_meta,
                     )
-                    .map(|outcome| {
+                    .inspect(|outcome| {
                         // A local daemon failure may fall back to in-process panes; a remote
                         // failure must stay an error, otherwise a remote session silently becomes
                         // a local shell.
                         if daemon_requested && !outcome.daemon && !backend.is_remote() {
                             spawn_services.set_session_backend(SessionBackend::InProc);
                         }
-                        outcome.io
                     });
                     tracing::info!(
                         elapsed_ms = worker_started_at.elapsed().as_millis(),
@@ -6052,7 +6118,9 @@ impl PaneView {
                         let result = spawn_rx.recv_async().await;
                         let _ = this.update_in(cx, |this, window, cx| {
                             match result {
-                                Ok(Ok(io)) => this.attach_session_io(io, window, cx),
+                                Ok(Ok(outcome)) => {
+                                    this.attach_session_io(outcome.io, outcome.reused, window, cx);
+                                }
                                 Ok(Err(error)) => {
                                     this.status_message = Some(error);
                                     this.snapshot.status = SessionStatus::Failed;
@@ -6168,6 +6236,33 @@ impl PaneView {
             });
             view.tasks.push(timeout_task);
         }
+        // Branch changes from the shell do not produce a block boundary, so poll a cheap
+        // `.git/HEAD` + ref signature and refresh only when it changes. This runs off the paint
+        // path and is skipped for inactive panes and when git integration is disabled.
+        let git_watch = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let keep_running = this
+                    .update_in(cx, |this, window, cx| {
+                        if !this.tab_active || !this.config.ergonomics.git.enabled {
+                            return true;
+                        }
+                        let cwd = this.effective_cwd().to_path_buf();
+                        let signature = git_watch_signature(&cwd);
+                        if signature != this.git_watch_signature {
+                            this.git_watch_signature = signature;
+                            this.last_git_refresh_at = None;
+                            this.request_git_refresh(window, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+        view.tasks.push(git_watch);
         view.prefetch_shell_history(window, cx);
         view
     }
@@ -6546,7 +6641,13 @@ impl PaneView {
         cx.notify();
     }
 
-    fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+    fn attach_session_io(
+        &mut self,
+        io: SessionIo,
+        reused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Any task still holding the previous session's receivers becomes stale. Bumping the
         // epoch also covers reattach after a dropped remote tunnel, where an old `ReaderClosed`
         // or snapshot may already be queued.
@@ -6727,10 +6828,26 @@ impl PaneView {
                             "received first terminal snapshot"
                         );
                     }
-                    let next_bootstrap_phase = bootstrap_phase_for_snapshot(
-                        &this.snapshot.pane_kind,
-                        this.snapshot.status,
-                        this.snapshot.interaction_mode,
+                    let next_bootstrap_phase =
+                        if this.reattached && this.snapshot.status == SessionStatus::Ready {
+                            // A hot reattach can land while a command is already running
+                            // (`InlinePassthrough`). The pane is past bootstrap even though no new
+                            // prompt marker will arrive until the command finishes.
+                            SessionBootstrapPhase::Ready
+                        } else {
+                            bootstrap_phase_for_snapshot(
+                                &this.snapshot.pane_kind,
+                                this.snapshot.status,
+                                this.snapshot.interaction_mode,
+                            )
+                        };
+                    tracing::debug!(
+                        target: "nexus::bootstrap",
+                        status = ?this.snapshot.status,
+                        interaction_mode = ?this.snapshot.interaction_mode,
+                        current = ?this.session_bootstrap_phase,
+                        next = ?next_bootstrap_phase,
+                        "bootstrap phase from snapshot"
                     );
                     let previous_bootstrap_phase = this.session_bootstrap_phase;
                     let next_stable_phase = stabilized_bootstrap_phase(
@@ -6857,7 +6974,29 @@ impl PaneView {
                         new_last_block_state,
                         &this.snapshot.blocks,
                     ) {
-                        this.services.desktop_notifications.notify(notification);
+                        // macOS uses UNUserNotificationCenter through GPUI so the click is
+                        // attributed to Nexus and carries a tag back to the finished pane.
+                        // Other platforms keep the existing native notifier.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tag =
+                                format!("nexus-completion:{}:{}", this.session_id, this.pane_key());
+                            tracing::info!(
+                                target: "nexus::notifications",
+                                %tag,
+                                "posting macOS completion notification"
+                            );
+                            cx.show_system_notification(gpui::SystemNotification {
+                                tag: tag.into(),
+                                title: notification.title.into(),
+                                body: notification.body.into(),
+                                actions: Vec::new(),
+                            });
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            this.services.desktop_notifications.notify(notification);
+                        }
                     }
                     this.background_completion_attention
                         .observe(this.tab_active, new_last_block_state);
@@ -6979,8 +7118,20 @@ impl PaneView {
             }
         });
         self.tasks.push(event_task);
-        self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
-        self.status_message = Some("PTY connected · starting shell…".to_owned());
+        self.session_bootstrap_phase = if reused {
+            // The daemon already owns this pane. Its prompt marker was consumed by the previous
+            // client, so waiting for another one would keep the composer in "Starting shell…"
+            // until the running command ends.
+            SessionBootstrapPhase::Ready
+        } else {
+            SessionBootstrapPhase::WaitingForPrompt
+        };
+        self.reattached = reused;
+        self.status_message = Some(if reused {
+            "Reattached to the running session".to_owned()
+        } else {
+            "PTY connected · starting shell…".to_owned()
+        });
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
         handle.request_snapshot();
@@ -7734,6 +7885,45 @@ impl PaneView {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
     }
 
+    /// Whether this pane is in private (incognito) mode. The header renders a `P` badge for it.
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.history_incognito
+    }
+
+    /// Whether the shell has reported a trustworthy prompt and working directory.
+    ///
+    /// The pane requests its first Git context while the shell is still spawning. Until the first
+    /// prompt arrives that context can describe the launch directory rather than the directory the
+    /// restored shell settles in, which made a clean repository flash a one-file changes badge on
+    /// launch. The header hides Git state until this is true.
+    #[must_use]
+    pub fn bootstrap_ready(&self) -> bool {
+        matches!(
+            self.session_bootstrap_phase,
+            SessionBootstrapPhase::Ready | SessionBootstrapPhase::ClassicFallbackReady
+        )
+    }
+
+    /// Project the pane's lifecycle into the single value a tab pill renders.
+    #[must_use]
+    pub fn tab_activity(&self) -> TabActivity {
+        if self.has_running_job() {
+            return TabActivity::Running;
+        }
+        match self.background_completion_attention {
+            BackgroundCompletionAttention::Unread { failed: true, .. } => {
+                TabActivity::FailedRecently
+            }
+            BackgroundCompletionAttention::Unread { failed: false, .. } => {
+                TabActivity::SucceededRecently
+            }
+            BackgroundCompletionAttention::Idle
+            | BackgroundCompletionAttention::Running(_)
+            | BackgroundCompletionAttention::Acknowledged(_) => TabActivity::Idle,
+        }
+    }
+
     /// Mascot activity represents a real command, not the lifetime of an SSH client.
     /// Classic SSH has no trustworthy block lifecycle, while Enhanced SSH does.
     #[must_use]
@@ -8230,12 +8420,11 @@ impl PaneView {
         cx.notify();
     }
 
-    /// Compact Git summary for the pane header: changed files, additions, deletions.
+    /// Header badge contract: clean repositories show the branch, dirty ones show the counts,
+    /// and a missing repository or detached head without a readable branch hides the badge.
     #[must_use]
-    pub fn git_changes_summary(&self) -> Option<(u32, u32, u32)> {
-        let git = &self.controller.git_context;
-        git.branch.as_deref()?;
-        Some((git.changed_files, git.added_lines, git.deleted_lines))
+    pub fn git_badge(&self) -> Option<GitBadge> {
+        git_badge_for(&self.controller.git_context)
     }
 
     #[must_use]
@@ -10684,11 +10873,11 @@ impl PaneView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_0099))
+            .bg(rgba_opacity_local(Palette::background(), 0.55))
             .child(
                 div()
                     .w(px(460.0))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
@@ -10935,7 +11124,7 @@ impl PaneView {
                             if let Some(host_id) = host_id {
                                 this.services.emit_toast(AppToast::Restored { host_id });
                             }
-                            this.attach_session_io(io, window, cx);
+                            this.attach_session_io(io, true, window, cx);
                             true
                         }
                         RemoteReconnectEvent::Failed { detail } => {
@@ -12994,6 +13183,14 @@ impl PaneView {
             return;
         }
         if self.clear_prompt_selection(window, cx) {
+            return;
+        }
+        // While a command owns the foreground, Ctrl+C is the documented stop gesture (the
+        // composer placeholder says so). The prompt-scoped binding used to clear the empty draft
+        // and leave the command running, so the keystroke looked ignored. Copying a selection
+        // above still wins, matching normal terminal semantics.
+        if self.has_running_job() {
+            self.interrupt_running(window, cx);
             return;
         }
         self.composer
@@ -15118,7 +15315,9 @@ impl PaneView {
             Some(TerminalCursorOverlay {
                 row: frame.cursor.row,
                 column: frame.cursor.column,
-                color: Palette::terminal_foreground().into(),
+                color: Palette::terminal_cursor().into(),
+                text_color: Palette::terminal_cursor_text().into(),
+                style: self.config.terminal.cursor_style,
             })
         } else {
             None
@@ -16211,6 +16410,19 @@ impl PaneView {
         Some((key, target, context))
     }
 
+    /// The block whose footer the tail affordance should reach, when it is below the viewport.
+    ///
+    /// Prefer the running block; otherwise the newest completed block. Visibility does not
+    /// depend on the pointer, so the control cannot blink out while it is being clicked.
+    fn timeline_tail_affordance_block(&self) -> Option<BlockId> {
+        let block_id = self
+            .snapshot
+            .active_block
+            .or_else(|| self.snapshot.blocks.last().map(|block| block.id))?;
+        self.timeline_block_needs_scroll_to_bottom(block_id)
+            .then_some(block_id)
+    }
+
     fn timeline_block_needs_scroll_to_bottom(&self, block_id: BlockId) -> bool {
         let model = self.timeline_virtual_model.borrow();
         let Some(footer_index) = model.footer_index_for_block(block_id) else {
@@ -16676,10 +16888,11 @@ impl PaneView {
             // owns on a later frame.
             self.hovered_scroll_to_bottom_block = None;
         }
-        let scroll_block_to_bottom = self.hovered_scroll_to_bottom_block.or_else(|| {
-            self.hovered_timeline_block
-                .filter(|block_id| self.timeline_block_needs_scroll_to_bottom(*block_id))
-        });
+        // Stable tail affordance: visible whenever the end of the active (or last) block is below
+        // the viewport, independent of pointer hover. The old hover-owned visibility lost the
+        // control on Windows when an absolute child swallowed the parent's hover event, which is
+        // why two of three clicks did nothing and the button blinked.
+        let scroll_block_to_bottom = self.timeline_tail_affordance_block();
 
         div()
             .key_context(pane_context)
@@ -16927,13 +17140,6 @@ impl PaneView {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_muted()))
                                 .child("↓")
-                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    let next = hovered.then_some(block_id);
-                                    if this.hovered_scroll_to_bottom_block != next {
-                                        this.hovered_scroll_to_bottom_block = next;
-                                        cx.notify();
-                                    }
-                                }))
                                 .on_mouse_move(cx.listener(|_, _, _, cx| {
                                     // The floating control owns pointer motion while hovered. If
                                     // this bubbles into the timeline, hit-testing sees whichever
@@ -16962,6 +17168,15 @@ impl PaneView {
                     }),
             )
             .when_some(footer, gpui::ParentElement::child)
+            .child({
+                let bounds_sink = Rc::clone(&self.content_bounds);
+                canvas(
+                    move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .when(self.open_block_menu.is_some(), |this| {
                 // Deferred paint keeps pane-local menus above the absolute right panel.
                 this.child(
@@ -17323,10 +17538,7 @@ impl PaneView {
         let command = block.command.clone();
         let exit_failed = block_exit_failed(block.status, block.exit_code);
         let status_color = match block.status {
-            BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => {
-                Palette::success()
-            }
-            BlockStatus::Completed => Palette::danger(),
+            BlockStatus::Completed => completed_exit_color(block.exit_code),
             BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
                 Palette::accent()
             }
@@ -17412,16 +17624,26 @@ impl PaneView {
             .border_color(if focused || range_selected {
                 Palette::accent()
             } else if exit_failed {
-                Palette::danger()
+                Palette::danger_border()
             } else {
                 Palette::border()
             })
             .bg(if focused || range_selected {
                 Palette::block_tint()
             } else if exit_failed {
-                Palette::danger_soft()
+                Palette::danger_surface()
             } else {
                 Palette::surface_muted()
+            })
+            .when(!focused && !range_selected, |this| {
+                // A barely visible lift, not an animated state: the pointer already drives a
+                // repaint for the tail affordance, so this adds no extra layout or timer.
+                let hover_fill = if exit_failed {
+                    rgba_opacity_local(Palette::danger(), 0.10)
+                } else {
+                    rgba_opacity_local(Palette::foreground(), 0.02)
+                };
+                this.hover(move |this| this.bg(hover_fill))
             })
             .when(
                 block.flags.used_alternate_screen
@@ -18014,23 +18236,30 @@ impl PaneView {
         let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
         let command_for_rerun = block.command.clone();
         let viewport = window.viewport_size();
+        let bounds = self.content_bounds.get().unwrap_or_else(|| gpui::Bounds {
+            origin: Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size: gpui::size(viewport.width, viewport.height),
+        });
         let menu_width = px(220.0);
         let margin = px(8.0);
-        let top_bar_height = px(42.0);
         // MouseDownEvent coordinates are window-relative while this absolute overlay is
         // pane-relative. Convert once, then independently choose the horizontal and vertical
-        // side with enough space. This keeps the menu adjacent to the click and prevents a
-        // long menu from extending below a small display.
-        let pane_width = pixels_max(menu_width + px(16.0), viewport.width);
-        let pane_height = pixels_max(margin, viewport.height - top_bar_height);
+        // side with enough space. This keeps the menu adjacent to the click in a split and
+        // prevents a long menu from extending below a small pane.
+        let anchor = menu.anchor - bounds.origin;
+        let pane_width = pixels_max(menu_width + px(16.0), bounds.size.width);
+        let pane_height = pixels_max(margin, bounds.size.height);
         let output_target = menu.output_target.clone();
         let target_item_count = if output_target.is_some() { 2 } else { 0 };
         let item_count = 7usize + target_item_count;
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
         let available_menu_height = pixels_max(px(120.0), pane_height - px(16.0));
         let menu_height = pixels_min(estimated_menu_height, available_menu_height);
-        let anchor_x = menu.anchor.x;
-        let anchor_y = menu.anchor.y - top_bar_height;
+        let anchor_x = anchor.x;
+        let anchor_y = anchor.y;
         let right_x = anchor_x + margin;
         let left_x = anchor_x - menu_width - margin;
         let requested_x = if right_x + menu_width <= pane_width - margin {
@@ -18262,6 +18491,7 @@ impl PaneView {
             .find(|command| {
                 command.len() > prefix.len()
                     && command.starts_with(prefix)
+                    && nexus_domain::collapsed_repeated_command(command).is_none()
                     && !command_reintroduces_draft(prefix, command)
                     && !command.chars().any(char::is_control)
             })?;
@@ -19324,10 +19554,11 @@ impl PaneView {
                                         .text_size(px(self.config.effective_terminal_font_size()))
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
-                                        .when(session_starting, |this| {
-                                            this.child("Type while shell starts")
-                                        })
-                                        .when(!session_starting, |_| div()),
+                                        .child(if session_starting {
+                                            "Type while shell starts"
+                                        } else {
+                                            nexus_i18n::tr("Type a command")
+                                        }),
                                 )
                             })
                             .when_some(inline_ghost.clone(), |this, suffix| {
@@ -20289,11 +20520,26 @@ impl PaneView {
         // something to show. It must stay mounted: `Esc`, arrows and `Enter` are bound here.
         let minimal = picker_is_composer_inverted(overlay.picker.kind);
         let empty_minimal = minimal && overlay.picker.ranked.is_empty();
+        // Tab completion shares the compact single-line geometry of the composer-attached
+        // selectors (Cmd+T quick open, command history): one row per candidate, no header,
+        // footer or two-sided badges. It keeps its own filter input because the completion
+        // candidate text is not the shell draft, so the composer cannot serve as the query.
+        let compact = minimal || overlay.picker.kind == OverlayKind::Completion;
+        // The selectors above the composer (Tab completion, Cmd+T quick open, Cmd+R history)
+        // read as part of the input surface: same terminal mono family and the same text size
+        // as the composer line. Non-compact managers (commands, skills, files) keep the UI size.
+        let terminal_font_size = self.config.effective_terminal_font_size();
+        let row_text_size = if compact { terminal_font_size } else { 11.5 };
+        let row_secondary_text_size = if compact {
+            (terminal_font_size - 1.5).max(9.0)
+        } else {
+            10.0
+        };
         // Rows have kind-specific heights. The materialized window and the rendered viewport
         // must use the same geometry; a second, smaller max-height clips the tail while keyboard
         // navigation still advances into it.
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
-        let (visible_row_limit, row_height) = if minimal {
+        let (visible_row_limit, row_height) = if compact {
             (configured_row_limit.clamp(1, 8), 28.0)
         } else {
             match overlay.picker.kind {
@@ -20319,7 +20565,11 @@ impl PaneView {
             // above it. Completion/files keep their standalone top-down picker geometry.
             rows.reverse();
         }
-        let viewport_height = row_height * rows.len().max(1) as f32;
+        let viewport_height = if rows.is_empty() {
+            0.0
+        } else {
+            row_height * rows.len() as f32
+        };
         let selected = overlay.picker.selected_id.clone();
         // Position remains a relevance/rank index even when history rows are visually
         // inverted. The best/newest result is therefore still reported as `1 / total`.
@@ -20375,11 +20625,11 @@ impl PaneView {
         div()
             .id("native-picker-overlay")
             .absolute()
-            .when(minimal, |this| this.left(px(0.0)).right(px(0.0)))
-            .when(!minimal, |this| this.left(px(12.0)).right(px(12.0)))
+            .when(compact, |this| this.left(px(0.0)).right(px(0.0)))
+            .when(!compact, |this| this.left(px(12.0)).right(px(12.0)))
             .bottom(px(self.composer_overlay_bottom(window, cx)))
-            .when(minimal && !empty_minimal, gpui::Styled::shadow_md)
-            .when(!minimal, |this| this.max_h(px(360.0)))
+            .when(compact && !empty_minimal, gpui::Styled::shadow_md)
+            .when(!compact, |this| this.max_h(px(360.0)))
             .when(empty_minimal, |this| this.h(px(0.0)).overflow_hidden())
             .key_context(if overlay.picker.kind == OverlayKind::WorkspaceSearch {
                 "NexusWorkspaceSearchOverlay NexusOverlay"
@@ -20416,15 +20666,15 @@ impl PaneView {
             .when(!empty_minimal, |this| {
                 this.border_1()
                     .border_color(Palette::border())
-                    .bg(if minimal {
+                    .bg(if compact {
                         Palette::background()
                     } else {
                         Palette::surface_raised()
                     })
-                    .when(minimal, gpui::Styled::p_1)
-                    .when(!minimal, gpui::Styled::p_2)
+                    .when(compact, gpui::Styled::p_1)
+                    .when(!compact, gpui::Styled::p_2)
             })
-            .when(!minimal, |this| {
+            .when(!compact, |this| {
                 this.child(
                     div()
                         .flex()
@@ -20476,23 +20726,36 @@ impl PaneView {
                         | OverlayKind::Skills
                 ),
                 |this| {
-                    this.child(
-                        div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_1()
-                            .child(Input::new(&self.overlay_query).appearance(false)),
-                    )
+                    if compact {
+                        this.child(
+                            div().px_1().pb_1().child(
+                                Input::new(&self.overlay_query)
+                                    .appearance(false)
+                                    .font_family(font_family.clone())
+                                    .h(px(22.0))
+                                    .text_size(px(terminal_font_size)),
+                            ),
+                        )
+                    } else {
+                        this.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .px_2()
+                                .py_1()
+                                .child(Input::new(&self.overlay_query).appearance(false)),
+                        )
+                    }
                 },
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .mt_2()
+                    .when(compact, gpui::Styled::mt_1)
+                    .when(!compact, gpui::Styled::mt_2)
                     .h(px(viewport_height))
                     .id("overlay-scroll")
                     .overflow_hidden()
@@ -20534,14 +20797,23 @@ impl PaneView {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .rounded_md()
-                            .when(minimal, |this| this.px_2().py_0())
-                            .when(!minimal, |this| this.px_3().py_1())
+                            .when(compact, |this| this.px_2().py_0())
+                            .when(!compact, |this| this.px_3().py_1())
                             .bg(if is_selected {
                                 Palette::accent_soft()
-                            } else if minimal {
+                            } else if compact {
                                 Palette::background()
                             } else {
                                 Palette::surface_raised()
+                            })
+                            .when(!is_selected, |this| {
+                                this.cursor_pointer().hover(|this| {
+                                    this.bg(if compact {
+                                        Palette::surface_raised()
+                                    } else {
+                                        Palette::surface_muted()
+                                    })
+                                })
                             })
                             .child(
                                 div()
@@ -20553,7 +20825,7 @@ impl PaneView {
                                     .child(
                                         div()
                                             .font_family(font_family.clone())
-                                            .text_size(px(11.5))
+                                            .text_size(px(row_text_size))
                                             .text_color(Palette::foreground())
                                             .when_some(
                                                 workspace_search_presentation.clone(),
@@ -20562,7 +20834,7 @@ impl PaneView {
                                                         presentation.primary,
                                                         presentation.primary_match_ranges,
                                                         font_family.clone(),
-                                                        11.5,
+                                                        row_text_size,
                                                         Palette::foreground().into(),
                                                     ))
                                                 },
@@ -20586,19 +20858,19 @@ impl PaneView {
                                                 presentation.secondary,
                                                 presentation.secondary_match_ranges,
                                                 font_family.clone(),
-                                                10.0,
+                                                row_secondary_text_size,
                                                 Palette::muted().into(),
                                             ))
                                         },
                                     )
                                     .when(
-                                        !minimal
+                                        !compact
                                             && workspace_search_presentation.is_none()
                                             && !row.item.secondary.is_empty(),
                                         |this| {
                                             this.child(
                                                 div()
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(row_secondary_text_size))
                                                     .text_color(Palette::muted())
                                                     .child(row.item.secondary.clone()),
                                             )
@@ -20657,7 +20929,7 @@ impl PaneView {
                                             gpui::ParentElement::child,
                                         )
                                     })
-                                    .when(!minimal, |this| {
+                                    .when(!compact, |this| {
                                         this.when_some(workspace_search_variant_label, |this, label| {
                                             this.child(
                                                 div()
@@ -20706,7 +20978,7 @@ impl PaneView {
                             }))
                     })),
             )
-            .when(!minimal, |this| {
+            .when(!compact, |this| {
                 this.child(
                     div()
                         .px_2()
@@ -23677,10 +23949,19 @@ fn paint_terminal_scene_chunk_at_bounds(
             {
                 let row_top = scene_bounds.origin.y + line_height * f32::from(cursor.row);
                 let left = scene_bounds.origin.x + chunk.cell_width * f32::from(cursor.column);
-                window.paint_quad(fill(
-                    bounds(point(left, row_top), size(chunk.cell_width, line_height)),
-                    cursor.color,
-                ));
+                let cursor_bounds = match cursor.style {
+                    nexus_domain::config::CursorStyle::Block => {
+                        bounds(point(left, row_top), size(chunk.cell_width, line_height))
+                    }
+                    nexus_domain::config::CursorStyle::Beam => {
+                        bounds(point(left, row_top), size(px(1.5), line_height))
+                    }
+                    nexus_domain::config::CursorStyle::Underline => bounds(
+                        point(left, row_top + line_height - px(2.0)),
+                        size(chunk.cell_width, px(2.0)),
+                    ),
+                };
+                window.paint_quad(fill(cursor_bounds, cursor.color));
             }
 
             for row_index in first_row..last_row {
@@ -23703,6 +23984,17 @@ fn paint_terminal_scene_chunk_at_bounds(
                     else {
                         continue;
                     };
+                    // A block cursor inverts the glyph under it so the character stays readable
+                    // on the theme cursor fill. Beam/underline leave the glyph untouched.
+                    let color = if cursor.is_some_and(|cursor| {
+                        matches!(cursor.style, nexus_domain::config::CursorStyle::Block)
+                            && usize::from(cursor.row) == row_index
+                            && usize::from(cursor.column) == usize::from(cell.column)
+                    }) {
+                        cursor.map_or(*color, |cursor| cursor.text_color)
+                    } else {
+                        *color
+                    };
                     let glyph_x = scene_bounds.origin.x + chunk.cell_width * f32::from(cell.column);
                     let baseline = row_top
                         + (line_height - glyph_template.ascent - glyph_template.descent) / 2.0
@@ -23722,7 +24014,7 @@ fn paint_terminal_scene_chunk_at_bounds(
                                 glyph.font_id,
                                 glyph.glyph_id,
                                 font_size,
-                                *color,
+                                color,
                             )
                         };
                         if let Err(error) = result {
@@ -24366,7 +24658,7 @@ fn virtual_block_surface_color(
     if state.selected_block_ids.contains(&block.id) || state.focused_block == Some(block.id) {
         Palette::block_tint()
     } else if block_exit_failed(block.status, block.exit_code) {
-        Palette::danger_soft()
+        Palette::danger_surface()
     } else {
         Palette::background()
     }
@@ -24374,14 +24666,23 @@ fn virtual_block_surface_color(
 
 fn virtual_block_status_color(block: &BlockRecord) -> gpui::Rgba {
     match block.status {
-        BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => Palette::success(),
-        BlockStatus::Completed => Palette::danger(),
+        BlockStatus::Completed => completed_exit_color(block.exit_code),
         BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
             Palette::accent()
         }
         BlockStatus::Cancelled | BlockStatus::Interrupted | BlockStatus::FailedToSubmit => {
             Palette::warning()
         }
+    }
+}
+
+/// Colour of a completed block. A known zero is success, a known non-zero is failure, and an
+/// unknown code (classic/third-party integration) is neutral rather than a false success.
+fn completed_exit_color(exit_code: Option<i32>) -> gpui::Rgba {
+    match exit_code {
+        Some(0) => Palette::success(),
+        Some(_) => Palette::danger(),
+        None => Palette::muted(),
     }
 }
 
@@ -28964,17 +29265,7 @@ fn suggestion_full_command_is_duplicated(buffer: &str, suffix: &str) -> bool {
 /// if that suffix happens to start with the draft the user sees the whole command twice. Reject
 /// the candidate instead of painting it; the next history row can still provide a clean match.
 fn command_reintroduces_draft(prefix: &str, command: &str) -> bool {
-    let Some(suffix) = command.strip_prefix(prefix) else {
-        return true;
-    };
-    if suffix.is_empty() {
-        return true;
-    }
-    if suffix.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let draft = prefix.trim();
-    !draft.is_empty() && suffix.trim_start().starts_with(draft)
+    nexus_ergonomics::next_command::command_reintroduces_draft(prefix, command)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29141,6 +29432,77 @@ fn byte_offset_to_input_position(text: &str, offset: usize) -> Position {
         .chars()
         .count() as u32;
     Position::new(line, column)
+}
+
+/// Short branch label for the header: detached hashes stay short, long branch names ellipsize.
+fn git_badge_for(git: &GitContext) -> Option<GitBadge> {
+    if !git.is_repository() {
+        return None;
+    }
+    let branch = git.display_branch()?;
+    if git.is_clean() {
+        Some(GitBadge::Clean {
+            branch: compact_git_branch(branch),
+        })
+    } else {
+        Some(GitBadge::Changes {
+            files: git.changed_files,
+            additions: git.added_lines,
+            deletions: git.deleted_lines,
+        })
+    }
+}
+
+fn compact_git_branch(branch: &str) -> String {
+    let trimmed = branch.trim();
+    if trimmed.len() > 28 {
+        let mut short: String = trimmed.chars().take(27).collect();
+        short.push('…');
+        short
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Cheap live signature for git: the repository root, `.git/HEAD` and the current ref content.
+///
+/// The pane polls this every two seconds and only asks the git service for a full refresh when
+/// the signature changes. It deliberately does not run `git`, so a `checkout` costs one small file
+/// read per tick instead of a process spawn.
+fn git_watch_signature(cwd: &Path) -> Option<String> {
+    let mut directory = Some(cwd);
+    let mut root = None;
+    while let Some(current) = directory {
+        if current.join(".git").exists() {
+            root = Some(current.to_path_buf());
+            break;
+        }
+        directory = current.parent();
+    }
+    let root = root?;
+    let git_dir = root.join(".git");
+    // Worktrees and submodules use a `.git` file that points at the real directory.
+    let git_dir = if git_dir.is_file() {
+        let pointer = fs::read_to_string(&git_dir).ok()?;
+        let target = pointer.trim().strip_prefix("gitdir: ")?;
+        let target = Path::new(target);
+        if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            root.join(target)
+        }
+    } else {
+        git_dir
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let mut signature = format!("{}|{}", root.display(), head.trim());
+    if let Some(reference) = head.trim().strip_prefix("ref: ")
+        && let Ok(value) = fs::read_to_string(git_dir.join(reference.trim()))
+    {
+        signature.push('|');
+        signature.push_str(value.trim());
+    }
+    Some(signature)
 }
 
 fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
@@ -29490,10 +29852,11 @@ mod tests {
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
+    use crate::theme::Palette;
     use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
     use gpui::{
-        Bounds, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton, bounds,
-        point, px, size,
+        Bounds, FollowMode, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
+        MouseButton, bounds, point, px, size,
     };
     use gpui_component::input::Position;
     use nexus_domain::{
@@ -30194,6 +30557,19 @@ mod tests {
                 .item,
             TimelineAnchorItem::BlockFooter
         );
+    }
+
+    #[test]
+    fn timeline_scroll_anchor_ignores_a_tail_following_list_before_its_first_layout() {
+        // A hot reattach creates the list before the daemon's block is in the model. The list is
+        // following the tail but still reports item 0; capturing that as a reading position
+        // pinned the restored pane to the block header and left the space below the last output
+        // row empty.
+        let list = ListState::new(0, ListAlignment::Bottom, px(0.));
+        list.set_follow_mode(FollowMode::Tail);
+        let model = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
+        list.splice(0..0, model.item_count);
+        assert_eq!(capture_timeline_scroll_anchor(&list, &model), None);
     }
 
     #[test]
@@ -32377,6 +32753,13 @@ mod tests {
     }
 
     #[test]
+    fn unknown_exit_code_is_neutral_not_success() {
+        assert_eq!(super::completed_exit_color(Some(0)), Palette::success());
+        assert_eq!(super::completed_exit_color(Some(7)), Palette::danger());
+        assert_eq!(super::completed_exit_color(None), Palette::muted());
+    }
+
+    #[test]
     fn arrow_key_aliases_cover_gpui_platform_spellings() {
         assert!(super::is_up_key("up"));
         assert!(super::is_up_key("arrow_up"));
@@ -33819,6 +34202,67 @@ mod tests {
                 deletions: 4,
             })
         );
+    }
+
+    #[test]
+    fn iteration_159_git_badge_hides_no_repo_and_shows_branch_when_clean() {
+        assert_eq!(super::git_badge_for(&GitContext::default()), None);
+        let clean = GitContext {
+            repository_root: Some(PathBuf::from("/tmp/repo")),
+            branch: Some("main".to_owned()),
+            ..GitContext::default()
+        };
+        assert_eq!(
+            super::git_badge_for(&clean),
+            Some(super::GitBadge::Clean {
+                branch: "main".to_owned()
+            })
+        );
+        let dirty = GitContext {
+            changed_files: 2,
+            added_lines: 5,
+            deleted_lines: 1,
+            modified: 1,
+            ..clean.clone()
+        };
+        assert_eq!(
+            super::git_badge_for(&dirty),
+            Some(super::GitBadge::Changes {
+                files: 2,
+                additions: 5,
+                deletions: 1
+            })
+        );
+        let detached = GitContext {
+            branch: None,
+            detached_head: Some("abcdef1234567890".to_owned()),
+            ..clean
+        };
+        assert_eq!(
+            super::git_badge_for(&detached),
+            Some(super::GitBadge::Clean {
+                branch: "abcdef1234567890".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn iteration_159_git_watch_signature_tracks_head_and_ref() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let git = directory.path().join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).expect("refs");
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(git.join("refs/heads/main"), "aaa\n").expect("ref");
+        let first = super::git_watch_signature(directory.path()).expect("signature");
+        assert!(first.contains("refs/heads/main"));
+        std::fs::write(git.join("refs/heads/main"), "bbb\n").expect("ref");
+        let second = super::git_watch_signature(directory.path()).expect("signature");
+        assert_ne!(first, second);
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
+        let third = super::git_watch_signature(directory.path()).expect("signature");
+        assert_ne!(second, third);
+        std::fs::remove_dir_all(&git).expect("remove git");
+        assert_eq!(super::git_watch_signature(directory.path()), None);
     }
 
     #[test]
