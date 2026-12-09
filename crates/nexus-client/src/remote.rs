@@ -227,6 +227,7 @@ pub fn host_matches(host: &RemoteHost, target: &str) -> bool {
 #[must_use]
 pub fn looks_like_endpoint(value: &str) -> bool {
     value.starts_with("ssh://")
+        || value.starts_with("tcp://")
         || value.starts_with("unix://")
         || value.starts_with("https://")
         || value.starts_with('/')
@@ -368,6 +369,10 @@ pub fn connect_endpoint(endpoint: &str, client_name: &str) -> Result<DaemonClien
     }
     if endpoint.starts_with("ssh://") || looks_like_bare_ssh(endpoint) {
         return connect_remote(endpoint, client_name);
+    }
+    if let Some(address) = endpoint.strip_prefix("tcp://") {
+        let stream = platform::connect_tcp(address)?;
+        return DaemonClient::from_stream(stream, client_name, None);
     }
     let path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
     DaemonClient::connect_to_as(path, client_name)
@@ -628,6 +633,7 @@ fn local_forward_path(endpoint: &str) -> io::Result<String> {
 /// instead; the client then speaks the same protocol over TCP. The port is reserved with a
 /// short-lived listener and released immediately before ssh binds it.
 fn local_forward_target(endpoint: &str) -> io::Result<(String, bool)> {
+    let _ = endpoint;
     #[cfg(windows)]
     {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -637,7 +643,6 @@ fn local_forward_target(endpoint: &str) -> io::Result<(String, bool)> {
     }
     #[cfg(not(windows))]
     {
-        let _ = endpoint;
         Ok((local_forward_path(endpoint)?, false))
     }
 }

@@ -68,11 +68,13 @@ impl Context {
             nexus_client::DaemonError::Incompatible { .. }
             | nexus_client::DaemonError::Outdated { .. }
             | nexus_client::DaemonError::Newer { .. } => CliError::Unavailable(error.to_string()),
-            error if self.endpoint.starts_with("ssh://") => CliError::Unavailable(format!(
-                "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
+            error if self.endpoint.starts_with("ssh://") || self.endpoint.starts_with("tcp://") => {
+                CliError::Unavailable(format!(
+                    "cannot reach the remote Nexus daemon at {}: {error}. Install or update the \
                  helper with `nexus server install {}`",
-                self.endpoint, self.endpoint
-            )),
+                    self.endpoint, self.endpoint
+                ))
+            }
             error => CliError::Unavailable(format!(
                 "cannot reach the Nexus daemon at {}: {error}. Start Nexus Terminal or run \
                  `nexus server start`",
@@ -89,7 +91,10 @@ impl Context {
 
     /// Start a local daemon when none is running. Only `nexus server start` uses this.
     pub fn connect_or_start(&self) -> Result<DaemonClient> {
-        if self.server.is_some() || self.endpoint.starts_with("ssh://") {
+        if self.server.is_some()
+            || self.endpoint.starts_with("ssh://")
+            || self.endpoint.starts_with("tcp://")
+        {
             return self.connect();
         }
         DaemonClient::connect_or_spawn().map_err(|error| {
