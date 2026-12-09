@@ -140,7 +140,7 @@ Same commit (`e652c42`), Ubuntu WSL2, shallow clone on ext4, Rust 1.99.1:
   `UNUserNotificationCenter`.
 - **Harness-only checks** — tab dot capture, 20-run Windows scroll-button click, frame-budget hover,
   and the split block-menu screenshot remain manual/harness items.
-- **Icon selection** — five candidates are deliverables for review, not the shipping icon.
+- **Icon selection** — thirteen candidates are deliverables for review, not the shipping icon.
 
 ## Notes for the next iteration
 
