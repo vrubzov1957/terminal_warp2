@@ -39,6 +39,7 @@
     <rect x="132" y="132" width="760" height="760" rx="182" fill="none"
           stroke="#ffffff" stroke-opacity="0.22" stroke-width="8"/>
       </g>
+
   <g filter="url(#glyph-shadow)">
     <path d="M302 336 470 512 302 688" fill="none" stroke="#ffffff"
           stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>

@@ -11,9 +11,16 @@ shipping icon until a winner is chosen.
 | `nexus-electric.*` | indigo → blue → cyan → green | Highest contrast for a dark desktop. |
 | `nexus-lagoon.*` | teal → blue → violet with a translucent panel | The explicit glass/partial-transparency variant. |
 | `nexus-orchid.*` | magenta → pink → orange → amber | Most saturated. |
+| `nexus-fox.*` | amber → coral → rose | Geometric fox mascot. |
+| `nexus-cat.*` | indigo → violet → amber | Night-cat mascot with whiskers. |
+| `nexus-owl.*` | teal → blue → violet | Owl mascot with accent eyes. |
+| `nexus-whale.*` | ocean blue → deep violet | Whale mascot with a water spout. |
+| `nexus-rocket.*` | lime → amber → coral → magenta | Launch mark for the "new session" idea. |
+| `nexus-cube.*` | mint → cyan → indigo → violet | Abstract Nexus cube. |
 
-`preview.png` shows the shipping icon and all five candidates side by side on a dark sheet.
-Each candidate exists as an SVG plus 1024/512/256 PNGs.
+`preview.png` is a 4-column review sheet: the shipping icon, five prompt variants, and six
+mascot/abstract experiments. Each candidate exists as an SVG plus 1024/512/256 PNGs. The sheet
+adds a blurred colour halo behind every tile so the OKLCH gradients read on a dark desktop.
 
 Regenerate with:
 

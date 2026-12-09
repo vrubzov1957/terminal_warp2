@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.06" y1="0.00" x2="0.94" y2="1.00">
+      <stop offset="0.00" stop-color="#ffe463"/>
+      <stop offset="0.28" stop-color="#ffa914"/>
+      <stop offset="0.56" stop-color="#ff5e50"/>
+      <stop offset="0.80" stop-color="#ff3d9d"/>
+      <stop offset="1.00" stop-color="#c751d9"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="0.27" cy="0.16" r="0.82">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="0.46" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shade" cx="0.82" cy="0.94" r="0.72">
+      <stop offset="0" stop-color="#0b0616" stop-opacity="0"/>
+      <stop offset="0.68" stop-color="#0b0616" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#0b0616" stop-opacity="0.24"/>
+    </radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="34" stdDeviation="32" flood-color="#05040a" flood-opacity="0.55"/>
+    </filter>
+    <filter id="glyph-shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#4a1024" flood-opacity="0.55"/>
+    </filter>
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <clipPath id="squircle">
+      <rect x="92" y="92" width="840" height="840" rx="218"/>
+    </clipPath>
+  </defs>
+  <rect x="92" y="92" width="840" height="840" rx="218" fill="url(#bg)" filter="url(#shadow)"/>
+  <g clip-path="url(#squircle)">
+    <rect x="92" y="92" width="840" height="840" fill="url(#sheen)"/>
+    <rect x="92" y="92" width="840" height="840" fill="url(#shade)"/>
+    <rect x="92" y="92" width="840" height="840" filter="url(#grain)" opacity="0.055"/>
+    <rect x="132" y="132" width="760" height="760" rx="182" fill="none"
+          stroke="#ffffff" stroke-opacity="0.22" stroke-width="8"/>
+      </g>
+
+  <g filter="url(#glyph-shadow)">
+    <path d="M512 238C642 352 684 498 642 662L382 662C340 498 382 352 512 238Z" fill="#ffffff"/>
+    <circle cx="512" cy="472" r="72" fill="#4a1630"/>
+    <path d="M386 596 292 726 418 684Z" fill="#ffffff"/>
+    <path d="M638 596 732 726 606 684Z" fill="#ffffff"/>
+    <path d="M462 700Q512 812 562 700" fill="#4a1630"/>
+    <path d="M512 742Q512 780 512 806" stroke="#4a1630" stroke-width="20" stroke-linecap="round"/>
+  </g>
+</svg>

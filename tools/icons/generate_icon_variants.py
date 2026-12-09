@@ -24,7 +24,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "assets" / "icons" / "candidates"
@@ -44,6 +44,7 @@ class Variant:
     grain: float = 0.055
     sheen: float = 0.42
     glass: bool = False
+    mark: str = "prompt"
 
 
 VARIANTS = (
@@ -122,6 +123,96 @@ VARIANTS = (
         accent="#b8f7ff",
         glyph_shadow="#3a0b28",
     ),
+    Variant(
+        name="fox",
+        label="Fox",
+        stops=(
+            (0.00, 0.88, 0.18, 78.0),
+            (0.30, 0.82, 0.21, 52.0),
+            (0.58, 0.74, 0.23, 28.0),
+            (0.82, 0.70, 0.23, 5.0),
+            (1.00, 0.74, 0.21, 338.0),
+        ),
+        glyph="#ffffff",
+        accent="#4a1630",
+        glyph_shadow="#4a1024",
+        mark="fox",
+    ),
+    Variant(
+        name="cat",
+        label="Night Cat",
+        stops=(
+            (0.00, 0.58, 0.19, 278.0),
+            (0.28, 0.64, 0.21, 312.0),
+            (0.56, 0.72, 0.21, 344.0),
+            (0.80, 0.82, 0.18, 20.0),
+            (1.00, 0.88, 0.16, 62.0),
+        ),
+        glyph="#ffffff",
+        accent="#ffd166",
+        glyph_shadow="#1a0b2e",
+        mark="cat",
+    ),
+    Variant(
+        name="owl",
+        label="Owl",
+        stops=(
+            (0.00, 0.84, 0.14, 176.0),
+            (0.30, 0.76, 0.18, 208.0),
+            (0.58, 0.68, 0.21, 258.0),
+            (0.82, 0.64, 0.22, 300.0),
+            (1.00, 0.72, 0.20, 332.0),
+        ),
+        glyph="#ffffff",
+        accent="#ffe08a",
+        glyph_shadow="#061a2c",
+        mark="owl",
+    ),
+    Variant(
+        name="whale",
+        label="Deep Whale",
+        stops=(
+            (0.00, 0.88, 0.13, 214.0),
+            (0.30, 0.80, 0.16, 232.0),
+            (0.58, 0.72, 0.19, 252.0),
+            (0.82, 0.64, 0.21, 282.0),
+            (1.00, 0.60, 0.20, 310.0),
+        ),
+        glyph="#ffffff",
+        accent="#b8f7ff",
+        glyph_shadow="#062a3a",
+        mark="whale",
+    ),
+    Variant(
+        name="rocket",
+        label="Launch",
+        stops=(
+            (0.00, 0.92, 0.15, 96.0),
+            (0.28, 0.84, 0.19, 62.0),
+            (0.56, 0.74, 0.23, 28.0),
+            (0.80, 0.68, 0.24, 356.0),
+            (1.00, 0.64, 0.22, 322.0),
+        ),
+        glyph="#ffffff",
+        accent="#4a1630",
+        glyph_shadow="#4a1024",
+        mark="rocket",
+    ),
+    Variant(
+        name="cube",
+        label="Nexus Cube",
+        stops=(
+            (0.00, 0.86, 0.15, 162.0),
+            (0.28, 0.82, 0.16, 190.0),
+            (0.56, 0.76, 0.18, 220.0),
+            (0.80, 0.70, 0.21, 260.0),
+            (1.00, 0.66, 0.22, 300.0),
+        ),
+        glyph="#ffffff",
+        accent="#ffe08a",
+        glyph_shadow="#061a2c",
+        mark="cube",
+    ),
 )
 
 
@@ -173,6 +264,84 @@ def glass_panel(variant: Variant) -> str:
     )
 
 
+def render_mark(variant: Variant) -> str:
+    """Return the glyph group for a candidate. White carries the silhouette; the accent is a
+    small identity detail (muzzle, eye ring, flame) and the shadow keeps it legible on light
+    gradient stops."""
+    glyph = variant.glyph
+    accent = variant.accent
+    shadow = variant.glyph_shadow
+    marks = {
+        "prompt": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M302 336 470 512 302 688" fill="none" stroke="{glyph}"
+          stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M534 690h206" fill="none" stroke="{glyph}"
+          stroke-width="64" stroke-linecap="round"/>
+    <circle cx="758" cy="292" r="38" fill="{accent}" opacity="0.92"/>
+  </g>""",
+        "fox": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M322 382 392 236 456 378Z" fill="{accent}"/>
+    <path d="M702 382 632 236 568 378Z" fill="{accent}"/>
+    <path d="M322 372Q512 306 702 372L674 648Q512 796 350 648Z" fill="{glyph}"/>
+    <path d="M402 548Q512 674 622 548Q512 720 402 548Z" fill="{accent}"/>
+    <circle cx="434" cy="494" r="27" fill="{shadow}"/>
+    <circle cx="590" cy="494" r="27" fill="{shadow}"/>
+    <circle cx="512" cy="584" r="20" fill="{shadow}"/>
+  </g>""",
+        "cat": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M330 408 356 218 486 350Z" fill="{glyph}"/>
+    <path d="M694 408 668 218 538 350Z" fill="{glyph}"/>
+    <circle cx="512" cy="520" r="228" fill="{glyph}"/>
+    <circle cx="430" cy="500" r="27" fill="{shadow}"/>
+    <circle cx="594" cy="500" r="27" fill="{shadow}"/>
+    <path d="M490 566h44l-22 24Z" fill="{accent}"/>
+    <path d="M338 584h118M338 626h108M686 584H568M686 626H578"
+          stroke="{accent}" stroke-width="12" stroke-linecap="round" opacity="0.9"/>
+  </g>""",
+        "owl": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M342 386 302 244 456 336Z" fill="{glyph}"/>
+    <path d="M682 386 722 244 568 336Z" fill="{glyph}"/>
+    <path d="M512 318C660 318 742 438 742 558 742 700 640 766 512 766 384 766 282 700 282 558 282 438 364 318 512 318Z" fill="{glyph}"/>
+    <circle cx="430" cy="520" r="82" fill="{shadow}"/>
+    <circle cx="594" cy="520" r="82" fill="{shadow}"/>
+    <circle cx="430" cy="520" r="38" fill="{accent}"/>
+    <circle cx="594" cy="520" r="38" fill="{accent}"/>
+    <path d="M512 566 472 628 552 628Z" fill="{accent}"/>
+  </g>""",
+        "whale": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M246 566Q298 420 500 420 704 420 760 544 792 596 748 626 648 704 478 704 300 704 248 604Z" fill="{glyph}"/>
+    <path d="M724 512Q806 452 814 368 858 470 798 570Z" fill="{glyph}"/>
+    <path d="M306 626Q512 706 722 626" fill="none" stroke="{accent}" stroke-width="22" stroke-linecap="round"/>
+    <circle cx="612" cy="516" r="21" fill="{shadow}"/>
+    <path d="M414 406Q436 320 502 300M414 406Q456 356 472 326"
+          fill="none" stroke="{accent}" stroke-width="18" stroke-linecap="round"/>
+  </g>""",
+        "rocket": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M512 238C642 352 684 498 642 662L382 662C340 498 382 352 512 238Z" fill="{glyph}"/>
+    <circle cx="512" cy="472" r="72" fill="{accent}"/>
+    <path d="M386 596 292 726 418 684Z" fill="{glyph}"/>
+    <path d="M638 596 732 726 606 684Z" fill="{glyph}"/>
+    <path d="M462 700Q512 812 562 700" fill="{accent}"/>
+    <path d="M512 742Q512 780 512 806" stroke="{accent}" stroke-width="20" stroke-linecap="round"/>
+  </g>""",
+        "cube": f"""
+  <g filter="url(#glyph-shadow)">
+    <path d="M512 242 748 378 748 648 512 784 276 648 276 378Z"
+          fill="none" stroke="{glyph}" stroke-width="46" stroke-linejoin="round"/>
+    <path d="M512 242V510M276 378 512 510 748 378" fill="none"
+          stroke="{accent}" stroke-width="28" stroke-linejoin="round"/>
+    <circle cx="512" cy="510" r="30" fill="{accent}"/>
+  </g>""",
+    }
+    return marks[variant.mark]
+
+
 def render_svg(variant: Variant) -> str:
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
@@ -211,13 +380,7 @@ def render_svg(variant: Variant) -> str:
     <rect x="132" y="132" width="760" height="760" rx="182" fill="none"
           stroke="#ffffff" stroke-opacity="0.22" stroke-width="8"/>
     {glass_panel(variant)}  </g>
-  <g filter="url(#glyph-shadow)">
-    <path d="M302 336 470 512 302 688" fill="none" stroke="{variant.glyph}"
-          stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M534 690h206" fill="none" stroke="{variant.glyph}"
-          stroke-width="64" stroke-linecap="round"/>
-    <circle cx="758" cy="292" r="38" fill="{variant.accent}" opacity="0.92"/>
-  </g>
+{render_mark(variant)}
 </svg>
 """
 
@@ -251,23 +414,57 @@ def build_preview() -> bool:
         return False
     cards: list[tuple[str, Path]] = [("Current", SHIPPING_ICON)]
     cards.extend((variant.label, OUT / f"nexus-{variant.name}-1024.png") for variant in VARIANTS)
-    tile, gap, top, label_height = 220, 24, 28, 58
-    width = gap + len(cards) * (tile + gap)
-    height = top + tile + label_height
-    sheet = Image.new("RGBA", (width, height), (14, 14, 18, 255))
+    columns, tile, gap, label_height, row_gap, top = 4, 260, 26, 54, 30, 96
+    rows = math.ceil(len(cards) / columns)
+    width = gap * 2 + columns * tile + (columns - 1) * gap
+    height = top + rows * (tile + label_height) + (rows - 1) * row_gap + 58
+    sheet = Image.new("RGBA", (width, height), (12, 12, 16, 255))
     draw = ImageDraw.Draw(sheet)
+    # Soft vertical wash so the sheet does not read as a flat black rectangle.
+    for y in range(height):
+        mix = y / max(1, height - 1)
+        color = (
+            round(24 - 12 * mix),
+            round(20 - 10 * mix),
+            round(34 - 20 * mix),
+            255,
+        )
+        draw.line([(0, y), (width, y)], fill=color)
     try:
-        font = ImageFont.load_default(size=20)
+        title_font = ImageFont.load_default(size=30)
+        label_font = ImageFont.load_default(size=19)
+        footer_font = ImageFont.load_default(size=16)
     except TypeError:
-        font = ImageFont.load_default()
+        title_font = label_font = footer_font = ImageFont.load_default()
+    draw.text((gap + 4, 30), "Nexus Terminal - icon candidates", font=title_font, fill=(240, 240, 248, 255))
+    draw.text(
+        (gap + 6, 66),
+        "Review sheet only. The shipping ICNS is unchanged until a winner is picked.",
+        font=footer_font,
+        fill=(150, 152, 168, 255),
+    )
     for index, (label, path) in enumerate(cards):
         if not path.is_file():
             return False
+        row, column = divmod(index, columns)
+        x = gap + column * (tile + gap)
+        y = top + row * (tile + label_height + row_gap)
+        card = (x - 12, y - 12, x + tile + 12, y + tile + 12)
+        draw.rounded_rectangle(card, radius=36, fill=(20, 20, 26, 235), outline=(48, 48, 60, 255), width=2)
         icon = Image.open(path).convert("RGBA").resize((tile, tile), Image.Resampling.LANCZOS)
-        x = gap + index * (tile + gap)
-        sheet.alpha_composite(icon, (x, top))
-        text_width = draw.textlength(label, font=font)
-        draw.text((x + (tile - text_width) / 2, top + tile + 16), label, font=font, fill=(236, 236, 242, 255))
+        # A blurred copy becomes a coloured halo, which makes the gradient tiles glow on the
+        # dark sheet instead of sitting in flat boxes.
+        halo = icon.resize((tile + 72, tile + 72), Image.Resampling.LANCZOS)
+        halo = halo.filter(ImageFilter.GaussianBlur(26))
+        sheet.alpha_composite(halo, (x - 36, y - 36))
+        sheet.alpha_composite(icon, (x, y))
+        text_width = draw.textlength(label, font=label_font)
+        draw.text(
+            (x + (tile - text_width) / 2, y + tile + 18),
+            label,
+            font=label_font,
+            fill=(232, 232, 242, 255),
+        )
     sheet.save(OUT / "preview.png")
     return True
 
