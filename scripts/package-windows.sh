@@ -91,7 +91,7 @@ export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
-"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty "${BUNDLE_FEATURE_ARGS[@]}"
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
 # The GUI is only a view over daemon-owned panes: the portable folder must carry the daemon and
 # the thin CLI as well as the app. The daemon uses the same Ghostty DLL as the app.

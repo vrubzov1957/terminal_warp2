@@ -67,7 +67,7 @@ fi
 # Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
 export NEXUS_LIBGHOSTTY_VT=1
-"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty "${BUNDLE_FEATURE_ARGS[@]}"
+"$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
 # The CLI is a thin client of the daemon; it ships in both bundle locations: next to the GUI (for
 # the stable ~/.local/bin symlink) and next to the daemon (NEXUS_BIN_DIR/PATH inside panes).
