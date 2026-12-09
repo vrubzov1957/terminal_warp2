@@ -14155,7 +14155,9 @@ impl WorkspaceView {
                                 .flex_shrink(1.0)
                                 .min_w_0()
                                 .overflow_hidden()
-                                .text_ellipsis()
+                                // A long cwd must keep its tail readable; clipping the end hides
+                                // the folder the user is actually in.
+                                .text_ellipsis_start()
                                 .text_color(Palette::faint())
                                 .when(!remote, |this| {
                                     this.cursor_pointer()
@@ -22885,6 +22887,24 @@ const fn ssh_host_platform_icon(platform: SshHostPlatform) -> &'static str {
 /// Readable accent for the platform label next to the tile. The tile itself uses a saturated
 /// Oklab gradient; this value is the brighter companion used for text on the dark chrome.
 fn ssh_host_platform_color(platform: SshHostPlatform) -> gpui::Rgba {
+    // The tile keeps its saturated gradient; the text companion has to stay readable on both
+    // the dark chrome and the light product themes.
+    if nexus_domain::theme::active_theme().appearance == nexus_domain::theme::ThemeAppearance::Light
+    {
+        return match platform {
+            SshHostPlatform::Auto => gpui::rgb(0x0047_5569),
+            SshHostPlatform::Linux => gpui::rgb(0x00b4_5309),
+            SshHostPlatform::Ubuntu => gpui::rgb(0x00c2_410c),
+            SshHostPlatform::Debian => gpui::rgb(0x00be_185d),
+            SshHostPlatform::Fedora => gpui::rgb(0x001d_4ed8),
+            SshHostPlatform::Rhel => gpui::rgb(0x00b9_1c1c),
+            SshHostPlatform::Centos => gpui::rgb(0x007e_22ce),
+            SshHostPlatform::Alpine => gpui::rgb(0x000e_7490),
+            SshHostPlatform::Arch => gpui::rgb(0x000e_7490),
+            SshHostPlatform::Macos => gpui::rgb(0x0047_5569),
+            SshHostPlatform::Windows => gpui::rgb(0x0003_69a1),
+        };
+    }
     match platform {
         SshHostPlatform::Auto => gpui::rgb(0x0094_a3b8),
         SshHostPlatform::Linux => gpui::rgb(0x00fb_bf24),
