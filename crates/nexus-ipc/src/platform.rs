@@ -1,9 +1,9 @@
 //! Transport adapters with one API on every platform.
 //!
-//! macOS/Linux use a Unix domain socket. Windows will use a named pipe with the creating account's
-//! default ACL; the module is compile-gated so the rest of the daemon never contains transport
-//! `cfg` branches. The Windows body currently reports `Unsupported`, which makes the GUI fall back
-//! to in-process sessions instead of failing to launch.
+//! macOS/Linux use a Unix domain socket. Windows uses an AF_UNIX socket through the safe
+//! `uds_windows` crate (Windows 10 1803+), so the daemon keeps the same nonblocking accept,
+//! timeout, clone and shutdown contract on every platform. The module is compile-gated so the rest
+//! of the daemon never contains transport `cfg` branches.
 
 use std::io;
 
@@ -116,43 +116,50 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use super::io;
-    use std::fs::File;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use uds_windows::{UnixListener, UnixStream};
 
-    pub type LocalStream = File;
+    pub type LocalStream = UnixStream;
 
     #[derive(Debug)]
     pub struct LocalListener {
-        endpoint: String,
+        inner: UnixListener,
+        endpoint: PathBuf,
     }
 
-    pub fn bind(_endpoint: &str) -> io::Result<LocalListener> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the Windows named-pipe listener is not enabled in this build",
-        ))
+    pub fn bind(endpoint: &str) -> io::Result<LocalListener> {
+        let path = PathBuf::from(endpoint);
+        // The managed socket directory is created and ACL-private through `%TEMP%` by
+        // `DaemonPaths::ensure_directory`; a caller-supplied `--socket` may point elsewhere.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        Ok(LocalListener {
+            inner: listener,
+            endpoint: path,
+        })
     }
 
-    pub fn connect(_endpoint: &str) -> io::Result<LocalStream> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the Windows named-pipe client is not enabled in this build",
-        ))
+    pub fn accept(listener: &LocalListener) -> io::Result<(LocalStream, Option<u32>)> {
+        let (stream, _address) = listener.inner.accept()?;
+        stream.set_nonblocking(false)?;
+        // AF_UNIX on Windows has no portable peer uid; the endpoint lives in the account's
+        // private temp directory and inherits its ACL.
+        Ok((stream, None))
     }
 
-    pub fn accept(_listener: &LocalListener) -> io::Result<(LocalStream, Option<u32>)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the Windows named-pipe listener is not enabled in this build",
-        ))
+    pub fn connect(endpoint: &str) -> io::Result<LocalStream> {
+        UnixStream::connect(Path::new(endpoint))
     }
 
     pub fn try_clone(stream: &LocalStream) -> io::Result<LocalStream> {
         stream.try_clone()
     }
 
-    pub fn shutdown_stream(_stream: &LocalStream) -> io::Result<()> {
-        Ok(())
+    pub fn shutdown_stream(stream: &LocalStream) -> io::Result<()> {
+        stream.shutdown(std::net::Shutdown::Both)
     }
 
     #[must_use]
@@ -160,30 +167,32 @@ mod windows {
         None
     }
 
-    pub fn remove_endpoint(_endpoint: &str) {}
+    pub fn remove_endpoint(endpoint: &str) {
+        let _ = std::fs::remove_file(endpoint);
+    }
 
     pub fn set_read_timeout(
-        _stream: &LocalStream,
-        _timeout: Option<std::time::Duration>,
+        stream: &LocalStream,
+        timeout: Option<std::time::Duration>,
     ) -> io::Result<()> {
-        Ok(())
+        stream.set_read_timeout(timeout)
     }
 
     pub fn set_write_timeout(
-        _stream: &LocalStream,
-        _timeout: Option<std::time::Duration>,
+        stream: &LocalStream,
+        timeout: Option<std::time::Duration>,
     ) -> io::Result<()> {
-        Ok(())
+        stream.set_write_timeout(timeout)
     }
 
     impl LocalListener {
         #[must_use]
         pub fn endpoint(&self) -> &Path {
-            Path::new(&self.endpoint)
+            &self.endpoint
         }
 
-        pub fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
-            Ok(())
+        pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+            self.inner.set_nonblocking(nonblocking)
         }
 
         pub fn accept(&self) -> io::Result<(LocalStream, Option<u32>)> {
