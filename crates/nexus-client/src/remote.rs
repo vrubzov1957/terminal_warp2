@@ -665,8 +665,8 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
              echo NEXUS_DAEMON_MISSING >&2; exit 127; fi",
         );
     tunnel_debug(format!(
-        "endpoint command: {:?} {:?}",
-        command.get_program(),
+        "endpoint command: {} {:?}",
+        command.get_program().to_string_lossy(),
         command.get_args().collect::<Vec<_>>()
     ));
     let output =

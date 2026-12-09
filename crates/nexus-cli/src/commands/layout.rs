@@ -719,10 +719,10 @@ fn spawn_pane(
     command: &[String],
     keep_open: bool,
     meta: PaneMeta,
-    remote: bool,
+    is_remote: bool,
 ) -> Result<()> {
     let (environment, remove) = parse_environment(environment)?;
-    let mut shell = if remote {
+    let mut shell = if is_remote {
         nexus_domain::ShellConfig::default()
     } else {
         config.shell.clone()
@@ -733,7 +733,7 @@ fn spawn_pane(
         shell.login = false;
     }
     if !command.is_empty() {
-        if remote {
+        if is_remote {
             // The remote daemon resolves its own shell; only the command line is client data.
             let line = command.join(" ");
             shell.args = vec![

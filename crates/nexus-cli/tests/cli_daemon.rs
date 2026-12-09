@@ -128,9 +128,8 @@ fn shell_spec(home: &Path) -> PaneSpawnSpec {
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let path = std::env::join_paths(paths)
-        .map(|joined| joined.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let path =
+        std::env::join_paths(paths).map_or_default(|joined| joined.to_string_lossy().into_owned());
     PaneSpawnSpec::LocalShell {
         shell: shell_config(),
         cwd: home.to_path_buf(),
