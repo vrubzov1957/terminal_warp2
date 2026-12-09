@@ -14571,39 +14571,49 @@ impl WorkspaceView {
 
     /// Activate the tab and pane encoded in a `nexus-completion:` notification tag.
     fn focus_notification_tag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((session_id, pane_key)) = notification_tag_target(tag) else {
+        let Some((_tag_session, pane_key)) = notification_tag_target(tag) else {
+            return;
+        };
+        // The tag carries the pane's *terminal* session id, which is not the workspace
+        // `SessionRecord` id. Pane keys are globally unique, so search every tab by key instead of
+        // requiring the two session namespaces to match. This is what makes a click land on the
+        // finished tab instead of merely activating the window.
+        let mut target = None;
+        for (tab_index, tab) in self.tabs.iter().enumerate() {
+            if let Some((pane_id, _)) = tab
+                .panes()
+                .into_iter()
+                .find(|(_, pane)| pane.read(cx).pane_key() == pane_key)
+            {
+                target = Some((tab_index, pane_id));
+                break;
+            }
+        }
+        let Some((tab_index, pane_id)) = target else {
+            tracing::warn!(
+                target: "nexus::notifications",
+                %tag,
+                "notification click did not match a live tab"
+            );
             return;
         };
         let Some(session_index) = self
             .sessions
             .iter()
-            .position(|session| session.id.to_string() == session_id)
+            .position(|session| session.id == self.tabs[tab_index].session_id)
         else {
             return;
         };
-        let session_id = self.sessions[session_index].id;
-        let Some(tab_index) = self.tabs.iter().position(|tab| {
-            tab.session_id == session_id
-                && tab
-                    .panes()
-                    .iter()
-                    .any(|(_, pane)| pane.read(cx).pane_key() == pane_key)
-        }) else {
-            return;
-        };
-        let target = self.tabs[tab_index]
-            .panes()
-            .into_iter()
-            .find(|(_, pane)| pane.read(cx).pane_key() == pane_key)
-            .map(|(pane_id, _)| pane_id);
         self.active_session = session_index;
         self.active_tab = tab_index;
         self.screen = WorkspaceScreen::Terminal;
-        if let Some(pane_id) = target {
-            self.focus_pane_in_tab(tab_index, pane_id, window, cx);
-        } else {
-            self.focus_active(window, cx);
-        }
+        tracing::info!(
+            target: "nexus::notifications",
+            %tag,
+            tab = %self.tabs[tab_index].id,
+            "focused the tab for a notification click"
+        );
+        self.focus_pane_in_tab(tab_index, pane_id, window, cx);
         cx.notify();
     }
 
@@ -21285,8 +21295,16 @@ pub fn focus_notification_target(tag: &str, cx: &mut gpui::App) -> bool {
     window
         .update(cx, |_, window, cx| {
             window.activate_window();
-            workspace.update(cx, |workspace, cx| {
-                workspace.focus_notification_tag(&tag, window, cx);
+            cx.activate(true);
+            // macOS activates the app asynchronously. Focusing the composer in the same event
+            // leaves it without first responder until the next click, so do the tab switch and
+            // prompt focus after activation has settled.
+            let workspace = workspace.clone();
+            let tag = tag.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.focus_notification_tag(&tag, window, cx);
+                });
             });
         })
         .is_ok()

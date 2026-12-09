@@ -103,11 +103,26 @@ fn main() -> anyhow::Result<()> {
         // when the app is resident with none.
         cx.on_system_notification_response(|response, cx| {
             cx.activate(true);
-            if !nexus_ui::focus_notification_target(response.tag.as_ref(), cx)
-                && cx.windows().is_empty()
-                && let Err(error) = open_main_window(cx, &LaunchRequest::default(), None)
-            {
-                tracing::warn!(%error, "failed to open a window for a notification click");
+            let tag = response.tag.to_string();
+            if !nexus_ui::focus_notification_target(&tag, cx) && cx.windows().is_empty() {
+                match open_main_window(cx, &LaunchRequest::default(), None) {
+                    Ok(_) => {
+                        // The new workspace is built during the open; retry on the next tick so
+                        // the click lands on the finished tab instead of the restored default.
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            cx.update(|cx| {
+                                nexus_ui::focus_notification_target(&tag, cx);
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to open a window for a notification click");
+                    }
+                }
             }
         });
         configure_native_application(cx);
