@@ -722,6 +722,10 @@ pub fn apply_shortcut_overrides(
             .map(|spec| spec.binding(effective_shortcut(overrides, spec)))
             .collect::<Vec<_>>(),
     );
+    // The clearing pass above drops every `OpenSettings` binding, including the punctuation
+    // chords that must outrank an input-scoped binding. Add them back last so they keep the
+    // highest precedence after a live shortcut change too.
+    cx.bind_keys(settings_entry_bindings());
 }
 
 /// Validate a recorded chord before it is written to the config.
@@ -839,6 +843,26 @@ pub fn dispatch_named_action(name: &str, window: &mut Window, cx: &mut App) -> b
         _ => return false,
     }
     true
+}
+
+/// The two documented settings entry points, registered at the deepest matching context.
+///
+/// `gpui-base` binds `cmd-.` to a code-action command in the bare `Input` context. Because GPUI
+/// prefers the deepest matching context (and then the most recently added binding), a
+/// workspace-only chord would be shadowed while the composer has focus. Registering the same
+/// chord under `NexusWorkspace && Input` keeps the documented settings shortcut reachable from
+/// the prompt and the overlay inputs.
+pub(crate) fn settings_entry_bindings() -> Vec<KeyBinding> {
+    let mut bindings = Vec::with_capacity(4);
+    for chord in ["cmd-,", "cmd-."] {
+        bindings.push(KeyBinding::new(chord, OpenSettings, Some("NexusWorkspace")));
+        bindings.push(KeyBinding::new(
+            chord,
+            OpenSettings,
+            Some("NexusWorkspace > Input"),
+        ));
+    }
+    bindings
 }
 
 #[allow(clippy::large_stack_arrays)]
@@ -961,7 +985,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-delete", DeleteHistoryEntry, Some("NexusOverlay")),
         KeyBinding::new("ctrl-f", ToggleCwdFilter, Some("NexusOverlay")),
         KeyBinding::new("ctrl-g", ToggleRepositoryFilter, Some("NexusOverlay")),
-        KeyBinding::new("cmd-n", NewTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-w", CloseTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, Some("NexusWorkspace")),
         KeyBinding::new("ctrl-tab", NextTab, Some("NexusWorkspace")),
@@ -982,11 +1005,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-p", TogglePinTab, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-left", MoveTabLeft, Some("NexusWorkspace")),
         KeyBinding::new("cmd-alt-right", MoveTabRight, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-,", OpenSettings, Some("NexusWorkspace")),
-        // `Cmd+.` is the macOS cancel chord and the second documented settings entry point.
-        // GPUI parses the key after the last modifier separator, so a literal punctuation key
-        // must be written as-is (`cmd-,`), never as a spelled-out name (`cmd-comma`).
-        KeyBinding::new("cmd-.", OpenSettings, Some("NexusWorkspace")),
         // Iteration 155 moves Rex's `Go to Session` onto Cmd+K. The old clear-terminal chord is
         // kept, one modifier up, instead of disappearing.
         KeyBinding::new("cmd-k", OpenSessionSwitcher, Some("NexusWorkspace")),
@@ -1239,6 +1257,46 @@ mod tests {
         let legacy = gpui::Keystroke::parse("cmd-comma").expect("named keys parse");
         assert_eq!(legacy.key, "comma");
         assert_ne!(legacy.key, ",");
+    }
+
+    /// `gpui-base` shadows `cmd-.` with an `Input`-scoped code-action binding. The settings
+    /// chord must still win when the composer (an `Input`) has focus.
+    #[test]
+    fn iteration_159_dot_settings_chord_outranks_an_input_scoped_binding() {
+        let mut bindings = vec![
+            // Simulate the extension binding registered before the workspace table.
+            KeyBinding::new("cmd-.", SplitRight, Some("Input")),
+        ];
+        bindings.extend(settings_entry_bindings());
+        let keymap = gpui::Keymap::new(bindings);
+        let context = [
+            gpui::KeyContext::parse("NexusWorkspace").expect("context"),
+            gpui::KeyContext::parse("Input").expect("context"),
+        ];
+        let (matched, pending) = keymap.bindings_for_input(
+            &[gpui::Keystroke::parse("cmd-.").expect("keystroke")],
+            &context,
+        );
+        assert!(!pending);
+        let first = matched.first().expect("cmd-. must resolve to a binding");
+        assert!(
+            first
+                .action()
+                .as_any()
+                .downcast_ref::<OpenSettings>()
+                .is_some(),
+            "the deepest context must put OpenSettings first; matched: {matched:?}"
+        );
+        // GPUI still reports the weaker `Input` binding as a second candidate; the settings
+        // action only has to run first, before that binding can stop propagation.
+        assert!(
+            matched.iter().any(|binding| binding
+                .action()
+                .as_any()
+                .downcast_ref::<SplitRight>()
+                .is_some()),
+            "the simulation must include the shadowing binding"
+        );
     }
 
     #[cfg(not(feature = "side-panel"))]

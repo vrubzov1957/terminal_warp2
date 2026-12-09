@@ -2737,7 +2737,7 @@ impl WorkspaceView {
                         },
                     );
                     tracing::info!(
-                        target: "nexus::key_trace",
+                        target: "nexus_ui::key_trace",
                         keystroke = %event.keystroke,
                         action_dispatched = event.action.is_some(),
                         state = %pane_state
@@ -11022,7 +11022,6 @@ impl WorkspaceView {
                                 &host,
                                 self.ssh_runtime_platform(host_id, cx),
                             );
-                            let platform_color = ssh_host_platform_color(platform);
                             let focus = self
                                 .ssh_host_row_focus
                                 .entry(host_id)
@@ -11120,19 +11119,7 @@ impl WorkspaceView {
                                         this.connect_new_ssh_session(host_id, window, cx);
                                     }
                                 }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(26.0))
-                                        .flex_shrink_0()
-                                        .rounded_md()
-                                        .bg(platform_color)
-                                        .text_size(px(12.0))
-                                        .text_color(Palette::foreground())
-                                        .child(ssh_host_platform_icon(platform)),
-                                )
+                                .child(ssh_host_platform_tile(platform, 26.0, 1.0))
                                 .child(
                                     div()
                                         .flex()
@@ -11679,99 +11666,97 @@ impl WorkspaceView {
                 .cloned()
                 .unwrap_or_else(|| connection_status_stage(connection_status).to_owned())
         };
+        let color = if connecting {
+            Palette::accent()
+        } else {
+            Palette::warning()
+        };
+        let title = if connecting {
+            "Restoring SSH connection"
+        } else {
+            "SSH connection closed"
+        };
+        // Bottom-right alert rather than a centered modal: it matches the reconnect toast, does
+        // not blank the whole tab, and stays visible on a direct (classic) SSH tab where the
+        // dead terminal would otherwise leave no way back.
         div()
             .id("ssh-connection-overlay")
             .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(Palette::background())
+            .right(px(18.0))
+            .bottom(px(18.0))
+            .w(px(390.0))
             .child(
                 div()
                     .id("ssh-reconnect-card")
-                    .w(px(500.0))
-                    .rounded_lg()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .p_3()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(Palette::border())
-                    .bg(Palette::surface_muted())
+                    .border_color(rgba_opacity(color, 0.38))
+                    .bg(Palette::surface_raised())
                     .shadow_lg()
-                    .p_4()
                     .cursor_pointer()
+                    .hover(|this| this.border_color(rgba_opacity(color, 0.62)))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_center()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba_opacity(color, 0.18))
+                            .when(connecting, |this| this.child(Spinner::new()))
+                            .when(!connecting, |this| {
+                                this.text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child("↻")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.0))
-                                    .rounded_full()
-                                    .bg(Palette::accent_soft())
-                                    .when(connecting, |this| this.child(Spinner::new()))
-                                    .when(!connecting, |this| {
-                                        this.text_size(px(17.0))
-                                            .text_color(Palette::accent())
-                                            .child("↻")
-                                    }),
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(title),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(Palette::foreground())
-                                            .child(if connecting {
-                                                "Restoring SSH connection"
-                                            } else {
-                                                "SSH connection closed"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_1()
-                                            .text_size(px(10.0))
-                                            .text_color(Palette::muted())
-                                            .child(host_title),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_3()
-                            .py_2()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(host_title),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .text_color(if connecting {
-                                        Palette::accent()
-                                    } else {
-                                        Palette::warning()
-                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::muted())
                                     .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::faint())
+                                    .child(if connecting {
+                                        "Keep this tab open; no command will be replayed automatically."
+                                    } else {
+                                        "Click this alert or press any key to reconnect in the same tab."
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_size(px(10.5))
-                            .text_color(Palette::faint())
-                            .child(if connecting {
-                                "Keep this tab open; no command will be replayed automatically."
-                            } else {
-                                "Press any key or click this panel to reconnect in the same tab."
-                            }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !connecting {
@@ -13949,6 +13934,7 @@ impl WorkspaceView {
             git_badge,
             running,
             force_classic,
+            blocks_available,
             connection_id,
             restored_context,
             private,
@@ -13962,6 +13948,16 @@ impl WorkspaceView {
                 pane.git_badge(),
                 pane.has_running_job(),
                 pane.force_classic_mode(),
+                // A classic SSH host was launched without the Bash integration, so switching the
+                // presentation back to Blocks would only flip a label without restoring block
+                // projection. Keep that pane in Classic and expose it as a static status.
+                !matches!(
+                    pane.pane_kind(),
+                    PaneKind::Ssh {
+                        remote_mode: nexus_domain::RemoteInteractionMode::Classic,
+                        ..
+                    }
+                ),
                 match pane.pane_kind() {
                     PaneKind::Ssh { connection_id, .. } => Some(connection_id),
                     PaneKind::LocalShell => None,
@@ -14363,7 +14359,30 @@ impl WorkspaceView {
                                     }),
                             )
                         })
-                        .when(show_blocks, |this| this.child({
+                        .when(show_blocks && !blocks_available, |this| this.child(
+                            div()
+                                .id((
+                                    "pane-mode-status",
+                                    usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(20.0 * zoom))
+                                .px_2()
+                                .rounded_md()
+                                .text_size(px(9.5 * zoom))
+                                .text_color(Palette::faint())
+                                .bg(rgba_opacity(Palette::foreground(), 0.06))
+                                .child("Classic")
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::element(|_, _| {
+                                        "Classic SSH: block mode needs Bash integration on the remote host"
+                                    })
+                                    .build(window, cx)
+                                }),
+                        ))
+                        .when(show_blocks && blocks_available, |this| this.child({
                             let pane = pane.clone();
                             div()
                                 .id((
@@ -15768,7 +15787,11 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_hosts_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hosts_manager(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let editor = self
             .ssh_form_open
             .then(|| self.render_ssh_host_editor_drawer(cx).into_any_element());
@@ -15776,6 +15799,8 @@ impl WorkspaceView {
             .relative()
             .flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(Palette::background())
@@ -15784,15 +15809,20 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .w_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_hosts_manager_hosts(cx)),
+                    .child(self.render_hosts_manager_hosts(window, cx)),
             )
             .when_some(editor, gpui::ParentElement::child)
     }
 
-    fn render_hosts_manager_hosts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hosts_manager_hosts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let query = self.hosts_manager_filter.read(cx).value().clone();
         let hosts = self
             .ssh_hosts
@@ -15804,11 +15834,16 @@ impl WorkspaceView {
         let total_count = self.ssh_hosts.len();
         let empty = hosts.is_empty();
         let notice = self.settings_notice.clone();
+        // Responsive host cards: the manager is a grid, not a single stacked list.
+        let window_width = f32::from(window.bounds().size.width);
+        let row_width = hosts_grid_card_width(window_width);
 
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(
@@ -15816,6 +15851,8 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .w_full()
+                    .min_w_0()
                     .px_5()
                     .py_3()
                     .border_b_1()
@@ -15835,7 +15872,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15860,7 +15897,11 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .bg(Palette::background())
                             .px_3()
-                            .child(Input::new(&self.hosts_manager_filter).appearance(false)),
+                            .child(
+                                Input::new(&self.hosts_manager_filter)
+                                    .appearance(false)
+                                    .text_size(px(11.5)),
+                            ),
                     )
                     .child(
                         div()
@@ -15874,7 +15915,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15897,7 +15938,7 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| {
                                 this.bg(Palette::surface_raised())
@@ -15920,7 +15961,7 @@ impl WorkspaceView {
                             .bg(Palette::accent())
                             .px_3()
                             .cursor_pointer()
-                            .text_size(px(9.5))
+                            .text_size(px(10.5))
                             .text_color(Palette::background())
                             .hover(|this| this.opacity(0.9))
                             .child("+")
@@ -15945,14 +15986,14 @@ impl WorkspaceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(13.0))
                                     .text_color(Palette::foreground())
                                     .child("Hosts"),
                             )
                             .child(
                                 div()
                                     .pb(px(1.0))
-                                    .text_size(px(9.0))
+                                    .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(if query.trim().is_empty() {
                                         format!("{total_count} saved")
@@ -15965,7 +16006,7 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .max_w(px(520.0))
-                                .text_size(px(8.5))
+                                .text_size(px(9.5))
                                 .text_color(Palette::muted())
                                 .child(ellipsize_middle(&notice, 76)),
                         )
@@ -15974,7 +16015,10 @@ impl WorkspaceView {
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .px_5()
@@ -15991,7 +16035,7 @@ impl WorkspaceView {
                                 .text_color(Palette::muted())
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(11.5))
                                         .text_color(Palette::foreground())
                                         .child(if total_count == 0 {
                                             "No saved hosts yet"
@@ -16001,7 +16045,7 @@ impl WorkspaceView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(10.5))
                                         .child(if total_count == 0 {
                                             "Create a managed host or import aliases from ~/.ssh/config."
                                         } else {
@@ -16014,8 +16058,12 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_start()
+                                .content_start()
                                 .gap_2()
+                                .w_full()
                                 .children(hosts.into_iter().enumerate().map(|(index, host)| {
                                     let host_id = host.id;
                                     let edit_host = host.clone();
@@ -16068,7 +16116,7 @@ impl WorkspaceView {
                                         .flex()
                                         .items_center()
                                         .gap_3()
-                                        .w_full()
+                                        .w(px(row_width))
                                         .min_h(px(58.0))
                                         .rounded_lg()
                                         .border_1()
@@ -16091,19 +16139,7 @@ impl WorkspaceView {
                                                 this.connect_new_ssh_session(host_id, window, cx);
                                             }
                                         }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(34.0))
-                                                .flex_shrink_0()
-                                                .rounded_lg()
-                                                .bg(platform_color)
-                                                .text_size(px(14.0))
-                                                .text_color(Palette::foreground())
-                                                .child(ssh_host_platform_icon(platform)),
-                                        )
+                                        .child(ssh_host_platform_tile(platform, 34.0, 1.0))
                                         .child(
                                             div()
                                                 .flex()
@@ -16122,7 +16158,7 @@ impl WorkspaceView {
                                                 .child(
                                                     div()
                                                         .mt(px(2.0))
-                                                        .text_size(px(9.0))
+                                                        .text_size(px(10.0))
                                                         .text_color(Palette::muted())
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
@@ -16136,7 +16172,7 @@ impl WorkspaceView {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(8.5))
+                                                .text_size(px(9.5))
                                                 .text_color(platform_color)
                                                 .child(ssh_host_platform_card_label(platform)),
                                         )
@@ -16154,7 +16190,7 @@ impl WorkspaceView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(8.5))
+                                                        .text_size(px(9.5))
                                                         .text_color(Palette::muted())
                                                         .child(status_label),
                                                 ),
@@ -16163,7 +16199,7 @@ impl WorkspaceView {
                                             this.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(8.0))
+                                                    .text_size(px(9.0))
                                                     .text_color(Palette::faint())
                                                     .child(summary),
                                             )
@@ -20372,7 +20408,9 @@ impl Render for WorkspaceView {
                         .child(ssh_connection_overlay)
                         .child(self.render_side_panel_overlay(alternate_screen_capture, cx))
                         .into_any_element(),
-                    WorkspaceScreen::Hosts => self.render_hosts_manager(cx).into_any_element(),
+                    WorkspaceScreen::Hosts => {
+                        self.render_hosts_manager(window, cx).into_any_element()
+                    }
                     WorkspaceScreen::Settings => self.render_settings(cx).into_any_element(),
                 };
                 // Vertical tabs own the full window height. The old compact top strip is gone,
@@ -22790,6 +22828,35 @@ const fn ssh_host_platform_editor_label(platform: SshHostPlatform) -> &'static s
     }
 }
 
+/// Page padding and the scrollbar gutter are not available to cards.
+const HOSTS_GRID_INSET: f32 = 64.0;
+const HOSTS_GRID_GAP: f32 = 8.0;
+const HOSTS_GRID_MIN_CARD: f32 = 240.0;
+
+/// One card on a narrow window, two once two readable cards fit, three beyond that.
+fn hosts_grid_columns(window_width: f32) -> usize {
+    if window_width >= 1400.0 {
+        3
+    } else if window_width >= 900.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Card width that leaves normal gaps and still fits in one row. The extra point absorbs a
+/// rounding error that otherwise wrapped two exact-width cards one-per-row.
+fn hosts_grid_card_width(window_width: f32) -> f32 {
+    let columns = hosts_grid_columns(window_width);
+    let columns_f = match columns {
+        1 => 1.0,
+        2 => 2.0,
+        _ => 3.0,
+    };
+    let available = (window_width - HOSTS_GRID_INSET).max(HOSTS_GRID_MIN_CARD);
+    (((available - HOSTS_GRID_GAP * (columns_f - 1.0)) / columns_f) - 1.0).max(HOSTS_GRID_MIN_CARD)
+}
+
 const fn ssh_host_platform_card_label(platform: SshHostPlatform) -> &'static str {
     if matches!(platform, SshHostPlatform::Auto) {
         "Server"
@@ -22814,20 +22881,81 @@ const fn ssh_host_platform_icon(platform: SshHostPlatform) -> &'static str {
     }
 }
 
+/// Readable accent for the platform label next to the tile. The tile itself uses a saturated
+/// Oklab gradient; this value is the brighter companion used for text on the dark chrome.
 fn ssh_host_platform_color(platform: SshHostPlatform) -> gpui::Rgba {
     match platform {
-        SshHostPlatform::Auto => Palette::accent_soft(),
-        SshHostPlatform::Linux => gpui::rgb(0x006d_6848),
-        SshHostPlatform::Ubuntu => gpui::rgb(0x00c8_4f26),
-        SshHostPlatform::Debian => gpui::rgb(0x0091_2441),
-        SshHostPlatform::Fedora => gpui::rgb(0x003f_7cac),
-        SshHostPlatform::Rhel => gpui::rgb(0x00a7_3333),
-        SshHostPlatform::Centos => gpui::rgb(0x006e_4a78),
-        SshHostPlatform::Alpine => gpui::rgb(0x0034_6683),
-        SshHostPlatform::Arch => gpui::rgb(0x002e_789c),
-        SshHostPlatform::Macos => gpui::rgb(0x005f_6a73),
-        SshHostPlatform::Windows => gpui::rgb(0x002d_6f9f),
+        SshHostPlatform::Auto => gpui::rgb(0x0094_a3b8),
+        SshHostPlatform::Linux => gpui::rgb(0x00fb_bf24),
+        SshHostPlatform::Ubuntu => gpui::rgb(0x00f9_7316),
+        SshHostPlatform::Debian => gpui::rgb(0x00f4_72b6),
+        SshHostPlatform::Fedora => gpui::rgb(0x0060_a5fa),
+        SshHostPlatform::Rhel => gpui::rgb(0x00f8_7171),
+        SshHostPlatform::Centos => gpui::rgb(0x00c0_84fc),
+        SshHostPlatform::Alpine => gpui::rgb(0x0022_d3ee),
+        SshHostPlatform::Arch => gpui::rgb(0x0067_e8f9),
+        SshHostPlatform::Macos => gpui::rgb(0x00cb_d5e1),
+        SshHostPlatform::Windows => gpui::rgb(0x0038_bdf8),
     }
+}
+
+/// Saturated gradient pair for the platform tile. Fixed values rather than theme tokens: these
+/// are identity marks and should stay vivid on every theme, like the settings section icons.
+const fn ssh_host_platform_gradient(platform: SshHostPlatform) -> (u32, u32) {
+    match platform {
+        SshHostPlatform::Auto => (0x0063_66f1, 0x0006_b6d4),
+        SshHostPlatform::Linux => (0x001f_2937, 0x00f5_9e0b),
+        SshHostPlatform::Ubuntu => (0x00e9_5420, 0x00f5_9e0b),
+        SshHostPlatform::Debian => (0x00d7_0a53, 0x00a8_55f7),
+        SshHostPlatform::Fedora => (0x000b_5fff, 0x0006_b6d4),
+        SshHostPlatform::Rhel => (0x00dc_2626, 0x00f9_7316),
+        SshHostPlatform::Centos => (0x007c_3aed, 0x00db_2777),
+        SshHostPlatform::Alpine => (0x0003_69a1, 0x0006_b6d4),
+        SshHostPlatform::Arch => (0x0002_84c7, 0x0022_d3ee),
+        SshHostPlatform::Macos => (0x000e_a5e9, 0x0063_66f1),
+        SshHostPlatform::Windows => (0x0000_78d4, 0x0006_b6d4),
+    }
+}
+
+fn ssh_host_platform_icon_data(platform: SshHostPlatform) -> &'static [u8] {
+    match platform {
+        SshHostPlatform::Auto => include_bytes!("../assets/icons/platform/server.svg"),
+        SshHostPlatform::Linux => include_bytes!("../assets/icons/platform/linux.svg"),
+        SshHostPlatform::Ubuntu => include_bytes!("../assets/icons/platform/ubuntu.svg"),
+        SshHostPlatform::Debian => include_bytes!("../assets/icons/platform/debian.svg"),
+        SshHostPlatform::Fedora => include_bytes!("../assets/icons/platform/fedora.svg"),
+        SshHostPlatform::Rhel => include_bytes!("../assets/icons/platform/rhel.svg"),
+        SshHostPlatform::Centos => include_bytes!("../assets/icons/platform/centos.svg"),
+        SshHostPlatform::Alpine => include_bytes!("../assets/icons/platform/alpine.svg"),
+        SshHostPlatform::Arch => include_bytes!("../assets/icons/platform/arch.svg"),
+        SshHostPlatform::Macos => include_bytes!("../assets/icons/platform/macos.svg"),
+        SshHostPlatform::Windows => include_bytes!("../assets/icons/platform/windows.svg"),
+    }
+}
+
+/// Vivid Oklab gradient tile with a white platform glyph, matching the settings section icons.
+fn ssh_host_platform_tile(platform: SshHostPlatform, size: f32, zoom: f32) -> impl IntoElement {
+    let (from, to) = ssh_host_platform_gradient(platform);
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size * zoom))
+        .rounded(px(size * 0.28 * zoom))
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(gpui::rgba((from << 8) | 0xff), 0.0),
+            gpui::linear_color_stop(gpui::rgba((to << 8) | 0xff), 1.0),
+        )
+        .color_space(gpui::ColorSpace::Oklab))
+        .child(
+            gpui::svg()
+                .data(ssh_host_platform_icon_data(platform))
+                .w(px(size * 0.56 * zoom))
+                .h(px(size * 0.56 * zoom))
+                .text_color(gpui::rgba(0xffff_ffff)),
+        )
 }
 
 fn sort_ssh_hosts_for_manager(hosts: &mut [SshHost]) {
@@ -23136,12 +23264,13 @@ mod tests {
         FloatingRect, SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
         closing_divider_factor, displayed_ssh_host_platform, ellipsize_end, ellipsize_middle,
         ellipsize_tab_title, floating_moved_rect, floating_resized_rect, focused_pane_tab_title,
-        format_bytes, human_bytes, inferred_ssh_host_platform, layout_batch_key, pane_header_fit,
-        parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
-        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, side_panel_visible_for_terminal_surface, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
-        tail_tab_title, vertical_tab_drop_index,
+        format_bytes, hosts_grid_card_width, hosts_grid_columns, human_bytes,
+        inferred_ssh_host_platform, layout_batch_key, pane_header_fit, parse_ssh_tags,
+        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
+        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
+        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
+        vertical_tab_drop_index,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -23911,5 +24040,38 @@ mod tests {
         let clamped = floating_resized_rect(start, 10_000.0, 10_000.0, 900.0, 600.0);
         assert_eq!(clamped.width, 800.0);
         assert_eq!(clamped.height, 500.0);
+    }
+
+    #[test]
+    fn hosts_grid_uses_one_two_and_three_columns_at_the_documented_breakpoints() {
+        assert_eq!(hosts_grid_columns(700.0), 1);
+        assert_eq!(hosts_grid_columns(899.0), 1);
+        assert_eq!(hosts_grid_columns(900.0), 2);
+        assert_eq!(hosts_grid_columns(960.0), 2);
+        assert_eq!(hosts_grid_columns(1399.0), 2);
+        assert_eq!(hosts_grid_columns(1400.0), 3);
+    }
+
+    #[test]
+    fn hosts_grid_cards_fit_one_row_without_wrapping() {
+        for width in [700.0, 960.0, 1450.0, 1920.0] {
+            let columns = hosts_grid_columns(width);
+            let columns_f = match columns {
+                1 => 1.0,
+                2 => 2.0,
+                _ => 3.0,
+            };
+            let card = hosts_grid_card_width(width);
+            let available = (width - 64.0).max(240.0);
+            let used = card * columns_f + 8.0 * (columns_f - 1.0);
+            assert!(
+                used <= available,
+                "width {width}: {columns} cards of {card} use {used} > {available}"
+            );
+            assert!(
+                card >= 240.0,
+                "width {width}: card {card} below the readable minimum"
+            );
+        }
     }
 }

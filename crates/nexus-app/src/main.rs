@@ -756,7 +756,8 @@ fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
 /// Synthesise pointer and keyboard input for the visual harness.
 ///
 /// `NEXUS_VISUAL_TEST_INPUT` is newline-separated and supports:
-/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `move:720,350`,
+/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `rclick:720,350`, `move:720,350`,
+/// `drag:720,350,860,470` (press/glide/release),
 /// `scroll:480,300,0,120` (pixel delta) and `scroll:480,300,0,1,lines` (notched wheel lines).
 /// Coordinates are GPUI window points (the self-capture image is 2x on Retina). This exercises
 /// the real hit-testing/focus/keybinding paths instead of calling action handlers directly.
@@ -843,7 +844,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 );
             }
         }
-        "move" | "click" => {
+        "move" | "click" | "rclick" | "drag" => {
             let mut parts = payload.split(',');
             let x = parts
                 .next()
@@ -856,12 +857,36 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 return;
             };
             let position = gpui::point(gpui::px(x), gpui::px(y));
+            if kind == "drag" {
+                let x2 = parts
+                    .next()
+                    .and_then(|value| value.trim().parse::<f32>().ok());
+                let y2 = parts
+                    .next()
+                    .and_then(|value| value.trim().parse::<f32>().ok());
+                let (Some(x2), Some(y2)) = (x2, y2) else {
+                    tracing::warn!(%payload, "drag needs x1,y1,x2,y2");
+                    return;
+                };
+                drag_visual_pointer(
+                    position,
+                    gpui::point(gpui::px(x2), gpui::px(y2)),
+                    window,
+                    cx,
+                );
+                return;
+            }
             window.simulate_mouse_move(position, cx);
-            if kind == "click" {
+            if kind == "click" || kind == "rclick" {
                 let modifiers = Modifiers::none();
+                let button = if kind == "rclick" {
+                    MouseButton::Right
+                } else {
+                    MouseButton::Left
+                };
                 window.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left,
+                        button,
                         position,
                         modifiers,
                         click_count: 1,
@@ -871,7 +896,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 );
                 window.dispatch_event(
                     PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
+                        button,
                         position,
                         modifiers,
                         click_count: 1,
@@ -910,6 +935,59 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
         }
         other => tracing::warn!(%other, "unknown visual-test input kind"),
     }
+}
+
+/// Press, glide and release the pointer, for drag-only affordances such as the floating pane.
+///
+/// The press/move/up sequence is split across an effect so GPUI can paint the drag payload before
+/// the interpolated moves arrive; a mouse-up in the same tick would cancel it before `on_drag_move`.
+#[cfg(feature = "visual-test-capture")]
+fn drag_visual_pointer(
+    start: gpui::Point<gpui::Pixels>,
+    end: gpui::Point<gpui::Pixels>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput};
+
+    window.simulate_mouse_move(start, cx);
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.defer(cx, move |window, cx| {
+        const STEPS: u8 = 8;
+        for step in 1..=STEPS {
+            let t = f32::from(step) / f32::from(STEPS);
+            let position = gpui::point(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        }
+        window.dispatch_event(
+            PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: end,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
 }
 
 /// Drive the shell from the visual test harness.

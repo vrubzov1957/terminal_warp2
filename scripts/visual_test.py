@@ -208,6 +208,9 @@ def seed_ssh_host(home: Path, spec: str) -> None:
     label, _, address = spec.partition("=")
     if not label or not address:
         raise SystemExit(f"invalid --seed-ssh-host {spec!r}; expected label=user@host[:port]")
+    platform = ""
+    if "#" in address:
+        address, _, platform = address.partition("#")
     user, _, host_port = address.rpartition("@")
     hostname, _, port_text = host_port.partition(":")
     port = int(port_text) if port_text else 22
@@ -248,7 +251,8 @@ def seed_ssh_host(home: Path, spec: str) -> None:
         f"port = {port}\n"
         f'username = "{user}"\n'
         "tags = []\n"
-        "favorite = false\n"
+        + (f'platform = "{platform}"\n' if platform else "")
+        + "favorite = false\n"
         'auth_mode = "auto"\n'
         'remote_mode = "enhanced"\n'
         'host_key_policy = "ask"\n'
@@ -973,8 +977,8 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, move:X,Y, "
-            "scroll:X,Y,DX,DY[,lines] (pixels by default) "
+            "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, rclick:X,Y, "
+            "move:X,Y, drag:X1,Y1,X2,Y2, scroll:X,Y,DX,DY[,lines] (pixels by default) "
             "(coordinates are GPUI window points, screenshot pixels / 2 on Retina)"
         ),
     )
@@ -1463,7 +1467,9 @@ def main() -> int:
             {
                 "input": item,
                 "scheduled_at": round(
-                    2.5 + index * (max(50, args.input_delay_ms) / 1000), 2
+                    math_seconds(max(0, args.input_startup_ms))
+                    + index * (max(50, args.input_delay_ms) / 1000),
+                    2,
                 ),
             }
             for index, item in enumerate(args.input)
