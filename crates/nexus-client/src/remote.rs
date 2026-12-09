@@ -583,6 +583,52 @@ fn ssh_command(ssh: &SshEndpoint) -> Command {
     command
 }
 
+fn output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut error = Vec::new();
+            if let Some(mut pipe) = stderr.take() {
+                let _ = pipe.read_to_end(&mut error);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "ssh command timed out after {}s: {}",
+                    timeout.as_secs(),
+                    String::from_utf8_lossy(&error).trim()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait()?;
+    let mut stdout_bytes = Vec::new();
+    if let Some(mut pipe) = stdout.take() {
+        pipe.read_to_end(&mut stdout_bytes)?;
+    }
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut pipe) = stderr.take() {
+        pipe.read_to_end(&mut stderr_bytes)?;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
 /// Ask the remote helper where its daemon socket lives. This is a single short-lived ssh command
 /// that never prints or stores credentials.
 fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
@@ -603,9 +649,16 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| RemoteError::Ssh {
-        target: ssh.destination.clone(),
-        detail: error.to_string(),
+    tunnel_debug(format!(
+        "endpoint command: {:?} {:?}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>()
+    ));
+    let output = output_with_timeout(&mut command, Duration::from_secs(15)).map_err(|error| {
+        RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: error.to_string(),
+        }
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1035,9 +1088,16 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .stdin(Stdio::from(file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| RemoteError::Ssh {
-        target: ssh.destination.clone(),
-        detail: error.to_string(),
+    tunnel_debug(format!(
+        "endpoint command: {:?} {:?}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>()
+    ));
+    let output = output_with_timeout(&mut command, Duration::from_secs(15)).map_err(|error| {
+        RemoteError::Ssh {
+            target: ssh.destination.clone(),
+            detail: error.to_string(),
+        }
     })?;
     if !output.status.success() {
         return Err(RemoteError::Ssh {
