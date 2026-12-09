@@ -259,9 +259,67 @@ fn windows_powershell_block_carries_the_command_output() {
     );
 }
 
-/// Integration off stays a working terminal: the classic fallback is still the designed path for
-/// `cmd.exe` and for an explicitly configured shell.
+/// One-line output must not swallow the next prompt.
+///
+/// The five-line test above covers multi-line bodies with an obvious cursor mismatch. A single
+/// `Write-Output` line is the reported regression: ConPTY delivers the OSC 133 markers ahead of
+/// the screen rows, and the old clamp could keep the prompt row when the cursor column happened
+/// to match the marker cell count. Repeating the command in the same pane proves the anchor stays
+/// correct after the first completion.
 #[test]
+fn windows_powershell_one_line_output_never_leaks_the_next_prompt() {
+    let io = spawn_integrated_session();
+    wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
+        matches!(
+            snapshot.shell_integration.trust,
+            IntegrationTrust::NexusVerified
+        ) && snapshot.interaction_mode == InteractionMode::NativePrompt
+    });
+
+    for round in 0..5 {
+        let token = format!("one-line-{round}");
+        let command = format!("Write-Output '{token}'");
+        io.handle
+            .submit(&command)
+            .expect("submit a one-line command through the composer path");
+        wait_for_text(&io, &token, Duration::from_mins(1));
+
+        let completed = wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
+            snapshot.blocks.iter().any(|block| {
+                block.status == BlockStatus::Completed
+                    && block.command.contains(&token)
+                    && block.plain_output().contains(&token)
+            })
+        });
+        let block = completed
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| {
+                block.status == BlockStatus::Completed
+                    && block.command.contains(&token)
+                    && block.plain_output().contains(&token)
+            })
+            .expect("the completed block for this round");
+        let output = block.plain_output();
+        assert!(
+            !output.contains("PS "),
+            "round {round}: the frozen block must not include the next prompt row: {output:?}"
+        );
+        assert!(
+            output.contains(&token),
+            "round {round}: the block must carry its one-line output; got {output:?}"
+        );
+        assert_eq!(
+            completed.interaction_mode,
+            InteractionMode::NativePrompt,
+            "round {round}: the shell must be back at its prompt"
+        );
+    }
+}
+
+/// Integration off stays a working terminal: the classic fallback is still the designed path for
+/// `cmd.exe` and for an explicitly configured shell.#[test]
 fn windows_powershell_without_integration_stays_classic_and_still_executes() {
     let config = AppConfig {
         shell: ShellConfig {

@@ -18,7 +18,7 @@ use nexus_process::install_console_termination_handler;
 #[cfg(unix)]
 use nexus_process::{exit_immediately, restore_default_dispositions};
 use nexus_ui::{
-    LaunchRequest, WorkspaceView, normalized_font_family_names,
+    LaunchRequest, OpenSettings, WorkspaceView, normalized_font_family_names,
     resolve_runtime_terminal_font_family,
 };
 use std::{borrow::Cow, sync::Arc};
@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
         AppConfig::default()
     });
     init_tracing(&config);
+    nexus_i18n::set_language(config.language);
     cli_path::spawn_install();
     install_signal_watchdog();
 
@@ -97,6 +98,18 @@ fn main() -> anyhow::Result<()> {
         register_bundled_hack(cx);
         register_terminal_fallback_pack(cx);
         nexus_ui::init(cx);
+        // A notification click must land on the finished tab, not on whatever window happens to
+        // be frontmost. GPUI delivers the response on the foreground executor; reopen a window
+        // when the app is resident with none.
+        cx.on_system_notification_response(|response, cx| {
+            cx.activate(true);
+            if !nexus_ui::focus_notification_target(response.tag.as_ref(), cx)
+                && cx.windows().is_empty()
+                && let Err(error) = open_main_window(cx, &LaunchRequest::default(), None)
+            {
+                tracing::warn!(%error, "failed to open a window for a notification click");
+            }
+        });
         configure_native_application(cx);
         // A packaged macOS app behaves like Rex: the red traffic light only closes the window,
         // the icon stays in the Dock and clicking it reopens the window attached to the same
@@ -324,13 +337,18 @@ fn configure_native_application(cx: &mut App) {
     cx.on_action(quit_nexus);
     cx.on_action(quit_and_kill_background);
     cx.set_menus(vec![Menu {
-        name: "Nexus Terminal".into(),
+        name: nexus_i18n::tr("Nexus Terminal").into(),
         disabled: false,
         items: vec![
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Quit Nexus Terminal", QuitNexus),
-            MenuItem::action("Quit & Kill Background Sessions", QuitAndKillBackground),
+            MenuItem::action(nexus_i18n::tr("Settings…"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(nexus_i18n::tr("Quit Nexus Terminal"), QuitNexus),
+            MenuItem::action(
+                nexus_i18n::tr("Quit & Kill Background Sessions"),
+                QuitAndKillBackground,
+            ),
         ],
     }]);
 }

@@ -30,6 +30,7 @@ gpui.workspace = true
 gpui-component.workspace = true
 gpui-platform.workspace = true
 nexus-domain = { path = "../nexus-domain" }
+nexus-i18n = { path = "../nexus-i18n" }
 nexus-process = { path = "../nexus-process" }
 nexus-ui = { path = "../nexus-ui" }
 nexus-ssh = { path = "../nexus-ssh" }

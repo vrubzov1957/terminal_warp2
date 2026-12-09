@@ -28,6 +28,7 @@ impl DesktopNotificationRequest {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct DesktopNotificationService {
     sender: Sender<DesktopNotificationRequest>,
 }
@@ -65,6 +66,7 @@ impl DesktopNotificationService {
         Self { sender }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn notify(&self, request: DesktopNotificationRequest) {
         match self.sender.try_send(request) {
             Ok(()) => {}

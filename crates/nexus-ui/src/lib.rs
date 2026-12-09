@@ -21,7 +21,7 @@ mod theme;
 #[cfg_attr(not(feature = "side-panel"), allow(dead_code, unused_imports))]
 mod workspace;
 
-pub use actions::{COMMANDS, CommandSpec, command_for, dispatch_named_action, init};
+pub use actions::{COMMANDS, CommandSpec, OpenSettings, command_for, dispatch_named_action, init};
 pub use font_support::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation, font_family_available,
     normalized_font_family_names, resolve_runtime_terminal_font_family,
@@ -32,4 +32,4 @@ pub use launch::LaunchRequest;
 pub use pane::{PaneView, RestoredSessionContext};
 pub use services::AppServices;
 pub use theme::apply_component_theme;
-pub use workspace::WorkspaceView;
+pub use workspace::{WorkspaceView, focus_notification_target};

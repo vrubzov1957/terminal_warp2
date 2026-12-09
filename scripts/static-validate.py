@@ -2324,6 +2324,32 @@ def executable_bits() -> None:
             fail(f"script is not executable: {path.relative_to(ROOT)}")
 
 
+def iteration_159_contracts() -> None:
+    """Iteration 159: localization, settings chords and palette cleanup."""
+    catalog = ROOT / "crates" / "nexus-i18n" / "assets" / "locales" / "ru.json"
+    if not catalog.exists():
+        fail("iteration 159: Russian catalog is missing")
+    else:
+        try:
+            data = json.loads(catalog.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            fail(f"iteration 159: Russian catalog is invalid JSON: {error}")
+            data = {}
+        if not isinstance(data, dict) or not data:
+            fail("iteration 159: Russian catalog must be a non-empty object")
+        else:
+            for key, value in data.items():
+                if not isinstance(value, str) or not value.strip():
+                    fail(f"iteration 159: empty Russian translation for {key!r}")
+    actions = (ROOT / "crates" / "nexus-ui" / "src" / "actions.rs").read_text(
+        encoding="utf-8"
+    )
+    if 'KeyBinding::new("cmd-comma"' in actions:
+        fail("iteration 159: settings binding still uses the invalid cmd-comma chord")
+    if 'KeyBinding::new("cmd-,"' not in actions:
+        fail("iteration 159: Cmd+, settings binding is missing")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2357,6 +2383,7 @@ def main() -> int:
     iteration_156_contracts()
     iteration_156a_contracts()
     iteration_156c_lifecycle_contracts()
+    iteration_159_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()

@@ -24,6 +24,7 @@ side-panel = []
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
+nexus-i18n = { path = "../nexus-i18n" }
 nexus-output-store = { path = "../nexus-output-store" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
 nexus-session = { path = "../nexus-session" }

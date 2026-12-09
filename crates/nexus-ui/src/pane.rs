@@ -1392,6 +1392,8 @@ struct TerminalCursorOverlay {
     row: u16,
     column: u16,
     color: Hsla,
+    text_color: Hsla,
+    style: nexus_domain::config::CursorStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -3304,11 +3306,39 @@ impl BackgroundCompletionAttention {
     }
 }
 
+/// The activity a tab pill shows for its panes.
+///
+/// This is a read-only projection of the pane's block lifecycle and unread completion state, so
+/// the pill and the pane header cannot disagree about whether a command is running or failed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TabActivity {
+    #[default]
+    Idle,
+    /// At least one pane has a command in flight.
+    Running,
+    /// A hidden tab finished its last command successfully; cleared when the tab is activated.
+    SucceededRecently,
+    /// A hidden tab finished its last command with a failure; cleared when activated.
+    FailedRecently,
+}
+
+/// What the pane header shows for git: a clean branch, or the change counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GitBadge {
+    /// Repository is clean: show only the branch name (or short detached hash).
+    Clean { branch: String },
+    /// Repository has staged, modified or untracked files.
+    Changes {
+        files: u32,
+        additions: u32,
+        deletions: u32,
+    },
+}
+
 /// Maximum characters of a compacted completion-notification fragment before it is
 /// ellipsized. Desktop notifications stay readable only while they carry one informative
 /// line, mirroring how Warp previews the tail of finished command output.
 const NOTIFICATION_PREVIEW_LIMIT: usize = 120;
-
 fn compact_notification_preview(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= NOTIFICATION_PREVIEW_LIMIT {
@@ -5055,6 +5085,9 @@ pub struct PaneView {
     target_open_generation: u64,
     last_git_cwd: Option<PathBuf>,
     last_git_refresh_at: Option<Instant>,
+    /// Signature of `.git/HEAD` and the current ref, polled every two seconds so a `git checkout`
+    /// in the pane (or in another terminal) updates the header without waiting for a block.
+    git_watch_signature: Option<String>,
     git_request_pending: bool,
     git_review_open: bool,
     git_review_loading: bool,
@@ -5102,6 +5135,10 @@ pub struct PaneView {
     pending_block_footer_reveal_passes: u8,
     hovered_timeline_block: Option<BlockId>,
     hovered_scroll_to_bottom_block: Option<BlockId>,
+    /// Window-space bounds of the pane content, recorded by a prepaint canvas. The block menu
+    /// receives window coordinates from `MouseDownEvent`; converting them to this element's
+    /// local space is what keeps the menu next to the pointer inside a split.
+    content_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     background_completion_attention: BackgroundCompletionAttention,
     timeline_selection: Option<TimelineSelection>,
     timeline_selection_transcript: Option<Arc<TimelineTranscript>>,
@@ -5872,6 +5909,7 @@ impl PaneView {
             target_open_generation: 0,
             last_git_cwd: None,
             last_git_refresh_at: None,
+            git_watch_signature: None,
             git_request_pending: false,
             git_review_open: false,
             git_review_loading: false,
@@ -5928,6 +5966,7 @@ impl PaneView {
             pending_block_footer_reveal_passes: 0,
             hovered_timeline_block: None,
             hovered_scroll_to_bottom_block: None,
+            content_bounds: Rc::new(Cell::new(None)),
             background_completion_attention,
             timeline_selection: None,
             timeline_selection_transcript: None,
@@ -6168,6 +6207,33 @@ impl PaneView {
             });
             view.tasks.push(timeout_task);
         }
+        // Branch changes from the shell do not produce a block boundary, so poll a cheap
+        // `.git/HEAD` + ref signature and refresh only when it changes. This runs off the paint
+        // path and is skipped for inactive panes and when git integration is disabled.
+        let git_watch = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let keep_running = this
+                    .update_in(cx, |this, window, cx| {
+                        if !this.tab_active || !this.config.ergonomics.git.enabled {
+                            return true;
+                        }
+                        let cwd = this.effective_cwd().to_path_buf();
+                        let signature = git_watch_signature(&cwd);
+                        if signature != this.git_watch_signature {
+                            this.git_watch_signature = signature;
+                            this.last_git_refresh_at = None;
+                            this.request_git_refresh(window, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+        view.tasks.push(git_watch);
         view.prefetch_shell_history(window, cx);
         view
     }
@@ -6857,7 +6923,24 @@ impl PaneView {
                         new_last_block_state,
                         &this.snapshot.blocks,
                     ) {
-                        this.services.desktop_notifications.notify(notification);
+                        // macOS uses UNUserNotificationCenter through GPUI so the click is
+                        // attributed to Nexus and carries a tag back to the finished pane.
+                        // Other platforms keep the existing native notifier.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tag =
+                                format!("nexus-completion:{}:{}", this.session_id, this.pane_key());
+                            cx.show_system_notification(gpui::SystemNotification {
+                                tag: tag.into(),
+                                title: notification.title.into(),
+                                body: notification.body.into(),
+                                actions: Vec::new(),
+                            });
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            this.services.desktop_notifications.notify(notification);
+                        }
                     }
                     this.background_completion_attention
                         .observe(this.tab_active, new_last_block_state);
@@ -7734,6 +7817,31 @@ impl PaneView {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
     }
 
+    /// Whether this pane is in private (incognito) mode. The header renders a `P` badge for it.
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.history_incognito
+    }
+
+    /// Project the pane's lifecycle into the single value a tab pill renders.
+    #[must_use]
+    pub fn tab_activity(&self) -> TabActivity {
+        if self.has_running_job() {
+            return TabActivity::Running;
+        }
+        match self.background_completion_attention {
+            BackgroundCompletionAttention::Unread { failed: true, .. } => {
+                TabActivity::FailedRecently
+            }
+            BackgroundCompletionAttention::Unread { failed: false, .. } => {
+                TabActivity::SucceededRecently
+            }
+            BackgroundCompletionAttention::Idle
+            | BackgroundCompletionAttention::Running(_)
+            | BackgroundCompletionAttention::Acknowledged(_) => TabActivity::Idle,
+        }
+    }
+
     /// Mascot activity represents a real command, not the lifetime of an SSH client.
     /// Classic SSH has no trustworthy block lifecycle, while Enhanced SSH does.
     #[must_use]
@@ -8230,12 +8338,11 @@ impl PaneView {
         cx.notify();
     }
 
-    /// Compact Git summary for the pane header: changed files, additions, deletions.
+    /// Header badge contract: clean repositories show the branch, dirty ones show the counts,
+    /// and a missing repository or detached head without a readable branch hides the badge.
     #[must_use]
-    pub fn git_changes_summary(&self) -> Option<(u32, u32, u32)> {
-        let git = &self.controller.git_context;
-        git.branch.as_deref()?;
-        Some((git.changed_files, git.added_lines, git.deleted_lines))
+    pub fn git_badge(&self) -> Option<GitBadge> {
+        git_badge_for(&self.controller.git_context)
     }
 
     #[must_use]
@@ -10684,11 +10791,11 @@ impl PaneView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0000_0099))
+            .bg(rgba_opacity_local(Palette::background(), 0.55))
             .child(
                 div()
                     .w(px(460.0))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
@@ -15118,7 +15225,9 @@ impl PaneView {
             Some(TerminalCursorOverlay {
                 row: frame.cursor.row,
                 column: frame.cursor.column,
-                color: Palette::terminal_foreground().into(),
+                color: Palette::terminal_cursor().into(),
+                text_color: Palette::terminal_cursor_text().into(),
+                style: self.config.terminal.cursor_style,
             })
         } else {
             None
@@ -16211,6 +16320,19 @@ impl PaneView {
         Some((key, target, context))
     }
 
+    /// The block whose footer the tail affordance should reach, when it is below the viewport.
+    ///
+    /// Prefer the running block; otherwise the newest completed block. Visibility does not
+    /// depend on the pointer, so the control cannot blink out while it is being clicked.
+    fn timeline_tail_affordance_block(&self) -> Option<BlockId> {
+        let block_id = self
+            .snapshot
+            .active_block
+            .or_else(|| self.snapshot.blocks.last().map(|block| block.id))?;
+        self.timeline_block_needs_scroll_to_bottom(block_id)
+            .then_some(block_id)
+    }
+
     fn timeline_block_needs_scroll_to_bottom(&self, block_id: BlockId) -> bool {
         let model = self.timeline_virtual_model.borrow();
         let Some(footer_index) = model.footer_index_for_block(block_id) else {
@@ -16676,10 +16798,11 @@ impl PaneView {
             // owns on a later frame.
             self.hovered_scroll_to_bottom_block = None;
         }
-        let scroll_block_to_bottom = self.hovered_scroll_to_bottom_block.or_else(|| {
-            self.hovered_timeline_block
-                .filter(|block_id| self.timeline_block_needs_scroll_to_bottom(*block_id))
-        });
+        // Stable tail affordance: visible whenever the end of the active (or last) block is below
+        // the viewport, independent of pointer hover. The old hover-owned visibility lost the
+        // control on Windows when an absolute child swallowed the parent's hover event, which is
+        // why two of three clicks did nothing and the button blinked.
+        let scroll_block_to_bottom = self.timeline_tail_affordance_block();
 
         div()
             .key_context(pane_context)
@@ -16927,13 +17050,6 @@ impl PaneView {
                                 .cursor_pointer()
                                 .hover(|this| this.bg(Palette::surface_muted()))
                                 .child("↓")
-                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    let next = hovered.then_some(block_id);
-                                    if this.hovered_scroll_to_bottom_block != next {
-                                        this.hovered_scroll_to_bottom_block = next;
-                                        cx.notify();
-                                    }
-                                }))
                                 .on_mouse_move(cx.listener(|_, _, _, cx| {
                                     // The floating control owns pointer motion while hovered. If
                                     // this bubbles into the timeline, hit-testing sees whichever
@@ -16962,6 +17078,15 @@ impl PaneView {
                     }),
             )
             .when_some(footer, gpui::ParentElement::child)
+            .child({
+                let bounds_sink = Rc::clone(&self.content_bounds);
+                canvas(
+                    move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .when(self.open_block_menu.is_some(), |this| {
                 // Deferred paint keeps pane-local menus above the absolute right panel.
                 this.child(
@@ -17323,10 +17448,7 @@ impl PaneView {
         let command = block.command.clone();
         let exit_failed = block_exit_failed(block.status, block.exit_code);
         let status_color = match block.status {
-            BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => {
-                Palette::success()
-            }
-            BlockStatus::Completed => Palette::danger(),
+            BlockStatus::Completed => completed_exit_color(block.exit_code),
             BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
                 Palette::accent()
             }
@@ -17412,16 +17534,26 @@ impl PaneView {
             .border_color(if focused || range_selected {
                 Palette::accent()
             } else if exit_failed {
-                Palette::danger()
+                Palette::danger_border()
             } else {
                 Palette::border()
             })
             .bg(if focused || range_selected {
                 Palette::block_tint()
             } else if exit_failed {
-                Palette::danger_soft()
+                Palette::danger_surface()
             } else {
                 Palette::surface_muted()
+            })
+            .when(!focused && !range_selected, |this| {
+                // A barely visible lift, not an animated state: the pointer already drives a
+                // repaint for the tail affordance, so this adds no extra layout or timer.
+                let hover_fill = if exit_failed {
+                    rgba_opacity_local(Palette::danger(), 0.10)
+                } else {
+                    rgba_opacity_local(Palette::foreground(), 0.02)
+                };
+                this.hover(move |this| this.bg(hover_fill))
             })
             .when(
                 block.flags.used_alternate_screen
@@ -18014,23 +18146,30 @@ impl PaneView {
         let selectable = !block.is_running() && !self.styled_blocks.contains(&id);
         let command_for_rerun = block.command.clone();
         let viewport = window.viewport_size();
+        let bounds = self.content_bounds.get().unwrap_or_else(|| gpui::Bounds {
+            origin: Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size: gpui::size(viewport.width, viewport.height),
+        });
         let menu_width = px(220.0);
         let margin = px(8.0);
-        let top_bar_height = px(42.0);
         // MouseDownEvent coordinates are window-relative while this absolute overlay is
         // pane-relative. Convert once, then independently choose the horizontal and vertical
-        // side with enough space. This keeps the menu adjacent to the click and prevents a
-        // long menu from extending below a small display.
-        let pane_width = pixels_max(menu_width + px(16.0), viewport.width);
-        let pane_height = pixels_max(margin, viewport.height - top_bar_height);
+        // side with enough space. This keeps the menu adjacent to the click in a split and
+        // prevents a long menu from extending below a small pane.
+        let anchor = menu.anchor - bounds.origin;
+        let pane_width = pixels_max(menu_width + px(16.0), bounds.size.width);
+        let pane_height = pixels_max(margin, bounds.size.height);
         let output_target = menu.output_target.clone();
         let target_item_count = if output_target.is_some() { 2 } else { 0 };
         let item_count = 7usize + target_item_count;
         let estimated_menu_height = px(item_count as f32 * 34.0 + 8.0);
         let available_menu_height = pixels_max(px(120.0), pane_height - px(16.0));
         let menu_height = pixels_min(estimated_menu_height, available_menu_height);
-        let anchor_x = menu.anchor.x;
-        let anchor_y = menu.anchor.y - top_bar_height;
+        let anchor_x = anchor.x;
+        let anchor_y = anchor.y;
         let right_x = anchor_x + margin;
         let left_x = anchor_x - menu_width - margin;
         let requested_x = if right_x + menu_width <= pane_width - margin {
@@ -19324,10 +19463,11 @@ impl PaneView {
                                         .text_size(px(self.config.effective_terminal_font_size()))
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
-                                        .when(session_starting, |this| {
-                                            this.child("Type while shell starts")
-                                        })
-                                        .when(!session_starting, |_| div()),
+                                        .child(if session_starting {
+                                            "Type while shell starts"
+                                        } else {
+                                            nexus_i18n::tr("Type a command")
+                                        }),
                                 )
                             })
                             .when_some(inline_ghost.clone(), |this, suffix| {
@@ -23677,10 +23817,19 @@ fn paint_terminal_scene_chunk_at_bounds(
             {
                 let row_top = scene_bounds.origin.y + line_height * f32::from(cursor.row);
                 let left = scene_bounds.origin.x + chunk.cell_width * f32::from(cursor.column);
-                window.paint_quad(fill(
-                    bounds(point(left, row_top), size(chunk.cell_width, line_height)),
-                    cursor.color,
-                ));
+                let cursor_bounds = match cursor.style {
+                    nexus_domain::config::CursorStyle::Block => {
+                        bounds(point(left, row_top), size(chunk.cell_width, line_height))
+                    }
+                    nexus_domain::config::CursorStyle::Beam => {
+                        bounds(point(left, row_top), size(px(1.5), line_height))
+                    }
+                    nexus_domain::config::CursorStyle::Underline => bounds(
+                        point(left, row_top + line_height - px(2.0)),
+                        size(chunk.cell_width, px(2.0)),
+                    ),
+                };
+                window.paint_quad(fill(cursor_bounds, cursor.color));
             }
 
             for row_index in first_row..last_row {
@@ -23703,6 +23852,17 @@ fn paint_terminal_scene_chunk_at_bounds(
                     else {
                         continue;
                     };
+                    // A block cursor inverts the glyph under it so the character stays readable
+                    // on the theme cursor fill. Beam/underline leave the glyph untouched.
+                    let color = if cursor.is_some_and(|cursor| {
+                        matches!(cursor.style, nexus_domain::config::CursorStyle::Block)
+                            && usize::from(cursor.row) == row_index
+                            && usize::from(cursor.column) == usize::from(cell.column)
+                    }) {
+                        cursor.map_or(*color, |cursor| cursor.text_color)
+                    } else {
+                        *color
+                    };
                     let glyph_x = scene_bounds.origin.x + chunk.cell_width * f32::from(cell.column);
                     let baseline = row_top
                         + (line_height - glyph_template.ascent - glyph_template.descent) / 2.0
@@ -23722,7 +23882,7 @@ fn paint_terminal_scene_chunk_at_bounds(
                                 glyph.font_id,
                                 glyph.glyph_id,
                                 font_size,
-                                *color,
+                                color,
                             )
                         };
                         if let Err(error) = result {
@@ -24366,7 +24526,7 @@ fn virtual_block_surface_color(
     if state.selected_block_ids.contains(&block.id) || state.focused_block == Some(block.id) {
         Palette::block_tint()
     } else if block_exit_failed(block.status, block.exit_code) {
-        Palette::danger_soft()
+        Palette::danger_surface()
     } else {
         Palette::background()
     }
@@ -24374,14 +24534,23 @@ fn virtual_block_surface_color(
 
 fn virtual_block_status_color(block: &BlockRecord) -> gpui::Rgba {
     match block.status {
-        BlockStatus::Completed if block.exit_code.unwrap_or_default() == 0 => Palette::success(),
-        BlockStatus::Completed => Palette::danger(),
+        BlockStatus::Completed => completed_exit_color(block.exit_code),
         BlockStatus::Running | BlockStatus::RunningUnconfirmed | BlockStatus::Submitted => {
             Palette::accent()
         }
         BlockStatus::Cancelled | BlockStatus::Interrupted | BlockStatus::FailedToSubmit => {
             Palette::warning()
         }
+    }
+}
+
+/// Colour of a completed block. A known zero is success, a known non-zero is failure, and an
+/// unknown code (classic/third-party integration) is neutral rather than a false success.
+fn completed_exit_color(exit_code: Option<i32>) -> gpui::Rgba {
+    match exit_code {
+        Some(0) => Palette::success(),
+        Some(_) => Palette::danger(),
+        None => Palette::muted(),
     }
 }
 
@@ -29143,6 +29312,77 @@ fn byte_offset_to_input_position(text: &str, offset: usize) -> Position {
     Position::new(line, column)
 }
 
+/// Short branch label for the header: detached hashes stay short, long branch names ellipsize.
+fn git_badge_for(git: &GitContext) -> Option<GitBadge> {
+    if !git.is_repository() {
+        return None;
+    }
+    let branch = git.display_branch()?;
+    if git.is_clean() {
+        Some(GitBadge::Clean {
+            branch: compact_git_branch(branch),
+        })
+    } else {
+        Some(GitBadge::Changes {
+            files: git.changed_files,
+            additions: git.added_lines,
+            deletions: git.deleted_lines,
+        })
+    }
+}
+
+fn compact_git_branch(branch: &str) -> String {
+    let trimmed = branch.trim();
+    if trimmed.len() > 28 {
+        let mut short: String = trimmed.chars().take(27).collect();
+        short.push('…');
+        short
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Cheap live signature for git: the repository root, `.git/HEAD` and the current ref content.
+///
+/// The pane polls this every two seconds and only asks the git service for a full refresh when
+/// the signature changes. It deliberately does not run `git`, so a `checkout` costs one small file
+/// read per tick instead of a process spawn.
+fn git_watch_signature(cwd: &Path) -> Option<String> {
+    let mut directory = Some(cwd);
+    let mut root = None;
+    while let Some(current) = directory {
+        if current.join(".git").exists() {
+            root = Some(current.to_path_buf());
+            break;
+        }
+        directory = current.parent();
+    }
+    let root = root?;
+    let git_dir = root.join(".git");
+    // Worktrees and submodules use a `.git` file that points at the real directory.
+    let git_dir = if git_dir.is_file() {
+        let pointer = fs::read_to_string(&git_dir).ok()?;
+        let target = pointer.trim().strip_prefix("gitdir: ")?;
+        let target = Path::new(target);
+        if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            root.join(target)
+        }
+    } else {
+        git_dir
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let mut signature = format!("{}|{}", root.display(), head.trim());
+    if let Some(reference) = head.trim().strip_prefix("ref: ")
+        && let Ok(value) = fs::read_to_string(git_dir.join(reference.trim()))
+    {
+        signature.push('|');
+        signature.push_str(value.trim());
+    }
+    Some(signature)
+}
+
 fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
     if !git.is_repository() {
         return "—".to_owned();
@@ -29490,6 +29730,7 @@ mod tests {
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
+    use crate::theme::Palette;
     use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
     use gpui::{
         Bounds, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton, bounds,
@@ -32377,6 +32618,13 @@ mod tests {
     }
 
     #[test]
+    fn unknown_exit_code_is_neutral_not_success() {
+        assert_eq!(super::completed_exit_color(Some(0)), Palette::success());
+        assert_eq!(super::completed_exit_color(Some(7)), Palette::danger());
+        assert_eq!(super::completed_exit_color(None), Palette::muted());
+    }
+
+    #[test]
     fn arrow_key_aliases_cover_gpui_platform_spellings() {
         assert!(super::is_up_key("up"));
         assert!(super::is_up_key("arrow_up"));
@@ -33819,6 +34067,67 @@ mod tests {
                 deletions: 4,
             })
         );
+    }
+
+    #[test]
+    fn iteration_159_git_badge_hides_no_repo_and_shows_branch_when_clean() {
+        assert_eq!(super::git_badge_for(&GitContext::default()), None);
+        let clean = GitContext {
+            repository_root: Some(PathBuf::from("/tmp/repo")),
+            branch: Some("main".to_owned()),
+            ..GitContext::default()
+        };
+        assert_eq!(
+            super::git_badge_for(&clean),
+            Some(super::GitBadge::Clean {
+                branch: "main".to_owned()
+            })
+        );
+        let dirty = GitContext {
+            changed_files: 2,
+            added_lines: 5,
+            deleted_lines: 1,
+            modified: 1,
+            ..clean.clone()
+        };
+        assert_eq!(
+            super::git_badge_for(&dirty),
+            Some(super::GitBadge::Changes {
+                files: 2,
+                additions: 5,
+                deletions: 1
+            })
+        );
+        let detached = GitContext {
+            branch: None,
+            detached_head: Some("abcdef1234567890".to_owned()),
+            ..clean
+        };
+        assert_eq!(
+            super::git_badge_for(&detached),
+            Some(super::GitBadge::Clean {
+                branch: "abcdef1234567890".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn iteration_159_git_watch_signature_tracks_head_and_ref() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let git = directory.path().join(".git");
+        std::fs::create_dir_all(git.join("refs/heads")).expect("refs");
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(git.join("refs/heads/main"), "aaa\n").expect("ref");
+        let first = super::git_watch_signature(directory.path()).expect("signature");
+        assert!(first.contains("refs/heads/main"));
+        std::fs::write(git.join("refs/heads/main"), "bbb\n").expect("ref");
+        let second = super::git_watch_signature(directory.path()).expect("signature");
+        assert_ne!(first, second);
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").expect("HEAD");
+        let third = super::git_watch_signature(directory.path()).expect("signature");
+        assert_ne!(second, third);
+        std::fs::remove_dir_all(&git).expect("remove git");
+        assert_eq!(super::git_watch_signature(directory.path()), None);
     }
 
     #[test]

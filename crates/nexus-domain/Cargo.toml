@@ -14,6 +14,7 @@ vt-ghostty = []
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+nexus-i18n = { path = "../nexus-i18n" }
 uuid.workspace = true
 time.workspace = true
 directories.workspace = true

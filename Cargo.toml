@@ -2,6 +2,7 @@
 members = [
   "crates/nexus-app",
   "crates/nexus-domain",
+  "crates/nexus-i18n",
   "crates/nexus-process",
   "crates/nexus-session",
   "crates/nexus-ssh",

@@ -43,6 +43,19 @@ impl Palette {
         from_rgb(active_theme().terminal_foreground)
     }
 
+    /// Theme cursor color for the terminal grid. Beam/Block/Underline all use this token so the
+    /// caret follows the active theme instead of the plain foreground.
+    #[must_use]
+    pub fn terminal_cursor() -> Rgba {
+        from_rgb(active_theme().terminal_cursor)
+    }
+
+    /// Text color drawn on top of a block cursor.
+    #[must_use]
+    pub fn terminal_cursor_text() -> Rgba {
+        from_rgb(active_theme().terminal_cursor_text)
+    }
+
     #[must_use]
     pub fn muted() -> Rgba {
         from_rgb(active_theme().ui.muted)
@@ -112,6 +125,26 @@ impl Palette {
     #[must_use]
     pub fn danger_soft() -> Rgba {
         from_rgb(active_theme().ui.danger_soft)
+    }
+
+    /// Low-alpha failure wash for a block card.
+    ///
+    /// `danger_soft` is a theme-provided solid (Horizon's is `#4a2330`) and reads as a flat red
+    /// fill. The block needs the theme's `danger` hue at a low alpha over the block surface, so
+    /// text contrast stays the same across all bundled themes.
+    #[must_use]
+    pub fn danger_surface() -> Rgba {
+        let mut color = Self::danger();
+        color.a *= 0.07;
+        color
+    }
+
+    /// Failure border at a strength that is visible but not louder than the text.
+    #[must_use]
+    pub fn danger_border() -> Rgba {
+        let mut color = Self::danger();
+        color.a *= 0.45;
+        color
     }
 
     #[must_use]
@@ -208,4 +241,60 @@ pub fn terminal_color(value: nexus_domain::TerminalColor) -> Rgba {
 
 fn from_rgb(value: RgbColor) -> Rgba {
     domain_color(value)
+}
+
+/// One type scale for the application chrome.
+///
+/// The root font size, the GPUI rem size (which drives `text_sm`/`text_xs` inside
+/// gpui-component, including tooltips) and the explicit chrome sizes all derive from the
+/// effective UI font size, so the `ui_font_size` and `zoom` settings move every surface
+/// together instead of leaving literals behind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextScale {
+    base: f32,
+}
+
+impl TextScale {
+    #[must_use]
+    pub fn from_ui_font_size(size: f32) -> Self {
+        Self {
+            base: size.clamp(6.0, 72.0),
+        }
+    }
+
+    /// Base size used by the workspace root and settings body text.
+    #[must_use]
+    pub fn body(self) -> f32 {
+        self.base
+    }
+
+    /// GPUI rem size. `text_sm()` (tooltips, component inputs) resolves to 0.875 × this.
+    #[must_use]
+    pub fn rem(self) -> f32 {
+        self.base * 1.1
+    }
+
+    /// Tab labels are one step larger than body text, matching Rex.
+    #[must_use]
+    pub fn tab(self) -> f32 {
+        self.base * 1.1
+    }
+
+    /// Pane header title, slightly smaller than the tab strip.
+    #[must_use]
+    pub fn pane_header(self) -> f32 {
+        self.base * 0.95
+    }
+
+    /// Settings section title.
+    #[must_use]
+    pub fn settings_title(self) -> f32 {
+        self.base * 1.7
+    }
+
+    /// Settings row label and description.
+    #[must_use]
+    pub fn settings(self) -> f32 {
+        self.base
+    }
 }

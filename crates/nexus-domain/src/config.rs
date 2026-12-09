@@ -22,6 +22,8 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Interface language. English is the source language; a missing catalog falls back to it.
+    pub language: nexus_i18n::Language,
     pub shell: ShellConfig,
     pub terminal: TerminalConfig,
     pub appearance: AppearanceConfig,
@@ -39,6 +41,9 @@ pub struct AppConfig {
     pub ssh: SshConfig,
     pub updates: UpdateConfig,
     pub logging: LoggingConfig,
+    /// User-recorded shortcut overrides: stable action id -> canonical chord
+    /// (`ctrl-alt-cmd-shift-key`). Empty means "use the built-in defaults".
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

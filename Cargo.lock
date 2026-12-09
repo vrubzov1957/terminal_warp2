@@ -4245,6 +4245,7 @@ dependencies = [
  "gpui-pre-platform",
  "nexus-client",
  "nexus-domain",
+ "nexus-i18n",
  "nexus-logging",
  "nexus-output-store",
  "nexus-platform-memory",
@@ -4348,6 +4349,7 @@ dependencies = [
  "bitflags 2.13.2",
  "directories",
  "indexmap",
+ "nexus-i18n",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -4412,6 +4414,14 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "nexus-i18n"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4700,6 +4710,7 @@ dependencies = [
  "nexus-ergonomics",
  "nexus-git-review",
  "nexus-history",
+ "nexus-i18n",
  "nexus-intelligence",
  "nexus-ipc",
  "nexus-local-intent",
