@@ -43,6 +43,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | `crates/nexus-cactus-runtime/src/lib.rs` | Bundled model/runtime roots | Check `Resources/...` next to the executable | Code review/build |
 | `.github/workflows/release.yml` | Release artifacts | Helper job plus macOS/Windows/Linux package jobs | YAML review; real jobs pending |
 | `scripts/visual_test.py` | Desktop visual harness | Add a Windows Popen/capture path and isolated data dirs; keep macOS PTY/CoreGraphics path unchanged | macOS smoke run; Windows launch/screenshots |
+| `crates/nexus-app/Cargo.toml`, `crates/nexus-daemon/Cargo.toml` | Windows dependency graph | Keep `signal-hook` in `target.'cfg(unix)'.dependencies` (its use is Unix-only) | Windows build no longer compiles the C extension |
 | `crates/nexus-domain/src/paths.rs` | App directories | `NEXUS_DATA_DIR`/`NEXUS_CONFIG_DIR`/`NEXUS_CACHE_DIR` overrides shared by GUI, daemon, CLI and stores | Unit/build; Windows isolation |
 | `scripts/static-validate.py` | Repository contracts | Add `packaging_contracts()` | Static validation passes |
 | `Justfile`, `Makefile`, `README.md` | Developer entry points/docs | Add `package-linux`, document all package commands | `just --list`, static validation |
@@ -97,6 +98,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | Windows `cargo test --workspace` | failed (compile) | `nexus-client` called macOS-only `launch_daemon` and Unix-only `nexus_process::current_uid`; both fixed with non-macOS/`not(unix)` fallbacks |
 | 2026-12-09 | Windows `cargo test --workspace` (second run) | failed (environment) | `cl.exe` compiled `signal-hook` without `INCLUDE`/`LIB`; the SSH shell did not source `VsDevCmd.bat`. Re-running through the MSVC developer environment |
 | 2026-12-09 | `just package-macos` | passed | release build; `verify-package.py macos` 15 checks; archive rewritten |
+| 2026-12-09 | Windows `scripts/cargo-nexus.sh build -p clap_derive -p paste` via `VsDevCmd.bat` + explicit linker | passed | Git Bash's `/usr/bin/link.exe` was shadowing MSVC `link.exe`; `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` fixed proc-macro linking |
+| 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-app -p nexus-daemon` | passed | target-specific `signal-hook` still compiles on macOS |
 | 2026-12-09 | `NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-vis-smoke --wait 4 --command 'echo harness-ok'` | passed | macOS PTY path unchanged: 11 app captures and `initial.png` |
 | 2026-12-09 | `cargo metadata --offline --config 'resolver.lockfile-path="Cargo.lock"'` | passed | refreshed the tracked root lockfile for the `nexus-skills → nexus-domain` edge |
 | 2026-12-09 | `python3 scripts/static-validate.py` | passed | 85,497 files; packaging and lockfile contracts satisfied |
@@ -109,6 +112,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 - 2026-12-09 — Audited the macOS bundle and zip; found and fixed the portable helper/Resources lookup gaps; added the shared helper staging and verifier; added Windows daemon/CLI/helper and Linux packaging; added release jobs and static contracts.
 - 2026-12-09 — The first real Windows `cargo test --workspace` exposed two cross-platform compile errors: the client required macOS `launch_daemon` and Unix `current_uid`. Added a direct-spawn fallback for non-macOS and a PID-based owner token for non-Unix hosts.
 - 2026-12-09 — Windows known-folder resolution ignores `HOME`, so the harness could not isolate data. Added `nexus_domain::paths` overrides (`NEXUS_DATA_DIR`, `NEXUS_CONFIG_DIR`, `NEXUS_CACHE_DIR`) and routed `AppConfig`, activity, output, history, SSH, project-workspace, skills and MCP stores through them.
+- 2026-12-09 — Windows builds must run inside a Visual Studio developer environment. Git Bash prepends `/usr/bin`, whose GNU `link.exe` shadows the MSVC linker, and cc-rs needs `INCLUDE`/`LIB`; the test wrapper calls `VsDevCmd.bat` and pins `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`.
+- 2026-12-09 — `signal-hook` is used only by `#[cfg(unix)]` watchdog code but was an unconditional dependency of the GUI and daemon, forcing a native C build on Windows. Moved it to `target.'cfg(unix)'.dependencies` in both crates.
 - 2026-12-09 — Gave `visual_test.py` a Windows launch path (Popen with piped stdout, `taskkill` cleanup, no native window probe, app-render captures as evidence) while keeping the macOS PTY/CoreGraphics path unchanged. Next: push the branch, re-run tests/build/package/harness on Windows, rebuild the macOS bundle, write the 156E report, then merge.
 
 ## 10. Remaining work

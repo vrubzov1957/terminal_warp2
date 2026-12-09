@@ -49,11 +49,18 @@ pub fn run(context: &Context) -> Result<i32> {
                 .filter(|value| !value.is_empty())
         });
 
+    // A peer principal is identified by uid on Unix. Windows has no uid for the daemon socket;
+    // report null instead of failing to compile or inventing a numeric id.
+    #[cfg(unix)]
+    let uid = nexus_process::current_uid();
+    #[cfg(not(unix))]
+    let uid = None::<u32>;
+
     if context.json {
         context.write_json(&json!({
             "principal": {
                 "kind": "peer",
-                "uid": nexus_process::current_uid(),
+                "uid": uid,
             },
             "endpoint": context.endpoint,
             "daemon_running": status.is_some(),
