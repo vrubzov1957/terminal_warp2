@@ -46,6 +46,95 @@ enum Command {
     Status,
     /// Show the server and the pane/session/tab this shell belongs to.
     Whoami,
+    /// Create a session with one tab and one pane.
+    New {
+        /// Human label for the session.
+        label: Option<String>,
+        /// Title for the first tab.
+        #[arg(long, value_name = "TITLE")]
+        window: Option<String>,
+        /// Working directory for the first pane.
+        #[arg(short = 'c', long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Environment entry. `NAME=VALUE` sets it; a bare `NAME` copies it.
+        #[arg(long = "env", value_name = "NAME[=VALUE]")]
+        environment: Vec<String>,
+        /// Shell executable for this pane (defaults to the configured shell).
+        #[arg(long, value_name = "SHELL")]
+        shell: Option<String>,
+        /// Keep the shell open after a `-- COMMAND` exits.
+        #[arg(long)]
+        keep_open: bool,
+        /// Command to run in the first pane.
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Run a command in a new tab (or split next to a target).
+    Run {
+        /// Open the command in a split instead of a new tab.
+        #[arg(long, value_enum, value_name = "DIRECTION")]
+        split: Option<commands::layout::SplitDirection>,
+        /// New split share in percent (5-95).
+        #[arg(long, value_name = "PERCENT")]
+        ratio: Option<f32>,
+        /// Move the GUI's focus to the new pane.
+        #[arg(long)]
+        focus: bool,
+        /// Keep the shell open after the command exits.
+        #[arg(long)]
+        keep_open: bool,
+        /// Wait for the command and exit with its code.
+        #[arg(long)]
+        wait: bool,
+        /// Working directory for the new pane.
+        #[arg(short = 'c', long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Environment entry. `NAME=VALUE` sets it; a bare `NAME` copies it.
+        #[arg(long = "env", value_name = "NAME[=VALUE]")]
+        environment: Vec<String>,
+        /// Shell executable for this pane.
+        #[arg(long, value_name = "SHELL")]
+        shell: Option<String>,
+        #[command(flatten)]
+        selectors: Selectors,
+        /// Command to run.
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Split a pane and run a shell or command in the new leaf.
+    Split {
+        /// Pane, tab or session to split. Defaults to the active pane.
+        target: Option<String>,
+        /// Direction of the new pane.
+        #[arg(long, value_enum, default_value = "right")]
+        direction: commands::layout::SplitDirection,
+        /// New split share in percent (5-95).
+        #[arg(long, value_name = "PERCENT")]
+        ratio: Option<f32>,
+        /// Move the GUI's focus to the new pane.
+        #[arg(long)]
+        focus: bool,
+        /// Keep the shell open after the command exits.
+        #[arg(long)]
+        keep_open: bool,
+        /// Wait for the command and exit with its code.
+        #[arg(long)]
+        wait: bool,
+        /// Working directory for the new pane.
+        #[arg(short = 'c', long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Environment entry. `NAME=VALUE` sets it; a bare `NAME` copies it.
+        #[arg(long = "env", value_name = "NAME[=VALUE]")]
+        environment: Vec<String>,
+        /// Shell executable for this pane.
+        #[arg(long, value_name = "SHELL")]
+        shell: Option<String>,
+        #[command(flatten)]
+        selectors: Selectors,
+        /// Command to run.
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
     /// List sessions (or panes with --panes).
     Ls {
         /// List panes instead of sessions.
@@ -240,6 +329,80 @@ fn run(context: &Context, command: Command) -> Result<i32> {
         Command::Version => commands::misc::version(context),
         Command::Status => commands::status::run(context),
         Command::Whoami => commands::whoami::run(context),
+        Command::New {
+            label,
+            window,
+            cwd,
+            environment,
+            shell,
+            keep_open,
+            command,
+        } => commands::layout::new(
+            context,
+            commands::layout::NewOptions {
+                label,
+                window,
+                cwd,
+                environment,
+                shell,
+                keep_open,
+                command,
+            },
+        ),
+        Command::Run {
+            split,
+            ratio,
+            focus,
+            keep_open,
+            wait,
+            cwd,
+            environment,
+            shell,
+            selectors,
+            command,
+        } => commands::layout::run(
+            context,
+            commands::layout::RunOptions {
+                selection: Selection::from(&selectors),
+                split,
+                ratio,
+                focus,
+                keep_open,
+                wait,
+                cwd,
+                environment,
+                shell,
+                command,
+            },
+        ),
+        Command::Split {
+            target,
+            direction,
+            ratio,
+            focus,
+            keep_open,
+            wait,
+            cwd,
+            environment,
+            shell,
+            selectors,
+            command,
+        } => commands::layout::split(
+            context,
+            commands::layout::SplitOptions {
+                target,
+                selection: Selection::from(&selectors),
+                direction,
+                ratio,
+                focus,
+                keep_open,
+                wait,
+                cwd,
+                environment,
+                shell,
+                command,
+            },
+        ),
         Command::Ls { panes } => commands::list::run(context, panes),
         Command::Inspect { target, selectors } => {
             commands::inspect::run(context, target.as_deref(), &Selection::from(&selectors))

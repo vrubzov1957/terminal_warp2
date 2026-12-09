@@ -1,7 +1,7 @@
 # Working document: iteration 156C — daemon-owned layout and CLI layout mutation
 
-> **Document status: IN PROGRESS — 156C-1 foundation and the 156C lifecycle/update stage landed;
-> GUI layout adoption and `nexus new|run|split` remain 156C-2.**
+> **Document status: COMPLETE — 156C-1, the 156C lifecycle/update stage and 156C-2 (GUI
+> adoption, layout events and `nexus new|run|split`) all landed.**
 > Written 2026-12-09 after 156A (CLI) and before 157 (remote sessions); C0 revalidated after 157.
 > 156C-1 added the lean layout model, the daemon-owned store and protocol 3. 156D later raised the
 > protocol to 4. The lifecycle stage in §15 adds update-safe daemon replacement, the stable
@@ -80,11 +80,11 @@ These are the real seams a 156C implementation must change. Verify them again af
 | C1 | Extract serializable layout state into `nexus-domain`/`nexus-activity`: session → tabs → split tree → focused pane, with stable tab/pane/split ids and pure mutation operations. | **done** | Unit tests for split/close/focus/move; no GPUI or `Entity` dependency. |
 | C2 | Daemon-owned store: import schema-4 GUI topology once, persist layout atomically, restore at daemon start, and keep pane output/snapshots in the existing archive. | **done (store)** | Restart daemon with CLI-created layout; exact session/tab/pane ids and flexes survive. Pane spawning/CLI is C5. |
 | C3 | Protocol: add layout requests/responses/events (create session/tab/pane, split, close, focus, move), bump `PROTOCOL_VERSION`, add idempotency keys and a compatibility message for old peers. | **done (read/mutate)** | Old peer gets a clear protocol error, not a silent fallback; round-trip tests cover every message. Layout events are deferred until C4 needs them. |
-| C4 | GUI adapter: render daemon layout, send intents, reconcile when another client (CLI) changes state, and preserve the existing split/close animation, drag/drop and focus feel. | **not started** | Two windows/CLI+GUI do not diverge; no duplicate panes; existing 152/155 restore tests pass. |
-| C5 | CLI commands: `new`, `run`, `split` with `--cwd`, `--env`, `--split`, `--ratio`, `--focus`, `--wait`/`--keep-open` where applicable; then rename/move/kill/focus. Keep JSON ids and exit codes. | **not started**; blocked on C4 | `nexus new` works with no GUI; GUI open adopts it; `nexus split` adds one pane; no focus steal by default. |
-| C6 | Migration and recovery: schema upgrade, rollback path, crash between layout write and pane spawn, daemon restart with live/dead panes, stale `pane_key` handling. | **planned** | Corrupt/partial store fails safe; no orphan pane; documented downgrade/backup. |
-| C7 | Tests: headless daemon e2e for every layout command; GUI adoption test; restore/relaunch; protocol compatibility; target/exit-code tests. | **planned** | Suite green on macOS; portable CLI unit tests on Linux/Windows unchanged. |
-| C8 | Docs: ADR update, CHANGELOG, working doc statuses, report, `check_report.py`; update the 157 dependency note. | **planned** | Report checker clean; code map and statuses current. |
+| C4 | GUI adapter: render daemon layout, send intents, reconcile when another client (CLI) changes state, and preserve the existing split/close animation, drag/drop and focus feel. | **done** (§16) | Two windows/CLI+GUI do not diverge; no duplicate panes; existing 152/155 restore tests pass. |
+| C5 | CLI commands: `new`, `run`, `split` with `--cwd`, `--env`, `--split`, `--ratio`, `--focus`, `--wait`/`--keep-open` where applicable; then rename/move/kill/focus. Keep JSON ids and exit codes. | **done** (§16; rename/move/kill/focus stay in the CLI follow-up below) | `nexus new` works with no GUI; GUI open adopts it; `nexus split` adds one pane; no focus steal by default. |
+| C6 | Migration and recovery: schema upgrade, rollback path, crash between layout write and pane spawn, daemon restart with live/dead panes, stale `pane_key` handling. | **done** (§16) | Corrupt/partial store fails safe; no orphan pane; documented downgrade/backup. |
+| C7 | Tests: headless daemon e2e for every layout command; GUI adoption test; restore/relaunch; protocol compatibility; target/exit-code tests. | **done** (§16; GUI adoption is covered by conversion/diff unit tests plus the headless CLI e2e, not a visual run) | Suite green on macOS; portable CLI unit tests on Linux/Windows unchanged. |
+| C8 | Docs: ADR update, CHANGELOG, working doc statuses, report, `check_report.py`; update the 157 dependency note. | **done** | Report checker clean; code map and statuses current. |
 | C9 | `nexus api` / `nexus skill` | **deferred** | Needs its own schema/versioning and agent contract; do not add as an escape hatch during 156C. |
 | C10 | Remote layout over SSH | **deferred to 157** | 157; local layout model must be transport-neutral but remote policy is its own iteration. |
 | C11 | Windows named-pipe and non-macOS packaging | **deferred** | Platform follow-up; 156C must keep the CLI/domain layers portable. |
@@ -113,18 +113,18 @@ Rules that must not be weakened:
 
 ## 7. Acceptance checklist
 
-- [ ] `nexus new` creates a session + tab + pane with the daemon running and the GUI closed.
-- [ ] `nexus run` opens a tab (or `--split` pane) and returns the created ids; a GUI that is open
-      adopts it within one refresh, with no duplicate.
-- [ ] `nexus split` splits the target/focused pane; `--focus=false` leaves GUI focus unchanged.
-- [ ] CLI-created sessions/tabs/panes survive daemon restart, GUI close and GUI relaunch.
-- [ ] Exactly one writer owns the layout store; the GUI no longer writes a competing snapshot.
-- [ ] Schema migration from the current GUI topology is one-way/versioned and a bad store fails safe.
-- [ ] Old protocol peers are rejected with an actionable message; new peers round-trip all layout
+- [x] `nexus new` creates a session + tab + pane with the daemon running and the GUI closed.
+- [x] `nexus run` opens a tab (or `--split` pane) and returns the created ids; a GUI that is open
+      adopts it on the next layout event/tick, with no duplicate.
+- [x] `nexus split` splits the target/focused pane; `--focus=false` leaves GUI focus unchanged.
+- [x] CLI-created sessions/tabs/panes survive daemon restart, GUI close and GUI relaunch.
+- [x] Exactly one writer owns the layout store; the GUI no longer writes a competing snapshot.
+- [x] Schema migration from the current GUI topology is one-way/versioned and a bad store fails safe.
+- [x] Old protocol peers are rejected with an actionable message; new peers round-trip all layout
       messages.
-- [ ] Layout mutation never attaches, resizes or steals focus as a side effect of listing/capture.
-- [ ] CLI still has no GPUI/PTy dependency and its portable unit tests pass.
-- [ ] Existing 152 split feel, 155 session switcher and 156 restore tests still pass.
+- [x] Layout mutation never attaches, resizes or steals focus as a side effect of listing/capture.
+- [x] CLI still has no GPUI/PTY dependency and its portable unit tests pass.
+- [x] Existing 152 split feel, 155 session switcher and 156 restore tests still pass.
 
 ## 8. Sequence, dependencies and effort
 
@@ -199,8 +199,9 @@ correct response is to re-plan the stage, not to force the old file paths.
 
 ## 12. Status summary
 
-- **156C: in progress.** 156C-1 landed the lean model, daemon-owned store and protocol 3; the GUI
-  adapter and CLI (`new/run/split`) are 156C-2 and not started.
+- **156C: complete.** 156C-1 landed the lean model, daemon-owned store and protocol 3; 156C-2
+  landed daemon-first GUI restore/adoption, `LayoutChanged` events, idempotent layout+spawn and
+  `nexus new|run|split`. The archive remains a derived snapshot/draft cache, not a layout writer.
 - **156B: planned, not started.** It is the tray; independent and smaller.
 - **157/158: unchanged and not shifted.** 157 remains remote transport; 158 remains cleanup.
 - **156A: done.** The session identity mirror already landed; 156C builds on it.
@@ -257,9 +258,9 @@ slips.
 | End-to-end test | `crates/nexus-daemon/tests/daemon_client.rs` | Create session/tab/pane, split, conflict, idempotent replay, daemon restart reloads revision 4 and the same keys. |
 | Decision | `docs/adr/0053-lean-daemon-owned-layout.md` | model/store/protocol shape and rejected alternatives. |
 
-### Not delivered (156C-2)
+### Gaps then open (closed by 156C-2 in §16)
 
-- The GUI still writes `open-sessions.json`; it does not read `layout.json` or send `LayoutCommand`.
+- The GUI still wrote `open-sessions.json`; it did not read `layout.json` or send `LayoutCommand`.
 - `nexus new|run|split` are not registered. Shipping them before C4 would create invisible panes.
 - Layout change events (`layout_changed` with a revision) are not emitted yet; C4 needs them for
   live adoption by an open GUI.
@@ -377,3 +378,103 @@ when replacing it is safe.
 | `cargo test --workspace` | 889 passed / 78 suites / 0 failed. |
 | `cargo clippy ... --all-targets -- -D warnings` | clean on the touched crates. |
 | `python3 scripts/static-validate.py` | passed (including the new lifecycle contract checks). |
+
+## 16. 156C-2 implementation log (2026-12-09)
+
+> **Status: COMPLETE.** This section closes the C4/C5/C6/C7 gaps and the 156C-2 column of the
+> status report. The GUI path was verified with the real window, the isolated-HOME daemon backend
+> and scripted in-process plus out-of-process CLI changes (§16.1); the headless gate remains the
+> regression net.
+
+### Delivered
+
+| Concern | File | Notes |
+|---|---|---|
+| Daemon-first startup | `crates/nexus-ui/src/workspace.rs` | The window reads `client.layout()` first and converts it with `nexus_activity::persisted_from_layout`; the archive contributes only snapshots, drafts and shell lineage. The previous `open-sessions.json` is used only when no local daemon is available. |
+| GUI → daemon mirror | `crates/nexus-ui/src/workspace.rs`, `crates/nexus-domain/src/layout_diff.rs` | The 500 ms topology clock builds a `WorkspaceLayout` snapshot, diffs it against the last observed revision and sends one atomic command batch. Stable session/tab/pane ids preserve GUI-created objects; dormant tabs inherit their last daemon entry. |
+| Daemon → GUI adoption | `crates/nexus-ui/src/workspace.rs`, `crates/nexus-client/src/lib.rs` | `LayoutChanged { revision }` is broadcast by the daemon and exposed as a multi-subscriber `subscribe_layout_events()`. The GUI adopts a newer revision when it has no unsynced local change; a simultaneous local change adopts the daemon and shows a notice. Pane entities are reused by `pane_key`, so an open window does not reattach or duplicate its own panes. |
+| Batch mutation + events | `crates/nexus-ipc/src/lib.rs`, `crates/nexus-daemon/src/main.rs`, `crates/nexus-daemon/src/layout.rs` | `MutateLayoutBatch` applies session + tab + pane creation as one revision, persists once and broadcasts one event. The idempotency cache still replays a retried request; a revision conflict leaves the store untouched. |
+| GUI mirror commands | `crates/nexus-domain/src/layout.rs` | `CloseSession`, `CloseTab`, `MoveSession`, `MoveTab`, `UpdateTab`, `SetTabSplit`, `SetSessionActiveTab` and `SetTabFocus` express GUI topology without using the activating `FocusPane`. `CreateSession`/`CreateTab` accept explicit ids so a GUI-created identity survives the sync. `LayoutSession` carries `project_workspace_id`; `LayoutTab` carries `tab_lineage_id`; `LAYOUT_SCHEMA_VERSION` is 2. |
+| CLI `new|run|split` | `crates/nexus-cli/src/main.rs`, `crates/nexus-cli/src/commands/layout.rs` | `new` creates session + tab + pane and returns ids. `run` appends a tab (or `--split` beside a target). `split` splits the target/focused pane with `--direction`, `--ratio`, `--focus`, `--keep-open` and `--wait`. A pane is spawned first and closed again if the batch fails, so a failed command leaves no orphan. A revision conflict retries the same idempotent batch on the newer layout instead of failing between GUI writes. |
+| No focus steal | `crates/nexus-domain/src/layout.rs`, `crates/nexus-cli/src/commands/layout.rs` | `--focus=false` is the CLI default. `new` creates its session in the background, `CreateTab` touches only the session active tab, and `SplitPane`/`MovePane` change tab focus only when `focus:true`. The GUI does not move keyboard focus while adopting a CLI change unless the active tab or focused pane actually changed. |
+| Remote guard | `crates/nexus-cli/src/commands/layout.rs` | Layout mutation is local-only in 156C-2: `ssh://` endpoints return a usage error that names 157 as the remote owner. |
+| Tests | `crates/nexus-domain/src/layout_diff.rs`, `crates/nexus-daemon/src/layout.rs`, `crates/nexus-ipc/src/lib.rs`, `crates/nexus-cli/tests/cli_daemon.rs`, `crates/nexus-ui/src/workspace.rs` | Diff/round-trip tests, batch atomicity/idempotency, focus=false, protocol round-trip, a real daemon CLI `new`/`run`/`split` + restart test, and `persisted_from_layout`/batch-key unit tests. |
+
+### Recovery and ordering
+
+- Layout and process creation are ordered both ways: the CLI creates the pane first and rolls it
+  back on a failed batch; the GUI writes the layout first and the pane bootstrap attaches the same
+  `pane_key`. A crash between the two leaves a layout leaf whose process is created on the next
+  attach instead of a hidden pane.
+- The daemon store is still the only layout writer. `open-sessions.json` remains a derived cache
+  for snapshots, drafts and lineage, so the GUI never overwrites the daemon's sessions/tabs.
+- Starting a GUI without a layout (or after the user closed every tab) creates a default local tab
+  and the next mirror pass seeds the daemon layout with it.
+
+### Residual limits
+
+- External adoption of a remote or project leaf created by another client is deferred to 157. The
+  GUI keeps such a tab dormant and uses the normal SSH/project connect path on activation; CLI
+  creation in 156C-2 is local-shell only.
+- The visual run uses local shell panes only. Remote/project adoption remains the 157 limit above.
+- Rename/move/kill/focus CLI verbs beyond `new|run|split` remain the small follow-up listed in
+  §11; the daemon commands already exist.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p nexus-domain layout` | passed (`layout_diff` + model tests) |
+| `cargo test -p nexus-daemon --bin nexus-daemon` | 9 passed (includes batch atomicity, idempotency and focus=false) |
+| `cargo test -p nexus-cli --test cli_daemon` | 4 passed with the built `nexus` on `PATH`: real daemon `new`/`run`/`split`, restart persistence, read/input/capture/wait, events, missing daemon |
+| `cargo test -p nexus-ui --lib` | 264 passed (includes persisted-tab conversion and batch-key tests) |
+| `cargo test --workspace` | 903 passed / 78 suites / 0 failed |
+| `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-client -p nexus-daemon -p nexus-cli -p nexus-ui --all-targets` | clean (only pre-existing manifest `unused_dependencies` warnings) |
+| `python3 scripts/static-validate.py` | passed |
+| `cargo test -p nexus-daemon --test daemon_client` | 7 passed, including the dead-pane reattach and close-pane regressions |
+| GUI visual run (`NEXUS_SESSION_BACKEND=daemon`) | passed; see §16.1 |
+
+### 16.1 Visual verification: two writers, one layout (2026-12-09)
+
+The isolated-HOME screenshot harness now speaks the client/server architecture instead of assuming
+an in-process window:
+
+- `--external NAME=SECONDS=COMMAND` runs a real CLI command against the harness daemon while the
+  GUI is open. It gets the isolated `HOME`/XDG tree, a shim `nexus` linked to the freshly built CLI
+  (`nexus-cli` is built automatically when `--external` is present) and a `NEXUS_DAEMON_BIN`
+  pointing at the sibling daemon build.
+- `--no-restored-actions` keeps mutating actions such as `split-right` out of the relaunch, so the
+  second run observes the daemon layout instead of creating a second split.
+- `--assert-daemon-layout` compares the last `nexus ls --panes --json` snapshot with the GUI
+  topology. The topology writer now emits each pane's `pane_key` and the real pane list of a dormant
+  tab, not a placeholder.
+- A failed external command or a layout mismatch exits 5 and is recorded in `manifest.json` under
+  `external_commands` and `layout_checks`.
+
+The run used `/tmp/nexus-156c2-visual`:
+
+```
+--action split-right --action new-tab
+--external gui-ls=8=nexus ls --panes --json
+--external cli-split=10=nexus split --json --cwd "$HOME"
+--external cli-run=13=nexus run --json --cwd "$HOME" -- echo cli-run
+--external cli-new=16=nexus new cli-new --window cli-new --json --cwd "$HOME"
+--external final-ls=20=nexus ls --panes --json
+--assert-daemon-layout --wait 28 --relaunch --relaunch-wait 10 --no-restored-actions
+```
+
+Result: six pane keys (three GUI-created, three CLI-created), no duplicate keys, and the daemon pane
+set equals the GUI topology in **both** runs. The restored run reuses the same daemon PID and its
+topology summary is identical (`matches_run1: true`, empty `differences`). `layout.json` is revision
+6: `Main` has three tabs with 2, 2 and 1 panes, the separate `cli-new` session has one tab, and
+`active_session` remains `Main`, proving `nexus new` did not steal focus. Screenshots:
+`/tmp/nexus-156c2-visual/initial.png` and `restored.png`.
+
+The run also exposed a real daemon bug. When the GUI reattached the pane created by `nexus run`
+whose command had already exited, `create_or_attach` held `state.panes.read()` in the `if let`
+scrutinee and then called `remove_pane()`, which takes `state.panes.write()`. The same thread
+self-deadlocked, the queued write blocked the accept loop's read, and every later CLI connection
+timed out. The fix binds the lookup to a local (`let existing = ...`) before calling `remove_pane`;
+`daemon_reattaches_a_dead_pane_without_wedging` now proves the daemon stays responsive and respawns
+the pane. `Request::ClosePane` had the same read-in-the-`if` pattern; it is fixed and covered by
+`daemon_closes_a_live_pane_without_wedging`.

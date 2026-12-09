@@ -741,6 +741,9 @@ struct DaemonInner {
     sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
     /// Single-consumer stream of daemon events, taken by `nexus events`/`nexus wait`.
     events: Mutex<Option<Receiver<ServerEvent>>>,
+    /// Every window subscribes independently to layout revisions. Keeping this separate from the
+    /// single-consumer `events` stream is what lets the GUI and a CLI event reader coexist.
+    layout_subscribers: Arc<Mutex<Vec<Sender<u64>>>>,
     next_id: AtomicU64,
     welcome: Welcome,
     closed: Arc<AtomicBool>,
@@ -961,12 +964,14 @@ impl DaemonClient {
         let sinks = Arc::new(Mutex::new(HashMap::<String, Arc<PaneSink>>::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = flume::bounded::<ServerEvent>(1024);
+        let layout_subscribers = Arc::new(Mutex::new(Vec::<Sender<u64>>::new()));
         let inner = Arc::new(DaemonInner {
             writer: writer_tx,
             socket: Mutex::new(Some(control)),
             pending: Arc::clone(&pending),
             sinks: Arc::clone(&sinks),
             events: Mutex::new(Some(events_rx)),
+            layout_subscribers: Arc::clone(&layout_subscribers),
             next_id: AtomicU64::new(1),
             welcome,
             closed: Arc::clone(&closed),
@@ -974,7 +979,14 @@ impl DaemonClient {
         });
 
         spawn_writer_thread(stream, writer_rx);
-        spawn_reader_thread(reader, pending, sinks, events_tx, closed);
+        spawn_reader_thread(
+            reader,
+            pending,
+            sinks,
+            events_tx,
+            layout_subscribers,
+            closed,
+        );
         Ok(Self { inner })
     }
 
@@ -1038,6 +1050,37 @@ impl DaemonClient {
         }
     }
 
+    /// Apply several layout commands as one revision. Used by the GUI mirror (one optimistic
+    /// topology change) and by `nexus new` (session + tab + pane).
+    pub fn mutate_layout_batch(
+        &self,
+        expected_revision: Option<u64>,
+        idempotency_key: Option<&str>,
+        commands: Vec<nexus_domain::LayoutCommand>,
+    ) -> Result<nexus_domain::LayoutResult, DaemonError> {
+        match self.request(
+            Request::MutateLayoutBatch {
+                expected_revision,
+                idempotency_key: idempotency_key.map(str::to_owned),
+                commands,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Layout(result) => Ok(*result),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Subscribe to layout revision events. The receiver is independent of [`Self::take_events`],
+    /// so several windows can mirror the same daemon.
+    #[must_use]
+    pub fn subscribe_layout_events(&self) -> Receiver<u64> {
+        let (sender, receiver) = flume::bounded(64);
+        self.inner.layout_subscribers.lock().push(sender);
+        receiver
+    }
+
     pub fn status(&self) -> Result<ServerStatus, DaemonError> {
         match self.request(Request::ServerStatus, Duration::from_secs(3))? {
             Response::ServerStatus(status) => Ok(status),
@@ -1098,6 +1141,21 @@ impl DaemonClient {
                 pane_keys,
                 all,
                 frames,
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
+    /// Close the pane process. The layout is separate; callers that own a layout leaf close it
+    /// through `mutate_layout`/`mutate_layout_batch` as well.
+    pub fn close_pane(&self, pane_key: &str) -> Result<(), DaemonError> {
+        match self.request(
+            Request::ClosePane {
+                pane_key: pane_key.to_owned(),
             },
             Duration::from_secs(5),
         )? {
@@ -1505,6 +1563,7 @@ fn spawn_reader_thread(
     pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
     sinks: Arc<Mutex<HashMap<String, Arc<PaneSink>>>>,
     events_tx: Sender<ServerEvent>,
+    layout_subscribers: Arc<Mutex<Vec<Sender<u64>>>>,
     closed: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
@@ -1524,6 +1583,11 @@ fn spawn_reader_thread(
                         }
                     }
                     Ok(Some(ServerMessage::Event(event))) => {
+                        if let ServerEvent::LayoutChanged { revision } = &event {
+                            layout_subscribers
+                                .lock()
+                                .retain(|sender| sender.try_send(*revision).is_ok());
+                        }
                         let _ = events_tx.try_send(event.clone());
                         dispatch_event(&sinks, event);
                     }
@@ -1587,7 +1651,9 @@ fn dispatch_event(sinks: &Mutex<HashMap<String, Arc<PaneSink>>>, event: ServerEv
                 let _ = sink.events.try_send(SessionEvent::ChildExited(exit_code));
             }
         }
-        ServerEvent::PaneAttached { .. } | ServerEvent::PaneDetached { .. } => {}
+        ServerEvent::PaneAttached { .. }
+        | ServerEvent::PaneDetached { .. }
+        | ServerEvent::LayoutChanged { .. } => {}
         ServerEvent::ServerShuttingDown { reason } => {
             warn!(%reason, "nexus-daemon is shutting down");
         }

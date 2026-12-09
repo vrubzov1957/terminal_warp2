@@ -7,6 +7,47 @@
 - **One-off local migration.** `scripts/migrate-terminal-colors` backs up both stores, rewrites `open-sessions.json` color objects, decodes/re-encodes every v1 SQLite chunk, recomputes the CRC and updates the encoding. It supports `--dry-run`; deleting the archive is an acceptable alternative when history is disposable. It never runs automatically.
 - **Deferred:** the extended 256-color theme palette, Rex contrast correction, and protocol-4 helper verification on remote test hosts.
 
+# Iteration 156C-2 — GUI layout adoption and `nexus new|run|split`
+
+- **The daemon is the only layout writer.** The window reads the daemon layout at startup and
+  converts it with `nexus_activity::persisted_from_layout`; `open-sessions.json` now contributes
+  only snapshots, drafts and shell lineage. The 500 ms topology clock diffs the live entity graph
+  against the last revision and sends one atomic command batch. Dormant tabs keep their last daemon
+  entry instead of collapsing to a single pane.
+- **Live adoption without duplicate panes.** `LayoutChanged { revision }` is broadcast after every
+  successful mutation and exposed through `DaemonClient::subscribe_layout_events()`. An open window
+  adopts a newer revision when it has no unsynced local change; a simultaneous local change adopts
+  the daemon and shows a notice. Pane entities are reused by `pane_key`, so the window never
+  reattaches its own panes. Adoption does not move keyboard focus unless the active tab or focused
+  pane actually changed.
+- **One revision per action.** `MutateLayoutBatch` applies session, tab and pane creation as one
+  revision, persists once and broadcasts one event. `LAYOUT_SCHEMA_VERSION` is 2; create commands
+  accept explicit ids; `LayoutSession.project_workspace_id` and `LayoutTab.tab_lineage_id` survive
+  the round trip. `nexus_domain::layout_diff::diff_layouts` is the pure GUI→daemon translator.
+- **`nexus new|run|split`.** `new` creates session + tab + pane and prints ids; `run` appends a tab
+  or `--split` pane; `split` splits the target/focused pane with `--direction`, `--ratio`,
+  `--focus`, `--keep-open` and `--wait`. Pane spawn precedes the batch and rolls back if the batch
+  fails. A revision conflict retries the same idempotent batch on the newer layout. `--focus=false`
+  is the default and `new` does not steal the app-wide session.
+- **Local-only for now.** A remote (`ssh://`) endpoint is refused with a usage error that points to
+  157. External adoption of a remote/project leaf created by another client stays dormant and uses
+  the normal connect path on activation.
+- **Dead-pane reattach and close no longer wedge the daemon.** `create_or_attach` kept
+  `state.panes.read()` alive across `remove_pane()`, which needs `state.panes.write()`; a GUI
+  reattaching a pane whose command had already exited self-deadlocked the accept loop. `ClosePane`
+  had the same read-guard-in-the-`if` pattern. Both lookups are now bound to a local before the
+  write, covered by `daemon_reattaches_a_dead_pane_without_wedging` and
+  `daemon_closes_a_live_pane_without_wedging`.
+- **Visual verification and a two-writer harness.** The screenshot harness gained
+  `--external NAME=SECONDS=COMMAND` (a real CLI against the isolated daemon), `--cli-binary`,
+  `--no-restored-actions` and `--assert-daemon-layout`; topology JSON now carries `pane_key` and the
+  real pane list of a dormant tab. A real run with `NEXUS_SESSION_BACKEND=daemon` combined GUI
+  `split-right`/`new-tab` with CLI `split`/`run`/`new`: six unique panes, daemon and GUI topology
+  identical in both runs, `active_session` still `Main`, and relaunch restored the same layout on
+  the same daemon PID (`/tmp/nexus-156c2-visual/initial.png`, `restored.png`).
+- **Verification.** `cargo test --workspace` → 903 passed / 78 suites / 0 failed; `nexus-cli`
+  e2e covers `new`/`run`/`split` plus a daemon restart.
+
 # Iteration 156C — daemon, helper and GUI/CLI lifecycle update
 
 - **An app update no longer gets stuck behind an old daemon.** A new build can inspect, stop and

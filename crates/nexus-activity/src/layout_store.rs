@@ -194,6 +194,7 @@ pub fn layout_from_persisted(state: &PersistedWorkspaceState) -> WorkspaceLayout
                 .root_cwd
                 .as_ref()
                 .map(|path| path.display().to_string()),
+            project_workspace_id: session.project_workspace_id.clone(),
             active_tab,
             tabs,
         });
@@ -276,6 +277,7 @@ fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
         title: tab.title.clone(),
         pinned: tab.pinned,
         color: tab.color.clone(),
+        tab_lineage_id: Some(tab.tab_lineage_id),
         focused_pane,
         panes,
         split,
@@ -358,6 +360,213 @@ pub fn parse_tab_id(value: &str) -> Option<TabId> {
     Uuid::parse_str(value).ok().map(TabId)
 }
 
+/// Build the GUI restore state from the daemon-owned layout.
+///
+/// `archive` is the old `open-sessions.json` payload. It is no longer authoritative for topology;
+/// it only contributes the snapshots, drafts and shell lineage that layout deliberately does not
+/// store. Missing archive entries simply restore a fresh screen over the same `pane_key`.
+#[must_use]
+pub fn persisted_from_layout(
+    layout: &WorkspaceLayout,
+    archive: &PersistedWorkspaceState,
+) -> PersistedWorkspaceState {
+    let archive_panes: std::collections::HashMap<&str, &crate::PersistedPaneState> = archive
+        .tabs
+        .iter()
+        .flat_map(|tab| tab.panes.iter())
+        .map(|pane| (pane.pane_key.as_str(), pane))
+        .collect();
+    let archive_sessions: std::collections::HashMap<&str, &crate::PersistedSessionState> = archive
+        .sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+
+    let mut tabs = Vec::new();
+    let mut session_tabs: std::collections::HashMap<SessionId, Vec<TabId>> =
+        std::collections::HashMap::new();
+    for session in &layout.sessions {
+        for tab in &session.tabs {
+            let focused_key = tab
+                .focused_pane
+                .as_deref()
+                .or_else(|| tab.panes.first().map(|pane| pane.pane_key.as_str()));
+            let focused_archive = focused_key.and_then(|key| archive_panes.get(key).copied());
+            let mut pane_index = std::collections::HashMap::new();
+            let panes = tab
+                .panes
+                .iter()
+                .enumerate()
+                .map(|(index, pane)| {
+                    pane_index.insert(pane.pane_key.as_str(), index);
+                    let archived = archive_panes.get(pane.pane_key.as_str()).copied();
+                    crate::PersistedPaneState {
+                        pane_kind: persisted_kind(pane, archived),
+                        pane_key: pane.pane_key.clone(),
+                        title: if pane.title.is_empty() {
+                            archived
+                                .map_or_else(|| pane.pane_key.clone(), |pane| pane.title.clone())
+                        } else {
+                            pane.title.clone()
+                        },
+                        tab_lineage_id: archived
+                            .map_or_else(nexus_domain::TabLineageId::new, |pane| {
+                                pane.tab_lineage_id
+                            }),
+                        draft: archived.map_or_else(String::new, |pane| pane.draft.clone()),
+                        snapshot: archived.map_or_else(
+                            || nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+                            |pane| pane.snapshot.clone(),
+                        ),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let focused_pane = focused_key
+                .and_then(|key| pane_index.get(key).copied())
+                .unwrap_or(0);
+            let split = tab
+                .split
+                .as_ref()
+                .and_then(|split| persisted_split_from_layout(split, &pane_index));
+            let primary = panes.get(focused_pane);
+            let tab_lineage_id = tab.tab_lineage_id.unwrap_or_else(|| {
+                focused_archive
+                    .map_or_else(nexus_domain::TabLineageId::new, |pane| pane.tab_lineage_id)
+            });
+            session_tabs.entry(session.id).or_default().push(tab.id);
+            tabs.push(PersistedTabState {
+                tab_id: tab.id,
+                tab_lineage_id,
+                pane_key: primary.map_or_else(String::new, |pane| pane.pane_key.clone()),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                color: tab.color.clone(),
+                pane_kind: primary.map_or_else(
+                    || crate::PersistedPaneKind::Local {
+                        cwd: PathBuf::new(),
+                    },
+                    |pane| pane.pane_kind.clone(),
+                ),
+                draft: primary.map_or_else(String::new, |pane| pane.draft.clone()),
+                snapshot: primary.map_or_else(
+                    || nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+                    |pane| pane.snapshot.clone(),
+                ),
+                panes,
+                split,
+                focused_pane,
+                session_id: Some(session.id.to_string()),
+            });
+        }
+    }
+
+    let sessions = layout
+        .sessions
+        .iter()
+        .map(|session| {
+            let archived = archive_sessions
+                .get(session.id.to_string().as_str())
+                .copied();
+            crate::PersistedSessionState {
+                id: session.id.to_string(),
+                label: session.label.clone(),
+                endpoint: match &session.endpoint {
+                    SessionEndpoint::Local => PersistedSessionEndpoint::Local,
+                    SessionEndpoint::RemoteDaemon { host_id } => {
+                        PersistedSessionEndpoint::RemoteDaemon {
+                            host_id: host_id.clone(),
+                        }
+                    }
+                },
+                root_cwd: session.root_cwd.as_ref().map(PathBuf::from),
+                project_workspace_id: session.project_workspace_id.clone(),
+                tabs: session_tabs.remove(&session.id).unwrap_or_default(),
+                active_tab: session.active_tab,
+                created_at_ms: archived.map_or(0, |session| session.created_at_ms),
+                updated_at_ms: archived.map_or(0, |session| session.updated_at_ms),
+            }
+        })
+        .collect();
+
+    let active_index = layout
+        .active_session
+        .and_then(|id| layout.session(id))
+        .and_then(|session| session.active_tab)
+        .and_then(|tab_id| tabs.iter().position(|tab| tab.tab_id == tab_id))
+        .unwrap_or(0);
+    PersistedWorkspaceState {
+        schema_version: crate::TOPOLOGY_SCHEMA_VERSION,
+        active_index,
+        tabs,
+        sessions,
+        active_session: layout.active_session.map(|id| id.to_string()),
+    }
+}
+
+fn persisted_kind(
+    pane: &LayoutPane,
+    archived: Option<&crate::PersistedPaneState>,
+) -> PersistedPaneKind {
+    match &pane.kind {
+        LayoutPaneKind::Shell => PersistedPaneKind::Local {
+            cwd: pane.cwd.as_ref().map_or_else(
+                || match archived.map(|pane| &pane.pane_kind) {
+                    Some(
+                        PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd },
+                    ) => cwd.clone(),
+                    _ => PathBuf::new(),
+                },
+                PathBuf::from,
+            ),
+        },
+        LayoutPaneKind::Ssh { host_id } => PersistedPaneKind::Ssh {
+            host_id: host_id.clone(),
+        },
+        LayoutPaneKind::Project { .. } => PersistedPaneKind::Project {
+            root: pane.cwd.as_ref().map_or_else(
+                || match archived.map(|pane| &pane.pane_kind) {
+                    Some(PersistedPaneKind::Project { root }) => root.clone(),
+                    Some(PersistedPaneKind::Local { cwd }) => cwd.clone(),
+                    _ => PathBuf::from("/"),
+                },
+                PathBuf::from,
+            ),
+        },
+    }
+}
+
+fn persisted_split_from_layout(
+    split: &LayoutSplit,
+    pane_index: &std::collections::HashMap<&str, usize>,
+) -> Option<PersistedSplitNode> {
+    match split {
+        LayoutSplit::Leaf { pane_key } => pane_index
+            .get(pane_key.as_str())
+            .map(|index| PersistedSplitNode::Leaf { pane_index: *index }),
+        LayoutSplit::Axis {
+            axis,
+            flexes,
+            children,
+        } => {
+            let children = children
+                .iter()
+                .filter_map(|child| persisted_split_from_layout(child, pane_index))
+                .collect::<Vec<_>>();
+            if children.len() < 2 {
+                return children.into_iter().next();
+            }
+            Some(PersistedSplitNode::Axis {
+                axis: match axis {
+                    LayoutAxis::Horizontal => PersistedSplitAxis::Horizontal,
+                    LayoutAxis::Vertical => PersistedSplitAxis::Vertical,
+                },
+                flexes: flexes.clone(),
+                children,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,9 +576,11 @@ mod tests {
         let mut layout = WorkspaceLayout::new();
         let session_id = layout
             .apply(LayoutCommand::CreateSession {
+                id: None,
                 label: "main".to_owned(),
                 endpoint: SessionEndpoint::Local,
                 root_cwd: None,
+                project_workspace_id: None,
                 focus: true,
             })
             .unwrap()
@@ -377,8 +588,11 @@ mod tests {
             .unwrap();
         let tab = layout
             .apply(LayoutCommand::CreateTab {
+                id: None,
+
                 session_id,
                 title: "shell".to_owned(),
+                tab_lineage_id: None,
                 focus: true,
             })
             .unwrap()

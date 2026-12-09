@@ -262,6 +262,10 @@ impl DaemonState {
         }
     }
 
+    fn broadcast_layout_changed(&self, revision: u64) {
+        self.broadcast_all(&ServerEvent::LayoutChanged { revision });
+    }
+
     fn server_status(&self) -> ServerStatus {
         let panes = self.panes.read();
         let alive = panes
@@ -966,7 +970,27 @@ fn handle_request(
                 .lock()
                 .mutate(expected_revision, idempotency_key.as_deref(), command)
             {
-                Ok(result) => Response::Layout(Box::new(result)),
+                Ok(result) => {
+                    state.broadcast_layout_changed(result.revision);
+                    Response::Layout(Box::new(result))
+                }
+                Err((code, message)) => Response::Error { code, message },
+            }
+        }
+        Request::MutateLayoutBatch {
+            expected_revision,
+            idempotency_key,
+            commands,
+        } => {
+            match state.layout.lock().mutate_batch(
+                expected_revision,
+                idempotency_key.as_deref(),
+                commands,
+            ) {
+                Ok(result) => {
+                    state.broadcast_layout_changed(result.revision);
+                    Response::Layout(Box::new(result))
+                }
                 Err((code, message)) => Response::Error { code, message },
             }
         }
@@ -1066,7 +1090,11 @@ fn handle_request(
             }
         }
         Request::ClosePane { pane_key } => {
-            if state.panes.read().contains_key(&pane_key) {
+            // Bind the check so the read guard is released before `remove_pane` takes the write
+            // lock. Keeping it in the `if` scrutinee self-deadlocks the same way a dead reattach
+            // does.
+            let exists = state.panes.read().contains_key(&pane_key);
+            if exists {
                 state.remove_pane(&pane_key, None);
                 Response::Ok
             } else {
@@ -1105,7 +1133,11 @@ fn create_or_attach(
     theme_key: String,
     meta: PaneMeta,
 ) -> Response {
-    if let Some(existing) = state.panes.read().get(&pane_key).cloned() {
+    // The read guard must be dropped before `remove_pane` takes the write lock. Keeping
+    // `state.panes.read()` in the `if let` scrutinee would hold it for the whole block and
+    // self-deadlock a reattach to a pane whose command already exited.
+    let existing = state.panes.read().get(&pane_key).cloned();
+    if let Some(existing) = existing {
         if existing.alive.load(Ordering::Acquire) {
             client.watch_only.store(false, Ordering::Release);
             client.panes.lock().insert(pane_key.clone());

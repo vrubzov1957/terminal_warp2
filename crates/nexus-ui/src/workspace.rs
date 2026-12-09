@@ -44,10 +44,11 @@ use nexus_activity::{
 use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
-    AiProviderProfile, AiProviderProfileKind, AppConfig, PaneKind, RunningCommandPresentation,
-    SessionEndpoint, SessionId, SessionRecord, SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId,
-    TabLineageId, UpdatePolicy, VtEngineKind, generated_session_label, parse_terminal_line_height,
-    step_terminal_line_height,
+    AiProviderProfile, AiProviderProfileKind, AppConfig, LayoutAxis, LayoutCommand, LayoutPane,
+    LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit, LayoutTab, PaneKind,
+    RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord, SessionStatus,
+    TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind, WorkspaceLayout,
+    diff_layouts, generated_session_label, parse_terminal_line_height, step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -1218,6 +1219,12 @@ pub struct WorkspaceView {
     pending_persisted_activation: Option<PendingPersistedActivation>,
     topology_clock_running: bool,
     last_topology_signature: u64,
+    /// Daemon layout mirror. `layout_base` is the last revision this window observed; local
+    /// topology changes are diffed against it and sent as one atomic command batch.
+    layout_events: Option<flume::Receiver<u64>>,
+    layout_base: Option<WorkspaceLayout>,
+    layout_revision: u64,
+    layout_sync_enabled: bool,
     /// Session/tab membership signature. Kept separate from the persistence signature so ordinary
     /// output generations do not republish pane metadata to the daemon.
     last_session_meta_signature: u64,
@@ -2113,10 +2120,33 @@ impl WorkspaceView {
             );
         }
         let services = Arc::new(services);
-        let persisted_topology = services.session_topology.load().unwrap_or_else(|error| {
-            tracing::warn!(%error, "open-session topology could not be restored");
+        // The archive still supplies snapshots, drafts and shell lineage, but it is no longer the
+        // source of layout truth. The daemon layout wins whenever a local daemon is available.
+        let archive_topology = services.session_topology.load().unwrap_or_else(|error| {
+            tracing::warn!(%error, "open-session archive could not be restored");
             PersistedWorkspaceState::default()
         });
+        let layout_result = if launch.ephemeral {
+            None
+        } else {
+            services.daemon_client().and_then(|client| match client.layout() {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    tracing::warn!(%error, "daemon layout could not be read; using the archive");
+                    None
+                }
+            })
+        };
+        let layout_events = layout_result
+            .as_ref()
+            .and_then(|_| services.daemon_client())
+            .map(|client| client.subscribe_layout_events());
+        let persisted_topology = match &layout_result {
+            Some(result) => {
+                nexus_activity::persisted_from_layout(&result.layout, &archive_topology)
+            }
+            None => archive_topology,
+        };
         // Session records arrive already migrated to schema 4 by the topology store. Parsing an
         // id can still fail for a hand-edited file; that tab falls back to the first session.
         let mut restored_sessions: Vec<SessionRecord> = persisted_topology
@@ -2439,6 +2469,10 @@ impl WorkspaceView {
             pending_persisted_activation: None,
             topology_clock_running: false,
             last_topology_signature: 0,
+            layout_events,
+            layout_base: layout_result.as_ref().map(|result| result.layout.clone()),
+            layout_revision: layout_result.as_ref().map_or(0, |result| result.revision),
+            layout_sync_enabled: layout_result.is_some() && !launch.ephemeral,
             last_session_meta_signature: 0,
             last_draft_signature: 0,
             last_draft_save_at: None,
@@ -3067,7 +3101,7 @@ impl WorkspaceView {
             let mut poll_interval = WORKSPACE_TOPOLOGY_POLL_INTERVAL;
             loop {
                 cx.background_executor().timer(poll_interval).await;
-                let next_interval = this.update_in(cx, |this, _, cx| {
+                let next_interval = this.update_in(cx, |this, window, cx| {
                     let started = Instant::now();
                     let signature = this.topology_signature(cx);
                     let session_meta_signature = this.session_meta_signature(cx);
@@ -3107,6 +3141,11 @@ impl WorkspaceView {
                             }
                         }
                     }
+                    // Mirror the local layout into the daemon (or adopt an external change). This
+                    // runs every tick, not only when the archive signature changes: a CLI split
+                    // arrives as a layout event, and a divider drag changes flexes without
+                    // changing pane identity.
+                    let layout_active = this.layout_sync_tick(window, cx);
                     if changed {
                         this.last_topology_signature = signature;
                         this.last_draft_signature = draft_signature;
@@ -3124,7 +3163,7 @@ impl WorkspaceView {
                     }
                     this.background_metrics
                         .record_topology(started.elapsed(), changed);
-                    if changed {
+                    if changed || layout_active {
                         WORKSPACE_TOPOLOGY_POLL_INTERVAL
                     } else {
                         WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL
@@ -3137,6 +3176,500 @@ impl WorkspaceView {
             }
         });
         self.tasks.push(task);
+    }
+
+    /// One pass of the GUI ⇄ daemon layout mirror.
+    ///
+    /// The daemon is the layout writer; this window keeps an entity graph for rendering. A local
+    /// topology change is translated into one explicit command batch and sent with the last
+    /// observed revision as a guard. A CLI change arrives as `LayoutChanged`; when this window has
+    /// no unsynced local change it is adopted, so both clients converge without duplicate panes.
+    ///
+    /// Returns `true` when the pass did work, so the topology clock can poll at its fast cadence
+    /// until the mirror is quiet again.
+    fn layout_sync_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.layout_sync_enabled {
+            return false;
+        }
+        let Some(client) = self.services.daemon_client() else {
+            return false;
+        };
+
+        let mut latest_event: Option<u64> = None;
+        if let Some(receiver) = &self.layout_events {
+            while let Ok(revision) = receiver.try_recv() {
+                latest_event = Some(latest_event.map_or(revision, |current| current.max(revision)));
+            }
+        }
+
+        let Some(base) = self.layout_base.clone() else {
+            return self.fetch_and_adopt_layout(window, cx);
+        };
+        let current = self.workspace_layout_snapshot(cx);
+        let commands = diff_layouts(&base, &current);
+        let external = latest_event.is_some_and(|revision| revision > base.revision);
+
+        if commands.is_empty() {
+            if external {
+                return self.fetch_and_adopt_layout(window, cx);
+            }
+            return false;
+        }
+
+        if external {
+            // A CLI or another window changed the layout before this local change reached the
+            // daemon. The daemon stays authoritative: adopt its revision and discard the local
+            // topology change rather than issuing commands against a base that no longer exists.
+            let adopted = self.fetch_and_adopt_layout(window, cx);
+            if adopted {
+                self.settings_notice = Some(
+                    "The layout was changed elsewhere; this window adopted the daemon layout."
+                        .to_owned(),
+                );
+            }
+            return adopted;
+        }
+
+        let key = layout_batch_key(base.revision, &commands);
+        match client.mutate_layout_batch(Some(base.revision), Some(&key), commands) {
+            Ok(result) => {
+                self.layout_revision = result.revision;
+                self.layout_base = Some(result.layout);
+                true
+            }
+            Err(nexus_client::DaemonError::Remote {
+                code: nexus_ipc::ErrorCode::Conflict,
+                ..
+            }) => {
+                // Another writer landed between our read and write. Re-read and let the next
+                // tick diff against the authoritative layout.
+                tracing::warn!("layout mirror conflicted; re-reading the daemon layout");
+                self.fetch_and_adopt_layout(window, cx)
+            }
+            Err(error) => {
+                // A rejected command is a mirror bug, not a race. Re-read once so the next diff
+                // starts from reality, then drop back to the idle cadence instead of retrying the
+                // same invalid batch at the fast poll rate.
+                tracing::warn!(%error, "layout mirror rejected; re-reading the daemon layout");
+                let _ = self.fetch_and_adopt_layout(window, cx);
+                false
+            }
+        }
+    }
+
+    fn fetch_and_adopt_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(client) = self.services.daemon_client() else {
+            return false;
+        };
+        match client.layout() {
+            Ok(result) => self.adopt_daemon_layout(result, window, cx),
+            Err(error) => {
+                tracing::warn!(%error, "daemon layout could not be re-read");
+                false
+            }
+        }
+    }
+
+    /// Replace the rendering graph with a daemon layout while reusing every pane entity whose
+    /// `pane_key` survives. Reuse is what keeps a CLI split from reattaching (and flickering) the
+    /// panes this window already shows.
+    fn adopt_daemon_layout(
+        &mut self,
+        result: LayoutResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let layout = result.layout;
+        if layout
+            .sessions
+            .iter()
+            .all(|session| session.tabs.is_empty())
+        {
+            // Never strand the window with no surface to render. Accept the empty revision so
+            // the next mirror pass re-creates the local tabs on the daemon instead of leaving
+            // this window permanently divergent from an empty store.
+            self.layout_revision = result.revision;
+            self.layout_base = Some(layout);
+            return false;
+        }
+        let config = self.config.clone();
+        let services = Arc::clone(&self.services);
+        let mut existing: HashMap<String, Entity<PaneView>> = HashMap::new();
+        for tab in &self.tabs {
+            for (_, pane) in tab.panes() {
+                existing.insert(pane.read(cx).pane_key().to_owned(), pane.clone());
+            }
+        }
+
+        let mut sessions = Vec::new();
+        let mut tabs = Vec::new();
+        for session_layout in &layout.sessions {
+            let mut record = self
+                .sessions
+                .iter()
+                .find(|session| session.id == session_layout.id)
+                .cloned()
+                .unwrap_or_else(|| SessionRecord::new_local(session_layout.label.clone()));
+            record.id = session_layout.id;
+            record.label.clone_from(&session_layout.label);
+            record.endpoint.clone_from(&session_layout.endpoint);
+            record.root_cwd = session_layout.root_cwd.as_ref().map(PathBuf::from);
+            record
+                .project_workspace_id
+                .clone_from(&session_layout.project_workspace_id);
+            record.tabs.clear();
+            record.active_tab = session_layout.active_tab;
+            sessions.push(record);
+
+            for tab_layout in &session_layout.tabs {
+                if let Some(tab) = Self::build_adopted_tab(
+                    session_layout,
+                    tab_layout,
+                    &existing,
+                    &config,
+                    &services,
+                    window,
+                    cx,
+                ) {
+                    tabs.push(tab);
+                }
+            }
+        }
+
+        if tabs.is_empty() {
+            return false;
+        }
+
+        let placed: std::collections::HashSet<String> = tabs
+            .iter()
+            .flat_map(Tab::panes)
+            .filter_map(|(_, pane)| {
+                (!pane.read(cx).is_dormant()).then(|| pane.read(cx).pane_key().to_owned())
+            })
+            .collect();
+        for tab in &self.tabs {
+            for (_, pane) in tab.panes() {
+                let key = pane.read(cx).pane_key().to_owned();
+                if !placed.contains(&key) {
+                    pane.update(cx, |pane, _| pane.close_session());
+                }
+            }
+        }
+
+        let previous_active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let previous_focus = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.active_pane().read(cx).pane_key().to_owned());
+        self.sessions = sessions;
+        self.tabs = tabs;
+        self.active_session = layout
+            .active_session
+            .and_then(|id| self.sessions.iter().position(|session| session.id == id))
+            .unwrap_or(0);
+        let active_session_id = self
+            .sessions
+            .get(self.active_session)
+            .map(|session| session.id);
+        let active_tab = self
+            .sessions
+            .get(self.active_session)
+            .and_then(|session| session.active_tab)
+            .and_then(|tab_id| self.tabs.iter().position(|tab| tab.id == tab_id))
+            .or_else(|| {
+                active_session_id.and_then(|session_id| {
+                    self.tabs
+                        .iter()
+                        .position(|tab| tab.session_id == session_id)
+                })
+            })
+            .unwrap_or(0);
+        self.active_tab = active_tab.min(self.tabs.len().saturating_sub(1));
+
+        // Adopting an external layout can move or remove indices that an in-flight close ghost
+        // still points at; drop the animation state rather than animate the wrong slot.
+        self.closing_tabs.clear();
+        let live_tabs: std::collections::HashSet<TabId> =
+            self.tabs.iter().map(|tab| tab.id).collect();
+        self.tab_opacity.retain(|id, _| live_tabs.contains(id));
+        self.tab_widths.retain(|id, _| live_tabs.contains(id));
+        for tab in &self.tabs {
+            self.tab_opacity
+                .entry(tab.id)
+                .or_insert_with(|| SpringValue::new(0.0, focus_config()));
+            self.tab_widths
+                .entry(tab.id)
+                .or_insert_with(|| SpringValue::new(0.0, split_config()));
+        }
+
+        self.rebuild_session_links();
+        self.layout_revision = result.revision;
+        self.layout_base = Some(layout);
+        self.last_topology_signature = 0;
+        self.last_session_meta_signature = 0;
+        // A CLI change never moves the app-wide active tab, so adoption must not yank keyboard
+        // focus away from whatever input the user is editing. Only a genuinely different active
+        // tab is focused.
+        let active_id_changed =
+            self.tabs.get(self.active_tab).map(|tab| tab.id) != previous_active_id;
+        let focus_changed = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.active_pane().read(cx).pane_key().to_owned())
+            != previous_focus;
+        if active_id_changed || focus_changed {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_adopted_tab(
+        session: &LayoutSession,
+        tab_layout: &LayoutTab,
+        existing: &HashMap<String, Entity<PaneView>>,
+        config: &AppConfig,
+        services: &Arc<AppServices>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
+        let missing = tab_layout
+            .panes
+            .iter()
+            .any(|pane| !existing.contains_key(&pane.pane_key));
+        let all_shell = session.project_workspace_id.is_none()
+            && tab_layout
+                .panes
+                .iter()
+                .all(|pane| matches!(pane.kind, LayoutPaneKind::Shell));
+        if missing && !all_shell {
+            // Remote and project leaves need the normal connect path, so keep the tab dormant
+            // until the user activates it. 156C-2 only mirrors external local-shell changes.
+            return Some(Self::dormant_tab_from_layout(
+                session, tab_layout, config, services, window, cx,
+            ));
+        }
+
+        let mut ids: HashMap<String, PaneId> = HashMap::new();
+        let mut entities: HashMap<String, Entity<PaneView>> = HashMap::new();
+        for (index, pane_layout) in tab_layout.panes.iter().enumerate() {
+            ids.insert(pane_layout.pane_key.clone(), PaneId((index + 1) as u64));
+            if let Some(entity) = existing.get(&pane_layout.pane_key) {
+                entities.insert(pane_layout.pane_key.clone(), entity.clone());
+                continue;
+            }
+            let cwd = pane_layout
+                .cwd
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| session.root_cwd.as_ref().map(PathBuf::from))
+                .or_else(user_home_directory)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let context = RestoredSessionContext {
+                title: pane_layout.title.clone(),
+                previous_cwd: Some(cwd.clone()),
+                command_count: 0,
+            };
+            let lineage = tab_layout.tab_lineage_id.unwrap_or_default();
+            let entity = cx.new(|cx| {
+                PaneView::new_restored_local(
+                    window,
+                    cx,
+                    config.clone(),
+                    Arc::clone(services),
+                    cwd,
+                    lineage,
+                    context,
+                    Some(pane_layout.pane_key.clone()),
+                )
+            });
+            entities.insert(pane_layout.pane_key.clone(), entity);
+        }
+
+        let mut next_split = 0;
+        let root = tab_layout
+            .split
+            .as_ref()
+            .and_then(|split| layout_split_to_tree(split, &entities, &ids, &mut next_split, 0))
+            .or_else(|| {
+                tab_layout.panes.first().and_then(|pane_layout| {
+                    let pane_id = *ids.get(&pane_layout.pane_key)?;
+                    entities
+                        .get(&pane_layout.pane_key)
+                        .map(|entity| SplitNode::Leaf {
+                            pane_id,
+                            pane: entity.clone(),
+                        })
+                })
+            })?;
+        let mut leaf_ids = Vec::new();
+        split_collect_leaf_ids(&root, &mut leaf_ids);
+        let focused = tab_layout
+            .focused_pane
+            .as_ref()
+            .and_then(|key| ids.get(key))
+            .copied()
+            .filter(|id| leaf_ids.contains(id))
+            .or_else(|| leaf_ids.first().copied())?;
+        let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
+
+        Some(Tab {
+            id: tab_layout.id,
+            session_id: session.id,
+            group: SplitTree::from_parts(root, focused),
+            maximized: None,
+            pinned: tab_layout.pinned,
+            ssh_host_id,
+            ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
+            project_workspace_id,
+            color: TabColor::from_storage(&tab_layout.color),
+            dormant: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dormant_tab_from_layout(
+        session: &LayoutSession,
+        tab_layout: &LayoutTab,
+        config: &AppConfig,
+        services: &Arc<AppServices>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
+        let state = persisted_tab_from_layout(session, tab_layout);
+        let context = RestoredSessionContext {
+            title: state.title.clone(),
+            previous_cwd: None,
+            command_count: 0,
+        };
+        let pane = cx.new(|cx| {
+            PaneView::new_archived(
+                window,
+                cx,
+                config.clone(),
+                Arc::clone(services),
+                state.snapshot.clone(),
+                state.draft.clone(),
+                state.tab_lineage_id,
+                context,
+            )
+        });
+        let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
+        Tab {
+            id: tab_layout.id,
+            session_id: session.id,
+            group: SplitTree::new(pane),
+            maximized: None,
+            pinned: tab_layout.pinned,
+            ssh_host_id,
+            ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
+            project_workspace_id,
+            color: TabColor::from_storage(&tab_layout.color),
+            dormant: Some(state),
+        }
+    }
+
+    /// Project the live entity graph into the daemon layout model. Dormant tabs have no live split
+    /// tree, so their last daemon entry is preserved verbatim (pinning/color still come from the
+    /// visible tab). Pane titles are inherited from the base entry: the tab strip derives its
+    /// title from cwd, and mirroring that into the layout on every `cd` would rewrite the file for
+    /// no layout change.
+    fn workspace_layout_snapshot(&self, cx: &gpui::App) -> WorkspaceLayout {
+        let base_tab = |session_id: SessionId, tab_id: TabId| -> Option<LayoutTab> {
+            self.layout_base
+                .as_ref()?
+                .sessions
+                .iter()
+                .find(|session| session.id == session_id)?
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .cloned()
+        };
+        let mut layout = WorkspaceLayout {
+            schema_version: nexus_domain::LAYOUT_SCHEMA_VERSION,
+            revision: self.layout_revision,
+            active_session: self
+                .sessions
+                .get(self.active_session)
+                .map(|session| session.id),
+            sessions: Vec::new(),
+        };
+        for session in &self.sessions {
+            let mut layout_session = LayoutSession {
+                id: session.id,
+                label: Self::session_label(session),
+                endpoint: session.endpoint.clone(),
+                root_cwd: session
+                    .root_cwd
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                project_workspace_id: session.project_workspace_id.clone(),
+                active_tab: session.active_tab,
+                tabs: Vec::new(),
+            };
+            for tab in self.tabs.iter().filter(|tab| tab.session_id == session.id) {
+                let previous = base_tab(session.id, tab.id);
+                if tab.dormant.is_some()
+                    && let Some(mut preserved) = previous
+                {
+                    preserved.pinned = tab.pinned;
+                    tab.color.storage_name().clone_into(&mut preserved.color);
+                    layout_session.tabs.push(preserved);
+                    continue;
+                }
+
+                let mut keys = HashMap::new();
+                let mut panes = Vec::new();
+                for (pane_id, entity) in tab.panes() {
+                    let pane = entity.read(cx);
+                    let key = pane.pane_key().to_owned();
+                    let title = previous
+                        .as_ref()
+                        .and_then(|previous| {
+                            previous.panes.iter().find(|pane| pane.pane_key == key)
+                        })
+                        .map_or_else(
+                            || tab.ssh_title.clone().unwrap_or_else(|| pane.title()),
+                            |previous| previous.title.clone(),
+                        );
+                    panes.push(LayoutPane {
+                        pane_key: key.clone(),
+                        title,
+                        kind: layout_pane_kind(pane),
+                        cwd: Some(pane.current_cwd().display().to_string()),
+                    });
+                    keys.insert(pane_id, key);
+                }
+                let focused_pane = keys.get(&tab.group.focused()).cloned();
+                let split = layout_split_from_tree(tab.group.root(), &keys);
+                let title = previous.as_ref().map_or_else(
+                    || {
+                        tab.ssh_title
+                            .clone()
+                            .unwrap_or_else(|| tab.active_pane().read(cx).title())
+                    },
+                    |previous| previous.title.clone(),
+                );
+                let tab_lineage_id = previous
+                    .as_ref()
+                    .and_then(|previous| previous.tab_lineage_id)
+                    .or_else(|| Some(tab.active_pane().read(cx).tab_lineage_id()));
+                layout_session.tabs.push(LayoutTab {
+                    id: tab.id,
+                    title,
+                    pinned: tab.pinned,
+                    color: tab.color.storage_name().to_owned(),
+                    tab_lineage_id,
+                    focused_pane,
+                    panes,
+                    split,
+                });
+            }
+            layout.sessions.push(layout_session);
+        }
+        layout
     }
 
     /// Hash only the workspace-session → tab → pane identity. Unlike `topology_signature` this is
@@ -3226,23 +3759,52 @@ impl WorkspaceView {
             .enumerate()
             .map(|(index, tab)| {
                 let focused_id = tab.group.focused();
-                let panes = tab
-                    .panes()
-                    .into_iter()
-                    .map(|(pane_id, pane)| {
-                        let pane = pane.read(cx);
-                        serde_json::json!({
-                            "id": pane_id.0,
-                            "kind": pane.pane_kind(),
-                            "project": pane.workspace_context().is_some(),
-                            "title": pane.title(),
-                            "cwd": pane.current_cwd(),
-                            "draft": pane.draft_text(cx),
-                            "focused": pane_id == focused_id,
-                            "archived": pane.is_dormant(),
+                // A dormant tab keeps one archived placeholder entity for rendering, but the real
+                // daemon layout lives in the persisted state. Report those panes so a visual test
+                // can assert that a CLI-created split survived a GUI close/relaunch instead of
+                // seeing a single placeholder.
+                let dormant_panes = tab.dormant.as_ref().filter(|state| !state.panes.is_empty());
+                let panes = match dormant_panes {
+                    Some(state) => state
+                        .panes
+                        .iter()
+                        .enumerate()
+                        .map(|(pane_index, pane)| {
+                            serde_json::json!({
+                                "id": pane_index,
+                                "pane_key": pane.pane_key,
+                                "kind": "dormant",
+                                "project": matches!(
+                                    pane.pane_kind,
+                                    nexus_activity::PersistedPaneKind::Project { .. }
+                                ),
+                                "title": pane.title,
+                                "cwd": null,
+                                "draft": pane.draft,
+                                "focused": pane_index == state.focused_pane,
+                                "archived": true,
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>();
+                        .collect::<Vec<_>>(),
+                    None => tab
+                        .panes()
+                        .into_iter()
+                        .map(|(pane_id, pane)| {
+                            let pane = pane.read(cx);
+                            serde_json::json!({
+                                "id": pane_id.0,
+                                "pane_key": pane.pane_key(),
+                                "kind": pane.pane_kind(),
+                                "project": pane.workspace_context().is_some(),
+                                "title": pane.title(),
+                                "cwd": pane.current_cwd(),
+                                "draft": pane.draft_text(cx),
+                                "focused": pane_id == focused_id,
+                                "archived": pane.is_dormant(),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                };
                 let title = tab
                     .ssh_title
                     .clone()
@@ -3256,6 +3818,7 @@ impl WorkspaceView {
                     "ssh_host_id": tab.ssh_host_id.map(|id| id.to_string()),
                     "project_workspace_id": tab.project_workspace_id.map(|id| id.to_string()),
                     "focused_pane": focused_id.0,
+                    "dormant": dormant_panes.is_some(),
                     "panes": panes,
                 })
             })
@@ -18221,6 +18784,188 @@ fn mascot_state_needs_animation(state: MascotState) -> bool {
     )
 }
 
+fn layout_pane_kind(pane: &PaneView) -> LayoutPaneKind {
+    match pane.pane_kind() {
+        PaneKind::Ssh { host_id, .. } => LayoutPaneKind::Ssh { host_id },
+        PaneKind::LocalShell => {
+            pane.project_workspace_id()
+                .map_or(LayoutPaneKind::Shell, |workspace_id| {
+                    LayoutPaneKind::Project {
+                        workspace_id: workspace_id.to_string(),
+                    }
+                })
+        }
+    }
+}
+
+fn layout_split_from_tree(node: &SplitNode, keys: &HashMap<PaneId, String>) -> Option<LayoutSplit> {
+    match node {
+        SplitNode::Leaf { pane_id, .. } => keys.get(pane_id).map(|pane_key| LayoutSplit::Leaf {
+            pane_key: pane_key.clone(),
+        }),
+        SplitNode::Axis {
+            axis,
+            children,
+            flexes,
+            ..
+        } => {
+            let children: Vec<LayoutSplit> = children
+                .iter()
+                .filter_map(|child| layout_split_from_tree(child, keys))
+                .collect();
+            match children.len() {
+                0 => None,
+                1 => children.into_iter().next(),
+                _ => Some(LayoutSplit::Axis {
+                    axis: match axis {
+                        SplitAxis::Horizontal => LayoutAxis::Horizontal,
+                        SplitAxis::Vertical => LayoutAxis::Vertical,
+                    },
+                    flexes: flexes.clone(),
+                    children,
+                }),
+            }
+        }
+    }
+}
+
+fn layout_split_to_tree(
+    split: &LayoutSplit,
+    entities: &HashMap<String, Entity<PaneView>>,
+    ids: &HashMap<String, PaneId>,
+    next_split: &mut u64,
+    depth: usize,
+) -> Option<SplitNode> {
+    if depth > 16 {
+        return None;
+    }
+    match split {
+        LayoutSplit::Leaf { pane_key } => {
+            let pane = entities.get(pane_key)?;
+            let pane_id = *ids.get(pane_key)?;
+            Some(SplitNode::Leaf {
+                pane_id,
+                pane: pane.clone(),
+            })
+        }
+        LayoutSplit::Axis {
+            axis,
+            flexes,
+            children,
+        } => {
+            let children: Vec<SplitNode> = children
+                .iter()
+                .filter_map(|child| {
+                    layout_split_to_tree(child, entities, ids, next_split, depth + 1)
+                })
+                .collect();
+            match children.len() {
+                0 => None,
+                1 => children.into_iter().next(),
+                len => {
+                    let id = SplitId(*next_split);
+                    *next_split = next_split.saturating_add(1);
+                    let total: f32 = flexes.iter().copied().filter(|flex| *flex > 0.0).sum();
+                    let flexes = if flexes.len() == len && total > 0.0 {
+                        flexes.iter().map(|flex| (flex.max(0.0)) / total).collect()
+                    } else {
+                        let count = u16::try_from(len).unwrap_or(u16::MAX);
+                        vec![1.0 / f32::from(count); len]
+                    };
+                    Some(SplitNode::Axis {
+                        id,
+                        axis: match axis {
+                            LayoutAxis::Horizontal => SplitAxis::Horizontal,
+                            LayoutAxis::Vertical => SplitAxis::Vertical,
+                        },
+                        children,
+                        flexes,
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn split_collect_leaf_ids(node: &SplitNode, out: &mut Vec<PaneId>) {
+    match node {
+        SplitNode::Leaf { pane_id, .. } => out.push(*pane_id),
+        SplitNode::Axis { children, .. } => {
+            for child in children {
+                split_collect_leaf_ids(child, out);
+            }
+        }
+    }
+}
+
+fn adopted_tab_identity(tab: &LayoutTab) -> (Option<SshHostId>, Option<ProjectWorkspaceId>) {
+    let mut ssh_host_id = None;
+    let mut project_workspace_id = None;
+    for pane in &tab.panes {
+        match &pane.kind {
+            LayoutPaneKind::Shell => {}
+            LayoutPaneKind::Ssh { host_id } => {
+                ssh_host_id = uuid::Uuid::parse_str(host_id).ok().map(SshHostId);
+            }
+            LayoutPaneKind::Project { workspace_id } => {
+                project_workspace_id = uuid::Uuid::parse_str(workspace_id)
+                    .ok()
+                    .map(ProjectWorkspaceId);
+            }
+        }
+    }
+    (ssh_host_id, project_workspace_id)
+}
+
+/// Convert one daemon tab into the archive shape used by dormant activation. The daemon keeps the
+/// split tree; this only gives the normal SSH/project connect path a state to resume from.
+fn persisted_tab_from_layout(session: &LayoutSession, tab: &LayoutTab) -> PersistedTabState {
+    let session_id = session.id;
+    let mut session = session.clone();
+    session.tabs = vec![tab.clone()];
+    let layout = WorkspaceLayout {
+        schema_version: nexus_domain::LAYOUT_SCHEMA_VERSION,
+        revision: 0,
+        active_session: Some(session.id),
+        sessions: vec![session],
+    };
+    nexus_activity::persisted_from_layout(&layout, &PersistedWorkspaceState::default())
+        .tabs
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PersistedTabState {
+            tab_id: tab.id,
+            tab_lineage_id: tab.tab_lineage_id.unwrap_or_default(),
+            pane_key: tab
+                .panes
+                .first()
+                .map_or_default(|pane| pane.pane_key.clone()),
+            title: tab.title.clone(),
+            pinned: tab.pinned,
+            color: tab.color.clone(),
+            pane_kind: PersistedPaneKind::Local {
+                cwd: PathBuf::new(),
+            },
+            draft: String::new(),
+            snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            panes: Vec::new(),
+            split: None,
+            focused_pane: 0,
+            session_id: Some(session_id.to_string()),
+        })
+}
+
+fn layout_batch_key(revision: u64, commands: &[LayoutCommand]) -> String {
+    let mut hasher = DefaultHasher::new();
+    revision.hash(&mut hasher);
+    for command in commands {
+        serde_json::to_string(command)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+    }
+    format!("gui-layout-{:x}", hasher.finish())
+}
+
 fn persisted_split_node(
     node: &SplitNode,
     index_of: &HashMap<PaneId, usize>,
@@ -21236,15 +21981,18 @@ mod tests {
         SettingsSection, SshTabPresence, TabColor, ai_provider_selection_label,
         closing_divider_factor, displayed_ssh_host_platform, ellipsize_end, ellipsize_middle,
         ellipsize_tab_title, focused_pane_tab_title, format_bytes, human_bytes,
-        inferred_ssh_host_platform, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
-        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, side_panel_visible_for_terminal_surface, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
-        tail_tab_title, vertical_tab_drop_index,
+        inferred_ssh_host_platform, layout_batch_key, pane_header_fit, parse_ssh_tags,
+        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
+        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
+        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
+        vertical_tab_drop_index,
     };
     use nexus_activity::{PersistedPaneKind, PersistedPaneState, PersistedTabState};
     use nexus_domain::{
-        AiProviderProfile, PaneId as DomainPaneId, ProjectionSnapshot, TabId, TabLineageId,
+        AiProviderProfile, LayoutAxis, LayoutCommand, LayoutPane, LayoutPaneKind, LayoutSession,
+        LayoutSplit, LayoutTab, PaneId as DomainPaneId, ProjectionSnapshot, SessionEndpoint,
+        SessionId, TabId, TabLineageId,
     };
     #[cfg(feature = "mascot")]
     use nexus_mascot::MascotState;
@@ -21253,6 +22001,99 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn persisted_tab_from_layout_preserves_split_keys_and_focus() {
+        let session = LayoutSession {
+            id: SessionId::new(),
+            label: "studio".to_owned(),
+            endpoint: SessionEndpoint::Local,
+            root_cwd: None,
+            project_workspace_id: None,
+            active_tab: None,
+            tabs: Vec::new(),
+        };
+        let lineage = TabLineageId::new();
+        let tab = LayoutTab {
+            id: TabId::new(),
+            title: "build".to_owned(),
+            pinned: true,
+            color: "standard".to_owned(),
+            tab_lineage_id: Some(lineage),
+            focused_pane: Some("right".to_owned()),
+            panes: vec![
+                LayoutPane {
+                    pane_key: "left".to_owned(),
+                    title: "left".to_owned(),
+                    kind: LayoutPaneKind::Shell,
+                    cwd: Some("/tmp".to_owned()),
+                },
+                LayoutPane {
+                    pane_key: "right".to_owned(),
+                    title: "right".to_owned(),
+                    kind: LayoutPaneKind::Shell,
+                    cwd: Some("/tmp".to_owned()),
+                },
+            ],
+            split: Some(LayoutSplit::Axis {
+                axis: LayoutAxis::Horizontal,
+                flexes: vec![0.4, 0.6],
+                children: vec![
+                    LayoutSplit::Leaf {
+                        pane_key: "left".to_owned(),
+                    },
+                    LayoutSplit::Leaf {
+                        pane_key: "right".to_owned(),
+                    },
+                ],
+            }),
+        };
+
+        let state = persisted_tab_from_layout(&session, &tab);
+        assert_eq!(state.tab_id, tab.id);
+        assert_eq!(
+            state.session_id.as_deref(),
+            Some(session.id.to_string().as_str())
+        );
+        assert_eq!(state.title, "build");
+        assert!(state.pinned);
+        assert_eq!(state.pane_key, "right");
+        assert_eq!(state.tab_lineage_id, lineage);
+        assert_eq!(state.panes.len(), 2);
+        assert_eq!(state.panes[0].pane_key, "left");
+        assert_eq!(state.panes[1].pane_key, "right");
+        assert_eq!(state.focused_pane, 1);
+        assert!(matches!(
+            state.split,
+            Some(super::PersistedSplitNode::Axis { .. })
+        ));
+    }
+
+    #[test]
+    fn layout_batch_key_is_stable_for_the_same_base_and_commands() {
+        let command = LayoutCommand::RenameSession {
+            session_id: SessionId::new(),
+            label: "renamed".to_owned(),
+        };
+        assert_eq!(
+            layout_batch_key(3, std::slice::from_ref(&command)),
+            layout_batch_key(3, std::slice::from_ref(&command))
+        );
+        assert_ne!(
+            layout_batch_key(3, std::slice::from_ref(&command)),
+            layout_batch_key(4, std::slice::from_ref(&command))
+        );
+        assert_ne!(
+            layout_batch_key(3, std::slice::from_ref(&command)),
+            layout_batch_key(
+                3,
+                &[LayoutCommand::RenameSession {
+                    session_id: SessionId::new(),
+                    label: "renamed".to_owned(),
+                }]
+            )
+        );
+    }
 
     #[test]
     fn split_grow_factors_keep_the_layout_above_the_partial_fill_threshold() {

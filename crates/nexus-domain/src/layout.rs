@@ -9,13 +9,13 @@
 //! one revision per change, lets the daemon persist a single writer, and makes a CLI `split`
 //! apply exactly the same operation as the GUI.
 
-use crate::{SessionEndpoint, SessionId, TabId};
+use crate::{SessionEndpoint, SessionId, TabId, TabLineageId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 /// Bump only when an older reader cannot decode the stored layout.
-pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 2;
 
 /// Default flex share for a new split half.
 const DEFAULT_RATIO: f32 = 0.5;
@@ -54,6 +54,9 @@ pub struct LayoutSession {
     /// Working directory for new panes. A remote session keeps a path on the remote host.
     #[serde(default)]
     pub root_cwd: Option<String>,
+    /// Project workspace definition owned by this session, when it is a project session.
+    #[serde(default)]
+    pub project_workspace_id: Option<String>,
     #[serde(default)]
     pub active_tab: Option<TabId>,
     #[serde(default)]
@@ -68,6 +71,9 @@ pub struct LayoutTab {
     pub pinned: bool,
     #[serde(default = "default_color")]
     pub color: String,
+    /// Shell-integration lineage. Optional because a hand-built layout has no history to attach.
+    #[serde(default)]
+    pub tab_lineage_id: Option<TabLineageId>,
     /// Leaf identity of the focused pane. Always one of `panes`.
     #[serde(default)]
     pub focused_pane: Option<String>,
@@ -128,17 +134,27 @@ pub enum LayoutAxis {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum LayoutCommand {
     CreateSession {
+        /// The GUI mirrors a session it already created; CLI leaves this unset.
+        #[serde(default)]
+        id: Option<SessionId>,
         label: String,
         #[serde(default)]
         endpoint: SessionEndpoint,
         #[serde(default)]
         root_cwd: Option<String>,
         #[serde(default)]
+        project_workspace_id: Option<String>,
+        #[serde(default)]
         focus: bool,
     },
     CreateTab {
+        /// The GUI mirrors a tab it already created; CLI leaves this unset.
+        #[serde(default)]
+        id: Option<TabId>,
         session_id: SessionId,
         title: String,
+        #[serde(default)]
+        tab_lineage_id: Option<TabLineageId>,
         #[serde(default)]
         focus: bool,
     },
@@ -181,6 +197,52 @@ pub enum LayoutCommand {
         session_id: SessionId,
         tab_id: TabId,
     },
+    /// Set one session's active tab without changing the app-wide active session.
+    SetSessionActiveTab {
+        session_id: SessionId,
+        tab_id: TabId,
+    },
+    /// Set the focused pane inside one tab without changing the app-wide active tab or session.
+    SetTabFocus {
+        session_id: SessionId,
+        tab_id: TabId,
+        pane_key: String,
+    },
+    /// Remove a session together with every tab and pane it owns.
+    CloseSession {
+        session_id: SessionId,
+    },
+    /// Remove a tab together with every pane it owns.
+    CloseTab {
+        session_id: SessionId,
+        tab_id: TabId,
+    },
+    MoveSession {
+        session_id: SessionId,
+        index: usize,
+    },
+    MoveTab {
+        session_id: SessionId,
+        tab_id: TabId,
+        index: usize,
+    },
+    /// Update presentation metadata without touching panes or focus.
+    UpdateTab {
+        session_id: SessionId,
+        tab_id: TabId,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    /// Replace a tab's split tree, used by divider drags and by the GUI mirror.
+    SetTabSplit {
+        session_id: SessionId,
+        tab_id: TabId,
+        split: Option<LayoutSplit>,
+    },
     RenameSession {
         session_id: SessionId,
         label: String,
@@ -221,8 +283,12 @@ pub struct LayoutCreated {
 pub enum LayoutError {
     #[error("session {0} does not exist")]
     UnknownSession(SessionId),
+    #[error("session {0} already exists")]
+    DuplicateSession(SessionId),
     #[error("tab {1} does not exist in session {0}")]
     UnknownTab(SessionId, TabId),
+    #[error("tab {1} already exists in session {0}")]
+    DuplicateTab(SessionId, TabId),
     #[error("pane {0} does not exist")]
     UnknownPane(String),
     #[error("pane {0} already exists")]
@@ -268,17 +334,23 @@ impl WorkspaceLayout {
     fn apply_inner(&mut self, command: LayoutCommand) -> Result<LayoutCreated, LayoutError> {
         match command {
             LayoutCommand::CreateSession {
+                id,
                 label,
                 endpoint,
                 root_cwd,
+                project_workspace_id,
                 focus,
             } => {
-                let id = SessionId::new();
+                let id = id.unwrap_or_else(SessionId::new);
+                if self.session(id).is_some() {
+                    return Err(LayoutError::DuplicateSession(id));
+                }
                 let session = LayoutSession {
                     id,
                     label,
                     endpoint,
                     root_cwd,
+                    project_workspace_id,
                     active_tab: None,
                     tabs: Vec::new(),
                 };
@@ -292,17 +364,23 @@ impl WorkspaceLayout {
                 })
             }
             LayoutCommand::CreateTab {
+                id,
                 session_id,
                 title,
+                tab_lineage_id,
                 focus,
             } => {
                 let session = self.session_mut(session_id)?;
-                let id = TabId::new();
+                let id = id.unwrap_or_else(TabId::new);
+                if session.tabs.iter().any(|tab| tab.id == id) {
+                    return Err(LayoutError::DuplicateTab(session_id, id));
+                }
                 session.tabs.push(LayoutTab {
                     id,
                     title,
                     pinned: false,
                     color: default_color(),
+                    tab_lineage_id,
                     focused_pane: None,
                     panes: Vec::new(),
                     split: None,
@@ -384,8 +462,8 @@ impl WorkspaceLayout {
                     return Err(LayoutError::UnknownPane(target_pane));
                 }
                 tab.panes.push(pane);
-                tab.focused_pane = Some(new_key.clone());
                 if focus {
+                    tab.focused_pane = Some(new_key.clone());
                     self.focus_pane_in(session_id, tab_id, &new_key);
                 }
                 Ok(LayoutCreated {
@@ -441,8 +519,8 @@ impl WorkspaceLayout {
                     return Err(LayoutError::UnknownPane(target_pane));
                 }
                 tab.panes.push(pane);
-                tab.focused_pane = Some(pane_key.clone());
                 if focus {
+                    tab.focused_pane = Some(pane_key.clone());
                     self.focus_pane_in(target_session, target_tab, &pane_key);
                 }
                 // Moving the last pane out of a tab closes that tab.
@@ -501,6 +579,166 @@ impl WorkspaceLayout {
                 }
                 session.active_tab = Some(tab_id);
                 self.active_session = Some(session_id);
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::SetSessionActiveTab { session_id, tab_id } => {
+                let session = self.session_mut(session_id)?;
+                if !session.tabs.iter().any(|tab| tab.id == tab_id) {
+                    return Err(LayoutError::UnknownTab(session_id, tab_id));
+                }
+                session.active_tab = Some(tab_id);
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::SetTabFocus {
+                session_id,
+                tab_id,
+                pane_key,
+            } => {
+                let tab = self.tab_mut(session_id, tab_id)?;
+                if !tab.panes.iter().any(|pane| pane.pane_key == pane_key) {
+                    return Err(LayoutError::UnknownPane(pane_key));
+                }
+                tab.focused_pane = Some(pane_key.clone());
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    pane_key: Some(pane_key),
+                })
+            }
+            LayoutCommand::CloseSession { session_id } => {
+                let position = self
+                    .sessions
+                    .iter()
+                    .position(|session| session.id == session_id)
+                    .ok_or(LayoutError::UnknownSession(session_id))?;
+                self.sessions.remove(position);
+                if self.active_session == Some(session_id) {
+                    self.active_session = self
+                        .sessions
+                        .get(position.min(self.sessions.len().saturating_sub(1)))
+                        .map(|session| session.id);
+                }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::CloseTab { session_id, tab_id } => {
+                let session = self.session_mut(session_id)?;
+                let position = session
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == tab_id)
+                    .ok_or(LayoutError::UnknownTab(session_id, tab_id))?;
+                session.tabs.remove(position);
+                if session.active_tab == Some(tab_id) {
+                    session.active_tab = session
+                        .tabs
+                        .get(position.min(session.tabs.len().saturating_sub(1)))
+                        .map(|tab| tab.id);
+                }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::MoveSession { session_id, index } => {
+                let from = self
+                    .sessions
+                    .iter()
+                    .position(|session| session.id == session_id)
+                    .ok_or(LayoutError::UnknownSession(session_id))?;
+                let to = index.min(self.sessions.len().saturating_sub(1));
+                let session = self.sessions.remove(from);
+                self.sessions.insert(to, session);
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::MoveTab {
+                session_id,
+                tab_id,
+                index,
+            } => {
+                let session = self.session_mut(session_id)?;
+                let from = session
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == tab_id)
+                    .ok_or(LayoutError::UnknownTab(session_id, tab_id))?;
+                let to = index.min(session.tabs.len().saturating_sub(1));
+                let tab = session.tabs.remove(from);
+                session.tabs.insert(to, tab);
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::UpdateTab {
+                session_id,
+                tab_id,
+                title,
+                pinned,
+                color,
+            } => {
+                let tab = self.tab_mut(session_id, tab_id)?;
+                if let Some(title) = title {
+                    tab.title = title;
+                }
+                if let Some(pinned) = pinned {
+                    tab.pinned = pinned;
+                }
+                if let Some(color) = color {
+                    tab.color = color;
+                }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::SetTabSplit {
+                session_id,
+                tab_id,
+                split,
+            } => {
+                let tab = self.tab_mut(session_id, tab_id)?;
+                let split = match split {
+                    Some(split) => {
+                        validate_tab_split(tab, &split)?;
+                        Some(split)
+                    }
+                    None => {
+                        if tab.panes.is_empty() {
+                            None
+                        } else {
+                            return Err(LayoutError::Invalid(format!(
+                                "tab {tab_id} has panes but no split"
+                            )));
+                        }
+                    }
+                };
+                tab.split = split;
+                if tab.split.is_none() {
+                    tab.focused_pane = None;
+                } else if tab
+                    .focused_pane
+                    .as_deref()
+                    .is_none_or(|key| !tab.panes.iter().any(|pane| pane.pane_key == key))
+                {
+                    tab.focused_pane = first_leaf(tab.split.as_ref());
+                }
                 Ok(LayoutCreated {
                     session_id: Some(session_id),
                     tab_id: Some(tab_id),
@@ -848,6 +1086,38 @@ fn simplify_split(node: &mut LayoutSplit) {
     }
 }
 
+fn validate_tab_split(tab: &LayoutTab, split: &LayoutSplit) -> Result<(), LayoutError> {
+    if tab.panes.is_empty() {
+        return Err(LayoutError::Invalid(format!(
+            "tab {} has no panes for its split",
+            tab.id
+        )));
+    }
+    let mut leaves = Vec::new();
+    collect_leaves(split, &mut leaves)?;
+    let mut seen = HashSet::new();
+    for leaf in &leaves {
+        if !seen.insert(leaf.as_str()) {
+            return Err(LayoutError::Invalid(format!(
+                "tab {} split repeats pane {leaf}",
+                tab.id
+            )));
+        }
+        if !tab.panes.iter().any(|pane| pane.pane_key == *leaf) {
+            return Err(LayoutError::UnknownPane(leaf.clone()));
+        }
+    }
+    if leaves.len() != tab.panes.len() {
+        return Err(LayoutError::Invalid(format!(
+            "tab {} split has {} leaves for {} panes",
+            tab.id,
+            leaves.len(),
+            tab.panes.len()
+        )));
+    }
+    Ok(())
+}
+
 fn collect_leaves(node: &LayoutSplit, leaves: &mut Vec<String>) -> Result<(), LayoutError> {
     match node {
         LayoutSplit::Leaf { pane_key } => {
@@ -998,9 +1268,11 @@ mod tests {
         let mut layout = WorkspaceLayout::new();
         let session = layout
             .apply(LayoutCommand::CreateSession {
+                id: None,
                 label: "main".to_owned(),
                 endpoint: SessionEndpoint::Local,
                 root_cwd: None,
+                project_workspace_id: None,
                 focus: true,
             })
             .unwrap()
@@ -1008,8 +1280,10 @@ mod tests {
             .unwrap();
         let tab = layout
             .apply(LayoutCommand::CreateTab {
+                id: None,
                 session_id: session,
                 title: "one".to_owned(),
+                tab_lineage_id: None,
                 focus: true,
             })
             .unwrap()
@@ -1100,8 +1374,11 @@ mod tests {
         let (session_id, _) = first_ids(&layout);
         let tab_two = layout
             .apply(LayoutCommand::CreateTab {
+                id: None,
+
                 session_id,
                 title: "two".to_owned(),
+                tab_lineage_id: None,
                 focus: false,
             })
             .unwrap()
@@ -1166,8 +1443,11 @@ mod tests {
             Err(LayoutError::TabNotEmpty(_))
         ));
         let empty = layout.apply(LayoutCommand::CreateTab {
+            id: None,
+
             session_id,
             title: "empty".to_owned(),
+            tab_lineage_id: None,
             focus: false,
         });
         let empty_tab = empty.unwrap().tab_id.unwrap();
@@ -1188,9 +1468,11 @@ mod tests {
         let first_session = layout.active_session.unwrap();
         let second = layout
             .apply(LayoutCommand::CreateSession {
+                id: None,
                 label: "second".to_owned(),
                 endpoint: SessionEndpoint::Local,
                 root_cwd: None,
+                project_workspace_id: None,
                 focus: false,
             })
             .unwrap()
@@ -1199,8 +1481,10 @@ mod tests {
         assert_eq!(layout.active_session, Some(first_session));
         let tab = layout
             .apply(LayoutCommand::CreateTab {
+                id: None,
                 session_id: second,
                 title: "quiet".to_owned(),
+                tab_lineage_id: None,
                 focus: false,
             })
             .unwrap()

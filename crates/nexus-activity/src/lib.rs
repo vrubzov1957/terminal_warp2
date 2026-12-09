@@ -26,7 +26,9 @@ use std::{
 use thiserror::Error;
 
 mod layout_store;
-pub use layout_store::{LayoutStore, LayoutStoreError, layout_from_persisted, parse_tab_id};
+pub use layout_store::{
+    LayoutStore, LayoutStoreError, layout_from_persisted, parse_tab_id, persisted_from_layout,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "id")]

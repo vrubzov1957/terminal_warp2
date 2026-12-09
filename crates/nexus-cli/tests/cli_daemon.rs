@@ -303,6 +303,109 @@ fn events_streams_ndjson_and_flushes() {
 }
 
 #[test]
+fn layout_new_run_split_and_survive_a_daemon_restart() {
+    let Some(daemon_binary) = daemon_binary() else {
+        eprintln!("skipping CLI e2e: build nexus-daemon first (full workspace test does)");
+        return;
+    };
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("layout.sock");
+    let daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+
+    let new = nexus(&endpoint, &["new", "--json", "studio", "--", "true"]);
+    assert!(
+        new.status.success(),
+        "new failed: {}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    let new: serde_json::Value = serde_json::from_slice(&new.stdout).expect("new JSON");
+    let session_id = new["session_id"].as_str().expect("session id").to_owned();
+    let first_tab = new["tab_id"].as_str().expect("tab id").to_owned();
+    let first_pane = new["pane_key"].as_str().expect("pane key").to_owned();
+
+    let run = nexus(
+        &endpoint,
+        &["run", "--json", "-p", &first_pane, "--", "true"],
+    );
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run JSON");
+    let second_pane = run["pane_key"].as_str().expect("run pane").to_owned();
+    assert_ne!(second_pane, first_pane);
+
+    let split = nexus(
+        &endpoint,
+        &[
+            "split",
+            "--json",
+            &first_pane,
+            "--direction",
+            "down",
+            "--",
+            "true",
+        ],
+    );
+    assert!(
+        split.status.success(),
+        "split failed: {}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let split: serde_json::Value = serde_json::from_slice(&split.stdout).expect("split JSON");
+    let split_pane = split["pane_key"].as_str().expect("split pane").to_owned();
+    assert_ne!(split_pane, first_pane);
+
+    let assert_layout = |client: &DaemonClient| {
+        let layout = client.layout().expect("layout").layout;
+        assert_eq!(
+            layout.active_session.map(|id| id.to_string()),
+            Some(session_id.clone()),
+            "CLI creation must not steal the app-wide active session"
+        );
+        let session = layout
+            .sessions
+            .iter()
+            .find(|session| session.id.to_string() == session_id)
+            .expect("session");
+        assert_eq!(session.tabs.len(), 2, "run must add one tab");
+        let first = session
+            .tabs
+            .iter()
+            .find(|tab| tab.id.to_string() == first_tab)
+            .expect("first tab");
+        assert_eq!(first.panes.len(), 2, "split must add one pane");
+        assert!(first.panes.iter().any(|pane| pane.pane_key == split_pane));
+        assert!(matches!(
+            first.split,
+            Some(nexus_domain::LayoutSplit::Axis {
+                axis: nexus_domain::LayoutAxis::Vertical,
+                ..
+            })
+        ));
+        let second = session
+            .tabs
+            .iter()
+            .find(|tab| tab.id.to_string() != first_tab)
+            .expect("run tab");
+        assert_eq!(second.panes.len(), 1);
+        assert_eq!(second.panes[0].pane_key, second_pane);
+    };
+
+    {
+        let client = connect_with_retry(&endpoint);
+        assert_layout(&client);
+    }
+    drop(daemon);
+
+    // The CLI layout is daemon-owned state: a restart must not lose it.
+    let _daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    let client = connect_with_retry(&endpoint);
+    assert_layout(&client);
+}
+
+#[test]
 fn missing_daemon_is_exit_4() {
     let missing = tempfile::tempdir()
         .expect("temp")

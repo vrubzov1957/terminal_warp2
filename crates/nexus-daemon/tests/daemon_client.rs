@@ -123,6 +123,22 @@ fn shell_spec(home: &std::path::Path) -> PaneSpawnSpec {
     }
 }
 
+fn exiting_shell_spec(home: &std::path::Path) -> PaneSpawnSpec {
+    PaneSpawnSpec::LocalShell {
+        shell: ShellConfig {
+            executable: Some(PathBuf::from("/bin/sh")),
+            args: vec!["-c".to_owned(), "exit 0".to_owned()],
+            login: false,
+            integration_enabled: false,
+            integration_timeout_ms: 1_000,
+            ..ShellConfig::default()
+        },
+        cwd: home.to_path_buf(),
+        environment: Vec::new(),
+        environment_remove: Vec::new(),
+    }
+}
+
 fn dimensions() -> TerminalDimensions {
     TerminalDimensions {
         cols: 80,
@@ -210,6 +226,138 @@ fn daemon_survives_client_close_and_reattaches_the_same_pane() {
 }
 
 #[test]
+fn daemon_reattaches_a_dead_pane_without_wedging() {
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("dead-pane.sock").display().to_string();
+    let mut daemon = start_daemon(&endpoint, home.path(), 60);
+
+    let client = connect_with_retry(&endpoint);
+    let attachment = client
+        .attach_or_create(
+            PANE_KEY,
+            exiting_shell_spec(home.path()),
+            launch_settings(),
+            dimensions(),
+            "merino-dark".to_owned(),
+            PaneMeta::default(),
+        )
+        .expect("first attach");
+    drop(attachment.io);
+
+    // Wait until the daemon has observed the child exit. A GUI restoring this tab then asks to
+    // attach the same pane key; before the fix, create_or_attach held panes.read() while
+    // remove_pane() wanted panes.write(), wedging the whole daemon.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pane = client
+            .list_panes()
+            .expect("pane listing")
+            .into_iter()
+            .find(|pane| pane.pane_key == PANE_KEY);
+        if pane.is_some_and(|pane| !pane.alive) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never observed the short-lived pane exit"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reattach = client.clone();
+    let cwd = home.path().to_path_buf();
+    std::thread::spawn(move || {
+        let result = reattach.attach_or_create(
+            PANE_KEY,
+            shell_spec(&cwd),
+            launch_settings(),
+            dimensions(),
+            "merino-dark".to_owned(),
+            PaneMeta::default(),
+        );
+        let _ = tx.send(result.map(|attachment| attachment.reused));
+    });
+    let reused = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reattaching a dead pane must not deadlock the daemon")
+        .expect("the dead pane must be replaced");
+    assert!(!reused, "a dead pane must be respawned, not reused");
+    assert!(
+        client.status().is_ok(),
+        "the daemon must stay responsive after replacing a dead pane"
+    );
+
+    client.kill_all().expect("Quit & Kill");
+    assert!(
+        daemon.wait_for_exit(Duration::from_secs(10)),
+        "KillAll must stop the daemon process"
+    );
+}
+
+#[test]
+fn daemon_closes_a_live_pane_without_wedging() {
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("close-pane.sock").display().to_string();
+    let mut daemon = start_daemon(&endpoint, home.path(), 60);
+
+    let client = connect_with_retry(&endpoint);
+    let attachment = client
+        .attach_or_create(
+            PANE_KEY,
+            shell_spec(home.path()),
+            launch_settings(),
+            dimensions(),
+            "merino-dark".to_owned(),
+            PaneMeta::default(),
+        )
+        .expect("pane attach");
+    drop(attachment.io);
+    assert!(wait_for_text(
+        &client
+            .attach_or_create(
+                PANE_KEY,
+                shell_spec(home.path()),
+                launch_settings(),
+                dimensions(),
+                "merino-dark".to_owned(),
+                PaneMeta::default(),
+            )
+            .expect("pane reattach")
+            .io,
+        "nexus-daemon-test"
+    ));
+
+    // ClosePane used to hold panes.read() across remove_pane(), which needs panes.write().
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closer = client.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(closer.close_pane(PANE_KEY));
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("closing a live pane must not deadlock the daemon")
+        .expect("close pane");
+    assert!(
+        client.status().is_ok(),
+        "the daemon must stay responsive after closing a pane"
+    );
+    assert!(
+        client
+            .list_panes()
+            .expect("pane listing")
+            .iter()
+            .all(|pane| pane.pane_key != PANE_KEY),
+        "the closed pane must be gone"
+    );
+
+    client.kill_all().expect("Quit & Kill");
+    assert!(
+        daemon.wait_for_exit(Duration::from_secs(10)),
+        "KillAll must stop the daemon process"
+    );
+}
+
+#[test]
 fn daemon_exits_after_the_idle_timeout_with_no_panes() {
     let home = tempfile::tempdir().expect("isolated HOME");
     let endpoint = home.path().join("idle.sock").display().to_string();
@@ -249,9 +397,11 @@ fn layout_mutations_persist_and_reload_after_a_daemon_restart() {
                 None,
                 Some("layout-session"),
                 LayoutCommand::CreateSession {
+                    id: None,
                     label: "studio".to_owned(),
                     endpoint: SessionEndpoint::Local,
                     root_cwd: None,
+                    project_workspace_id: None,
                     focus: true,
                 },
             )
@@ -264,8 +414,10 @@ fn layout_mutations_persist_and_reload_after_a_daemon_restart() {
                 Some(1),
                 Some("layout-tab"),
                 LayoutCommand::CreateTab {
+                    id: None,
                     session_id,
                     title: "shell".to_owned(),
+                    tab_lineage_id: None,
                     focus: true,
                 },
             )
@@ -322,9 +474,11 @@ fn layout_mutations_persist_and_reload_after_a_daemon_restart() {
                 None,
                 Some("layout-session"),
                 LayoutCommand::CreateSession {
+                    id: None,
                     label: "studio".to_owned(),
                     endpoint: SessionEndpoint::Local,
                     root_cwd: None,
+                    project_workspace_id: None,
                     focus: true,
                 },
             )

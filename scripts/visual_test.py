@@ -16,8 +16,12 @@ Usage:
     scripts/visual-test.sh --out /tmp/nexus-visual
     scripts/visual-test.sh --out /tmp/nexus-visual --command 'seq 1 200' --wait 6
     scripts/visual-test.sh --out /tmp/nexus-visual --resize 900x620 --screenshot 'after=5'
+    scripts/visual-test.sh --out /tmp/nexus-visual \
+        --external 'split=8=nexus split --json --cwd "$HOME"' \
+        --assert-daemon-layout --relaunch --no-restored-actions
 
-Exit codes: 0 success, 2 missing binary/startup failure, 3 no window/screenshot.
+Exit codes: 0 success, 2 missing binary/startup failure, 3 no window/screenshot,
+4 restored topology mismatch, 5 external command or layout check failed.
 """
 
 from __future__ import annotations
@@ -618,6 +622,175 @@ def read_topology(path: Path) -> dict | None:
         return None
 
 
+def external_environment(home: Path, binary: Path, shim_dir: Path) -> dict[str, str]:
+    """Environment for an out-of-process CLI command against the harness daemon.
+
+    The CLI resolves the daemon from the same isolated HOME. A shim directory with a freshly
+    linked `nexus` is prepended to PATH so the test never falls back to an installed older
+    binary, and NEXUS_DAEMON_BIN points at the sibling daemon build for the autostart path.
+    """
+    env = dict(os.environ)
+    env.update(
+        HOME=str(home),
+        XDG_DATA_HOME=str(home / ".local" / "share"),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_CACHE_HOME=str(home / ".cache"),
+        NEXUS_SESSION_BACKEND="daemon",
+    )
+    entries = [str(shim_dir), str(binary.parent)]
+    path = env.get("PATH", "")
+    if path:
+        entries.append(path)
+    env["PATH"] = os.pathsep.join(entries)
+    daemon_bin = binary.parent / "nexus-daemon"
+    if daemon_bin.is_file():
+        env.setdefault("NEXUS_DAEMON_BIN", str(daemon_bin))
+    return env
+
+
+def parse_external_specs(specs: list[str]) -> list[tuple[str, float, str]]:
+    parsed = []
+    for spec in specs:
+        name, sep, rest = spec.partition("=")
+        raw_seconds, sep2, command = rest.partition("=")
+        try:
+            seconds = float(raw_seconds)
+        except ValueError:
+            raise SystemExit(
+                f"invalid --external {spec!r}; expected NAME=SECONDS=COMMAND"
+            ) from None
+        if not sep or not sep2 or not name or not command:
+            raise SystemExit(f"invalid --external {spec!r}; expected NAME=SECONDS=COMMAND")
+        parsed.append((name, max(0.0, seconds), command))
+    return parsed
+
+
+def schedule_external_commands(
+    specs: list[tuple[str, float, str]],
+    env: dict[str, str],
+    start_monotonic: float,
+    timeout: float,
+) -> tuple[list[threading.Thread], list[dict]]:
+    """Run CLI commands in the isolated HOME without blocking the GUI observer."""
+    results: list[dict] = []
+    lock = threading.Lock()
+
+    def worker(name: str, delay: float, command: str) -> None:
+        wait = start_monotonic + delay - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        started_at = round(time.monotonic() - start_monotonic, 2)
+        record: dict = {
+            "name": name,
+            "command": command,
+            "scheduled_at": round(delay, 2),
+            "started_at": started_at,
+            "exit_code": None,
+            "ok": False,
+            "stdout": "",
+            "stderr": "",
+        }
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            record.update(
+                exit_code=completed.returncode,
+                ok=completed.returncode == 0,
+                stdout=completed.stdout[-64 * 1024 :],
+                stderr=completed.stderr[-64 * 1024 :],
+            )
+        except subprocess.TimeoutExpired as error:
+            record.update(
+                stderr=f"timed out after {timeout:.0f}s",
+                stdout=(error.stdout or b"").decode(errors="replace")[-64 * 1024 :]
+                if isinstance(error.stdout, bytes)
+                else (error.stdout or "")[-64 * 1024 :],
+            )
+        except OSError as error:
+            record.update(stderr=str(error))
+        record["finished_at"] = round(time.monotonic() - start_monotonic, 2)
+        with lock:
+            results.append(record)
+
+    threads = [
+        threading.Thread(target=worker, args=(name, delay, command), daemon=True)
+        for name, delay, command in specs
+    ]
+    for thread in threads:
+        thread.start()
+    return threads, results
+
+
+def topology_pane_keys(topology: dict | None) -> list[str]:
+    if not topology:
+        return []
+    keys = []
+    for tab in topology.get("tabs", []):
+        for pane in tab.get("panes", []):
+            key = pane.get("pane_key")
+            if key:
+                keys.append(str(key))
+    return keys
+
+
+def external_layout_facts(results: list[dict]) -> dict:
+    """Extract pane identities a CLI command printed plus the last daemon pane snapshot."""
+    created: list[str] = []
+    daemon_panes: list[str] | None = None
+    for result in results:
+        try:
+            payload = json.loads(result.get("stdout", ""))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        pane_key = payload.get("pane_key")
+        if isinstance(pane_key, str) and pane_key:
+            created.append(pane_key)
+        panes = payload.get("panes")
+        if isinstance(panes, list):
+            snapshot = [
+                str(pane.get("pane_key"))
+                for pane in panes
+                if isinstance(pane, dict) and pane.get("pane_key")
+            ]
+            daemon_panes = snapshot
+    return {"created": created, "daemon_panes": daemon_panes}
+
+
+def layout_checks(
+    topology: dict | None,
+    expected_keys: list[str],
+    daemon_panes: list[str] | None = None,
+) -> dict:
+    keys = topology_pane_keys(topology)
+    duplicates = sorted({key for key in keys if keys.count(key) > 1})
+    missing = [key for key in expected_keys if key not in keys]
+    checks: dict = {
+        "pane_keys": keys,
+        "duplicate_pane_keys": duplicates,
+        "missing_expected_pane_keys": missing,
+        "ok": bool(topology) and not duplicates and not missing,
+    }
+    if daemon_panes is not None:
+        checks["daemon_pane_keys"] = daemon_panes
+        checks["daemon_only_pane_keys"] = sorted(set(daemon_panes) - set(keys))
+        checks["topology_only_pane_keys"] = sorted(set(keys) - set(daemon_panes))
+        checks["daemon_matches_topology"] = set(daemon_panes) == set(keys)
+        checks["ok"] = (
+            checks["ok"]
+            and checks["daemon_matches_topology"]
+        )
+    return checks
+
+
 def topology_summary(topology: dict | None) -> dict | None:
     """Compare only what survives a restart deterministically.
 
@@ -677,6 +850,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default="/tmp/nexus-visual", help="output directory")
     parser.add_argument("--binary", default=str(BINARY), help="application binary")
+    parser.add_argument(
+        "--cli-binary",
+        help=(
+            "CLI binary exposed to --external commands as `nexus` "
+            "(defaults to the `nexus` next to --binary)"
+        ),
+    )
     parser.add_argument(
         "--command",
         action="append",
@@ -799,6 +979,41 @@ def main() -> int:
         help="seconds before the restored-run screenshot",
     )
     parser.add_argument(
+        "--external",
+        action="append",
+        default=[],
+        metavar="NAME=SECONDS=COMMAND",
+        help=(
+            "run COMMAND in the isolated HOME at SECONDS after launch (repeatable). "
+            "The CLI creates/adopts layout state while the GUI is open."
+        ),
+    )
+    parser.add_argument(
+        "--external-timeout",
+        type=float,
+        default=60.0,
+        help="seconds before an --external command is killed",
+    )
+    parser.add_argument(
+        "--external-settle-ms",
+        type=int,
+        default=6000,
+        help="time for the GUI to adopt external layout changes before it is stopped",
+    )
+    parser.add_argument(
+        "--no-restored-actions",
+        action="store_true",
+        help="do not replay --action UI toggles in the --relaunch run",
+    )
+    parser.add_argument(
+        "--assert-daemon-layout",
+        action="store_true",
+        help=(
+            "compare the last `nexus ls --panes --json` pane set from --external with the "
+            "GUI topology"
+        ),
+    )
+    parser.add_argument(
         "--quit-after-ms",
         type=int,
         default=0,
@@ -821,6 +1036,7 @@ def main() -> int:
         help="maximum number of self-captured frames",
     )
     args = parser.parse_args()
+    external_specs = parse_external_specs(args.external)
 
     if not args.side_panel:
         skipped = [
@@ -846,12 +1062,30 @@ def main() -> int:
     if not binary.is_file():
         print(f"[visual-test] missing binary: {binary}", file=sys.stderr)
         return 2
+    cli_binary = (
+        Path(args.cli_binary).expanduser().resolve()
+        if args.cli_binary
+        else binary.parent / "nexus"
+    )
+    if external_specs and not cli_binary.is_file():
+        print(
+            f"[visual-test] missing CLI binary for --external: {cli_binary}; "
+            "build nexus-cli or pass --cli-binary",
+            file=sys.stderr,
+        )
+        return 2
     out = Path(args.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     home = out / "home"
     if home.exists():
         shutil.rmtree(home)
     home.mkdir(parents=True)
+    shim_dir = out / "bin"
+    if shim_dir.exists():
+        shutil.rmtree(shim_dir)
+    shim_dir.mkdir(parents=True)
+    if cli_binary.is_file():
+        os.symlink(cli_binary, shim_dir / "nexus")
     if args.seed_history:
         # The picker merges Nexus history with the shell's own history files. Seeding them here
         # keeps the visual run independent of the developer's real `~/.zsh_history`.
@@ -920,6 +1154,13 @@ def main() -> int:
         session.stop()
         return 2
     started = time.monotonic()
+    external_env = external_environment(home, binary, shim_dir)
+    external_threads, external_results = schedule_external_commands(
+        external_specs,
+        external_env,
+        started,
+        max(1.0, args.external_timeout),
+    )
 
     sent = [
         {
@@ -965,6 +1206,18 @@ def main() -> int:
             }
         )
 
+    if external_threads:
+        for thread in external_threads:
+            thread.join(timeout=max(1.0, args.external_timeout) + 5.0)
+        external_results.sort(key=lambda item: (item["scheduled_at"], item["name"]))
+        if external_results:
+            newest = max(item["finished_at"] for item in external_results)
+            remaining = args.external_settle_ms / 1000.0 - (
+                time.monotonic() - started - newest
+            )
+            if remaining > 0:
+                time.sleep(remaining)
+
     exit_status = session.stop()
     memory = {
         "samples": len(session.rss_samples),
@@ -988,7 +1241,9 @@ def main() -> int:
             # UI toggles (for example classic mode) describe how to *view* the restored session;
             # replay them so the second run reaches the same screen. Commands and typed input are
             # not replayed: the point is to observe the live PTY, not to run the workload twice.
-            actions=list(args.action),
+            # Layout-mutating actions are also skipped with --no-restored-actions so the restored
+            # run observes the daemon layout instead of creating a second split.
+            actions=[] if args.no_restored_actions else list(args.action),
             resize_spec=resize_spec,
             input_delay_ms=max(50, args.input_delay_ms),
             command_startup_ms=max(0, args.command_startup_ms),
@@ -1059,6 +1314,23 @@ def main() -> int:
                 "[visual-test] restored topology differs: " + "; ".join(differences),
                 file=sys.stderr,
             )
+    external_facts = external_layout_facts(external_results)
+    run1_topology = read_topology(out / "topology-run1.json")
+    run1_checks = layout_checks(
+        run1_topology,
+        external_facts["created"],
+        external_facts["daemon_panes"] if args.assert_daemon_layout else None,
+    )
+    run2_checks = None
+    if args.relaunch:
+        run2_checks = layout_checks(
+            read_topology(out / "topology-run2.json"),
+            external_facts["created"],
+            external_facts["daemon_panes"] if args.assert_daemon_layout else None,
+        )
+    external_ok = all(item["ok"] for item in external_results)
+    layout_ok = run1_checks["ok"] and (run2_checks is None or run2_checks["ok"])
+
     manifest = {
         "format": "nexus-terminal.visual-test/1",
         "binary": str(binary),
@@ -1090,6 +1362,10 @@ def main() -> int:
         ],
         "seeded_project_workspaces": seeded_project_workspaces,
         "side_panel_feature": args.side_panel,
+        "external_commands": external_results,
+        "external_ok": external_ok,
+        "external_created_pane_keys": external_facts["created"],
+        "layout_checks": {"run1": run1_checks, "run2": run2_checks, "ok": layout_ok},
         "app_captures": captures,
         "screenshots": screenshots,
         "memory": memory,
@@ -1120,6 +1396,18 @@ def main() -> int:
         status = 4
     else:
         status = 0
+    if status == 0 and external_specs and not external_ok:
+        print(
+            "[visual-test] FAIL: an --external command exited non-zero; see manifest.json",
+            file=sys.stderr,
+        )
+        status = 5
+    if status == 0 and not layout_ok:
+        print(
+            "[visual-test] FAIL: layout checks failed; see manifest.json layout_checks",
+            file=sys.stderr,
+        )
+        status = 5
     stop_daemon(home)
     if not args.keep_home:
         shutil.rmtree(home, ignore_errors=True)

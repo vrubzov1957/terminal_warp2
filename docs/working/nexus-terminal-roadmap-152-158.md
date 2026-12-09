@@ -2,8 +2,8 @@
 
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
-> 156B (tray) is planned; 156C-1 (lean model, daemon store) and the 156C lifecycle/update stage
-> (ADR-0055) landed, while GUI layout adoption and `nexus new|run|split` remain 156C-2; 156D
+> 156B (tray) is planned; 156C-1 (lean model, daemon store), the 156C lifecycle/update stage
+> (ADR-0055) and 156C-2 (GUI adoption, layout events, `nexus new|run|split`) are delivered; 156D
 > (client-resolved terminal colors) is delivered
 > (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
 > CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned.**
@@ -91,7 +91,8 @@ Rules:
   land before or after it (`nexus-terminal-iteration-156B-working.md`).
 - **156C is the local layout migration, not 157:** it moves `SplitTree`/topology ownership into the
   daemon and adds `nexus new|run|split` (`nexus-terminal-iteration-156C-working.md`, ADR-0050).
-  Recommended before 157 so remote restore does not need a second layout migration.
+  156C-2 completed the GUI adapter, `LayoutChanged` events and the CLI commands; 157 keeps remote
+  transport and external remote-leaf adoption.
 - **Do not renumber 157/158:** 157 remains remote transport; 158 remains cleanup/perf. If 156C
   needs a split, use 156C-1/156C-2 internally.
 - **158 is primarily a cleanup/perf iteration:** it closes the budgets and regressions named by the

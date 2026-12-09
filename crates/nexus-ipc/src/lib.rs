@@ -289,6 +289,13 @@ pub enum Request {
         idempotency_key: Option<String>,
         command: LayoutCommand,
     },
+    /// Apply several explicit commands atomically. The GUI mirror and `nexus new` use this so a
+    /// session/tab/pane creation is one revision and one `LayoutChanged` event.
+    MutateLayoutBatch {
+        expected_revision: Option<u64>,
+        idempotency_key: Option<String>,
+        commands: Vec<LayoutCommand>,
+    },
     CreateOrAttachPane {
         pane_key: String,
         spec: PaneSpawnSpec,
@@ -450,6 +457,11 @@ pub enum ServerEvent {
         pane_key: String,
         client_id: u64,
     },
+    /// The daemon-owned workspace layout advanced to `revision`. Clients fetch the whole (small)
+    /// layout once; the event carries no topology so a burst of changes cannot duplicate state.
+    LayoutChanged {
+        revision: u64,
+    },
     ServerShuttingDown {
         reason: String,
     },
@@ -553,6 +565,69 @@ mod tests {
                 id: 7,
                 request: Request::AttachPane { .. }
             }
+        ));
+    }
+
+    #[test]
+    fn batch_layout_mutation_and_layout_event_round_trip() {
+        use nexus_domain::{LayoutAxis, LayoutCommand, LayoutSplit};
+
+        let message = ClientMessage::Request {
+            id: 9,
+            request: Request::MutateLayoutBatch {
+                expected_revision: Some(4),
+                idempotency_key: Some("gui-layout-1".to_owned()),
+                commands: vec![
+                    LayoutCommand::CreateSession {
+                        id: None,
+                        label: "main".to_owned(),
+                        endpoint: nexus_domain::SessionEndpoint::Local,
+                        root_cwd: None,
+                        project_workspace_id: None,
+                        focus: false,
+                    },
+                    LayoutCommand::SetTabSplit {
+                        session_id: nexus_domain::SessionId::new(),
+                        tab_id: nexus_domain::TabId::new(),
+                        split: Some(LayoutSplit::Axis {
+                            axis: LayoutAxis::Vertical,
+                            flexes: vec![0.5, 0.5],
+                            children: vec![
+                                LayoutSplit::Leaf {
+                                    pane_key: "left".to_owned(),
+                                },
+                                LayoutSplit::Leaf {
+                                    pane_key: "right".to_owned(),
+                                },
+                            ],
+                        }),
+                    },
+                ],
+            },
+        };
+        let mut bytes = Vec::new();
+        write_client_message(&mut bytes, &message).unwrap();
+        let decoded: ClientMessage = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        let ClientMessage::Request {
+            request: Request::MutateLayoutBatch { commands, .. },
+            ..
+        } = decoded
+        else {
+            panic!("wrong round-trip shape");
+        };
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            &commands[1],
+            LayoutCommand::SetTabSplit { split: Some(LayoutSplit::Axis { flexes, .. }), .. }
+                if flexes == &[0.5, 0.5]
+        ));
+        let event = ServerMessage::Event(ServerEvent::LayoutChanged { revision: 12 });
+        let mut bytes = Vec::new();
+        write_server_message(&mut bytes, &event).unwrap();
+        let decoded: ServerMessage = read_server_message(&mut bytes.as_slice()).unwrap().unwrap();
+        assert!(matches!(
+            decoded,
+            ServerMessage::Event(ServerEvent::LayoutChanged { revision: 12 })
         ));
     }
 

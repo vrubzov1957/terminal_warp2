@@ -53,9 +53,10 @@ clients overwrite each other silently.
 - Protocol 3 is a hard break: a 2 peer cannot decode layout messages. The daemon already rejects a
   mismatched protocol with an actionable message. Remote helpers installed by 157 must be rebuilt
   and reinstalled before a protocol-3 client can use them.
-- Until 156C-2 lands, the GUI still writes `open-sessions.json`; the daemon layout is exercised
-  only by tests. Do **not** ship `nexus new/run/split` against this store before the GUI adopts it,
-  or a CLI-created pane would be invisible.
+- Before 156C-2 the GUI still wrote `open-sessions.json` and the daemon layout was exercised only
+  by tests. 156C-2 switched the GUI to daemon-first restore and explicit commands; keeping the
+  order was still right because shipping `nexus new/run/split` first would have created invisible
+  panes.
 - The split tree nests a new axis at the split leaf instead of flattening a same-axis parent. It is
   valid and simple; flattening can be a presentation optimisation later.
 - `layout.json` grows with tabs/panes, not with output; the 8 MiB cap is a corruption guard, not a
@@ -64,3 +65,39 @@ clients overwrite each other silently.
   must first read the revision and compare ids.
 - Remote panes fit without a second model: the session carries `RemoteDaemon { host_id }`, the leaf
   carries the same `pane_key` the reconnect path already reattaches.
+
+## 156C-2 addendum (2026-12-09)
+
+The GUI is now a client of this model. The following details extend, and do not replace, the
+decision above.
+
+- **Startup reads the daemon first.** The window reads `GetLayout` and converts the layout into its
+  restore shape with `nexus_activity::persisted_from_layout`; `open-sessions.json` contributes only
+  snapshots, drafts and shell lineage. The archive is no longer a competing topology.
+- **Mirroring is a diff, not a snapshot write.** `nexus_domain::layout_diff::diff_layouts(base,
+  current)` turns one local topology change into explicit commands. `CreateSession` and
+  `CreateTab` accept the id the GUI already minted, so a mirrored object keeps its identity.
+  `LayoutSession.project_workspace_id`, `LayoutTab.tab_lineage_id` and dormant-tab entries survive
+  the round trip; `LAYOUT_SCHEMA_VERSION` is 2.
+- **One action, one revision, one event.** `MutateLayoutBatch` applies several commands atomically,
+  persists once and sets the revision once. The daemon then broadcasts
+  `ServerEvent::LayoutChanged { revision }`. The client exposes it through a multi-subscriber
+  channel separate from the single-consumer pane event stream, so every window can mirror it.
+- **Adoption is daemon-authoritative.** A newer revision is adopted when the GUI has no unsynced
+  local change. When both changed, the GUI adopts the daemon layout and reports the discarded local
+  change. Pane entities are reused by `pane_key`; a CLI-added pane is created lazily and attached
+  through the normal daemon path.
+- **Focus stays explicit.** `FocusPane` activates. The mirror-only commands (`CloseSession`,
+  `CloseTab`, `MoveSession`, `MoveTab`, `UpdateTab`, `SetTabSplit`, `SetSessionActiveTab`,
+  `SetTabFocus`) do not change app-wide focus. A CLI `new`/`run`/`split` defaults to `focus:false`;
+  adoption moves keyboard focus only if the active tab or focused pane actually changed.
+- **Ordering is crash-safe both ways.** The CLI spawns the pane before the batch and closes it if
+  the batch fails; the GUI writes the layout before the pane bootstrap attaches. A crash in either
+  window leaves a layout leaf whose process appears on the next attach, never a hidden pane.
+- **Batch idempotency composes with revision guards.** The GUI derives an idempotency key from the
+  base revision and the command list, so a retried batch returns the first reply. The CLI retries a
+  conflicted batch on the newer layout with the same key. Idempotency remains per-process, as
+  recorded above.
+- **Scope.** CLI layout mutation is local-only; `ssh://` endpoints are refused until 157 owns
+  remote layout. External adoption of a remote/project leaf created by another client is also 157:
+  the tab stays dormant and uses the normal connect path on activation.

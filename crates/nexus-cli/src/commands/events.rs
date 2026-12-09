@@ -113,6 +113,10 @@ fn event_json(event: &ServerEvent) -> Value {
             "pane_key": pane_key,
             "client_id": client_id,
         }),
+        ServerEvent::LayoutChanged { revision } => json!({
+            "type": "layout_changed",
+            "revision": revision,
+        }),
         ServerEvent::ServerShuttingDown { reason } => json!({
             "type": "server_shutting_down",
             "reason": reason,
@@ -172,6 +176,7 @@ fn human_event(event: &ServerEvent) -> String {
             pane_key,
             client_id,
         } => format!("detached {} client={client_id}", short_id(pane_key)),
+        ServerEvent::LayoutChanged { revision } => format!("layout   revision={revision}"),
         ServerEvent::ServerShuttingDown { reason } => format!("server shutting down: {reason}"),
     }
 }
