@@ -182,3 +182,8 @@ package and verifier, and daemon-free CLI commands such as `nexus version` and
 **Why it was deferred.** ADR-0048 requires the Windows pipe to be implemented and
 host-tested before the platform claims daemon-backed sessions. Iteration 156E was scoped
 to packaging; the package ships the daemon and CLI for layout parity.
+
+**Implementation plan.** `docs/working/nexus-terminal-iteration-156F-working.md` contains the
+stage plan, the Windows named-pipe design, the unsafe-code decision, the test matrix and the
+Windows/Linux/WSL verification setup. 156F must branch from `packaging/windows-linux` until
+156E is merged.

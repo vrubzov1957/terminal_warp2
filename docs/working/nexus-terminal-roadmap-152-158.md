@@ -6,7 +6,9 @@
 > (ADR-0055) and 156C-2 (GUI adoption, layout events, `nexus new|run|split`) are delivered; 156D
 > (client-resolved terminal colors) is delivered
 > (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
-> CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned.**
+> CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned. 156E
+> (desktop packaging) is delivered; 156F (cross-platform daemon/multiplexer parity) is planned and
+> depends on 156E.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
 > iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
@@ -45,6 +47,7 @@ Items from 151 and earlier that still have a home:
 | Logical-line store / A2 canvas decision | 149/ADR 0042 | 158, conditional (see the 158 working doc) |
 | Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154 (Rex feel) |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
+| Windows named pipe + Linux daemon/multiplexer parity | 156E handoff, ADR-0048 | 156F (planned; `nexus-terminal-iteration-156F-working.md`) |
 
 ## 2. Order and dependencies
 
@@ -74,6 +77,11 @@ Items from 151 and earlier that still have a home:
         158 cleanup / perf / CI polish + 158-A Settings window
 ```
 
+156E (desktop packaging) is delivered and is the baseline for 156F. 156F is the
+cross-platform daemon/multiplexer follow-up: the Windows named-pipe transport, Linux parity and
+the decision for a Windows client to a remote Linux daemon. It is a 156 follow-up, not a
+renumbering of 157/158. See `nexus-terminal-iteration-156F-working.md`.
+
 Rules:
 
 - **152 before 153:** 153 measures two- and four-pane layouts; 152 finalises the multi-leaf model.
@@ -95,6 +103,9 @@ Rules:
   transport and external remote-leaf adoption.
 - **Do not renumber 157/158:** 157 remains remote transport; 158 remains cleanup/perf. If 156C
   needs a split, use 156C-1/156C-2 internally.
+- **156F follows 156E:** it exists because the Windows daemon transport is still `Unsupported`.
+  It must not be started on `main` before 156E lands; branch from `packaging/windows-linux` until
+  then.
 - **158 is primarily a cleanup/perf iteration:** it closes the budgets and regressions named by the
   153/154 reports. Its single carried-over feature is the separate Settings window (158-A); it is
   called out explicitly so it cannot disappear into “cleanup”. It must not absorb 156C.
