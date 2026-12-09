@@ -358,6 +358,9 @@ fn layout_new_run_split_and_survive_a_daemon_restart() {
     let home = tempfile::tempdir().expect("isolated HOME");
     let endpoint = home.path().join("layout.sock");
     let daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    // The daemon binds its socket asynchronously; wait for it before the CLI's first command,
+    // otherwise a fast CLI can race the bind and report a missing endpoint.
+    drop(connect_with_retry(&endpoint));
 
     let new = nexus(&endpoint, &["new", "--json", "studio", "--", ok_command()]);
     assert!(

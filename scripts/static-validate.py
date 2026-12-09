@@ -923,8 +923,18 @@ def iteration_156a_contracts() -> None:
     cli_daemon_test = (cli / "tests/cli_daemon.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    if "#![cfg(unix)]" not in cli_daemon_test:
-        fail("iteration-156A contract: the PTY e2e test must stay Unix-gated")
+    # 156FG made the daemon and CLI native on Windows, so the CLI daemon e2e test must run on
+    # every supported OS. It used to be Unix-gated; keep it from regressing back to a Unix-only
+    # test that would hide Windows breakage.
+    if "#![cfg(unix)]" in cli_daemon_test:
+        fail(
+            "iteration-156A contract: the CLI daemon e2e test must run on every supported OS"
+        )
+    for marker in ("powershell", "cfg(windows)", "NEXUS_DATA_DIR"):
+        if marker not in cli_daemon_test:
+            fail(
+                f"iteration-156A contract: cross-platform CLI daemon test marker lost ({marker!r})"
+            )
 
 
 def iteration_156c_lifecycle_contracts() -> None:
