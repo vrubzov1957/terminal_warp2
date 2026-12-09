@@ -126,6 +126,8 @@ for adr in (
     "docs/adr/0064-windows-af-unix-daemon-transport.md",
     "docs/adr/0065-versioned-windows-daemon-staging.md",
     "docs/adr/0066-retire-point-in-time-validators.md",
+    "docs/adr/0067-remote-daemon-forwarding.md",
+    "docs/adr/0068-one-product-version.md",
 ):
     require_file(adr, "decision record")
 require_file("docs/working/nexus-terminal-iteration-156K-working.md", "worklog")

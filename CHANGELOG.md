@@ -1,3 +1,27 @@
+# Iteration 156K — Remote parity, one product version and a green gate
+
+- **A desktop client can drive a remote Linux daemon over the user's SSH.** `nexus -S ssh://host`
+  (or a stored host label) resolves the remote endpoint, forwards it and speaks the same protocol
+  as a local session. macOS/Linux forward a private Unix socket; Windows forwards a loopback TCP
+  port because Windows OpenSSH cannot bind a local `AF_UNIX` listener (ADR-0067).
+- **Remote layout is a first-class operation.** `new`, `run` and `split` create panes on the remote
+  daemon with its own shell, home and `SessionEndpoint::RemoteDaemon`; the client never sends a
+  local Windows path to Linux.
+- **Windows OpenSSH pipe hangs are gone.** Endpoint discovery, helper upload, the systemd unit and
+  every remote command capture stdout/stderr in files with a deadline instead of waiting for a
+  pipe EOF that Windows OpenSSH never sends.
+- **The product version is centralized.** `Cargo.toml` owns `0.1.159`; every crate inherits it and
+  the macOS plists are stamped from it plus the git commit count. The wire protocol stays a
+  separate `PROTOCOL_VERSION` (4), matching Rex's product-version/API-revision split.
+- **`scripts/check.sh` is green again.** Point-in-time validators 58–127 are retired (ADR-0066);
+  `validate-current.py` holds the current contracts, and the canonical all-features cargo pass
+  stages the optional libghostty archive instead of failing on it.
+- **Packages follow the compiled features.** `skills`, `mascot` and `cactus` payloads are staged
+  only when the matching cargo feature is enabled, and `verify-package.py` rejects a folder that
+  ships a surface the binary cannot load.
+- **The Linux helper build provisions its own tools.** `cargo-zigbuild` and a repo-local Zig are
+  installed on demand, so `package-windows` no longer stops with a manual-install hint.
+
 # Iteration 156FG — Multiplatform local daemon
 
 - **Windows runs the daemon-backed model.** The GUI and CLI attach to one `nexus-daemon.exe` over

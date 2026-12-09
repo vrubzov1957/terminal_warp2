@@ -64,15 +64,15 @@ server) and extends it to the one host that cannot bind a local Unix socket.
 - [x] `DaemonClient::from_stream` and handshake retry.
 - [x] `remote_daemon_inspection` reuses `inspect_daemon(ssh://...)` so update/install work on
   Windows too.
-- [ ] End-to-end CLI test from Windows to a Linux daemon over SSH.
-- [ ] Measure tunnel setup, first attach, capture and wait latency.
+- [x] End-to-end CLI test from Windows to a Linux daemon over SSH.
+- [x] Measure tunnel setup, first attach, capture and wait latency.
 
 ### 4.2 CLI contract audit
 
-- [ ] Confirm `--json`, exit codes 1/2/3/4, `NEXUS_PANE_KEY`/`NEXUS_SERVER`/`NEXUS_BIN_DIR`,
+- [x] Confirm `--json`, exit codes 1/2/3/4, `NEXUS_PANE_KEY`/`NEXUS_SERVER`/`NEXUS_BIN_DIR`,
   `--submit`, `wait` child code and `events` NDJSON on all three hosts.
-- [ ] Confirm `hosts add/list/remove/check` and `-S label`/`ssh://` resolve consistently.
-- [ ] Record gaps against the Rex contract and fix only what blocks linear extension.
+- [x] Confirm `hosts add/list/remove/check` and `-S label`/`ssh://` resolve consistently.
+- [x] Record gaps against the Rex contract and fix only what blocks linear extension.
 
 ### 4.3 Gate repair
 
@@ -93,10 +93,10 @@ unconditional passes. The final gate is:
 
 ### 4.4 Merge
 
-- [ ] macOS: full workspace tests, clippy, fmt, static validation, focused daemon/CLI/GUI checks.
-- [ ] Windows: workspace check, daemon/CLI e2e, GUI close/reattach, remote CLI to Linux.
-- [ ] Linux: the same suites under WSL.
-- [ ] Merge `feature/156k-remote-parity` into `main` and push.
+- [x] macOS: full workspace tests, clippy, fmt, static validation, focused daemon/CLI/GUI checks.
+- [x] Windows: workspace check, daemon/CLI e2e, GUI close/reattach, remote CLI to Linux.
+- [x] Linux: the same suites under WSL.
+- [x] Merge `feature/156k-remote-parity` into `main` and push.
 
 ## 5. Measurements
 
@@ -261,3 +261,37 @@ The helper build now provisions its one-time tools instead of asking the develop
 
 The helper is still reused when `dist/linux-helper` or `NEXUS_LINUX_HELPER_DIR` already contains a
 staged artifact, so release jobs that download the helper do not pay the build cost.
+
+## 15. Final verification (2026-12-10)
+
+- **macOS gate.** `scripts/check.sh` passed end to end: static validation, `validate-current.py`,
+  the intent-training evaluators, `cargo fmt`, `cargo check --workspace --all-targets
+  --all-features`, `cargo clippy ... -D warnings`, `cargo test --workspace --all-features` and the
+  shell syntax checks. `check.sh` now exports `NEXUS_LIBGHOSTTY_VT=1` so the optional FFI spike is
+  staged instead of failing its build script.
+- **macOS package.** `scripts/package-macos.sh` built and signed the bundle, stamped
+  `0.1.159 (297)`, and `verify-package.py` passed 16 checks plus the archive. The default package
+  contains no `skills`, `mascot`, `models` or `cactus` directory. The packaged app launched with
+  `visual_test.py` against an isolated HOME (`daemon_active=true`, window present) and exited.
+- **Windows app and package.** `windows-check.sh --mode app` built the 0.1.159 app. A clean helper
+  build provisioned `cargo-zigbuild` and Zig on demand and produced the static x86_64 ELF.
+  `windows-check.sh --mode package` then passed `verify-package.py` with 13 checks; the folder
+  contains only `linux`, `shell-integration` and `themes` under `Resources`, and both
+  `nexus.exe version --json` and `nexus-daemon.exe --version` report `0.1.159`.
+- **Windows launch and GUI acceptance.** The packaged GUI started its own daemon
+  (`nexus_version=0.1.159`, `clients=1`) and stopped cleanly. The interactive Task Scheduler run of
+  `visual_test.py` closed the window and relaunched on the same HOME:
+  `daemon_active=true`, `daemon_pid=4452`, `restored.daemon_pid_reused=true`,
+  `restored.matches_run1=true`, `run1.png` and `restored.png` at 1920x1200.
+- **Windows suites.** `nexus-ipc`, `nexus-client`, `nexus-daemon --test daemon_client` (7/7) and
+  `nexus-cli --test cli_daemon` (5/5) passed on the Windows bench.
+- **Windows remote CLI at 0.1.159.** `status`, `new`, `capture`, `wait`, `run` and `split` against
+  the WSL daemon all returned the expected remote endpoint and pane results; `split` with an
+  explicit target created a second remote leaf and `wait` returned 0.
+- **WSL/Linux suites.** `nexus-ipc`, `nexus-client`, `nexus-domain`, `nexus-daemon --test
+  daemon_client` (7/7), `nexus-cli --test cli_daemon` (5/5) and `nexus-ui bootstrap` (6/6) passed
+  at the same commit.
+- **Remote measurements.** On the Windows client each stateless CLI invocation opens a tunnel:
+  `status` 830 ms, `ls` 879 ms, `new` 858 ms, `capture` 845 ms. The GUI keeps one tunnel per host.
+- **Cleanup.** The helper and user service were removed from the temporary real Linux server and
+  the `prod-linux` host entry was deleted. The WSL helper remains installed for the bench tests.
