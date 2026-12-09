@@ -21,7 +21,8 @@ Make the local client/server model on Windows and Linux behave like the finished
   local TCP listener.
 
 The macOS implementation stays the reference behaviour, not the reference implementation: Windows
-will use a named pipe, Linux will keep the Unix socket.
+uses AF_UNIX through `uds_windows` (ADR-0064) and Linux keeps the Unix socket. A named pipe was the
+original plan and was rejected for the protocol shape; the observable behavior is the same.
 
 ## 2. Non-goals
 

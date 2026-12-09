@@ -396,3 +396,27 @@ Two restore defects were fixed after looking at the screenshots:
 New profiles now default to the dark theme; the selector still offers system/light/dark and an
 existing saved choice is not overwritten. The visual harness enables `nexus::scroll` and
 `nexus::bootstrap` debug targets so a future restore regression is diagnosable from the log.
+
+### 11.12 Final verification and the report
+
+The branch was re-run on all three hosts after the last restore and test fixes:
+
+- macOS focused: `nexus-ipc` 12/12, `nexus-client` 16 + 4 + 1, `nexus-daemon --test
+  daemon_client` 7/7, `nexus-cli --test cli_daemon` 5/5, `nexus-ui bootstrap` 6/6, static
+  validation passed.
+- Windows: `nexus-ipc` 14/14 (including the two Windows path tests), `nexus-daemon --test
+  daemon_client` 7/7, `nexus-cli --test cli_daemon` 5/5. The GUI acceptance still reports
+  `daemon_pid_reused=true` and `matches_run1=true`.
+- Linux (Ubuntu 22.04 under WSL): `nexus-ipc`, `nexus-client`, `nexus-domain`, `nexus-daemon
+  --test daemon_client` 7/7, `nexus-cli --test cli_daemon` 5/5 and `nexus-ui bootstrap` 6/6 all
+  passed. The first Linux run exposed a bind race in the CLI layout test (the test ran `nexus new`
+  immediately after spawning the daemon); the test now waits for the socket through
+  `connect_with_retry`, matching the other tests.
+
+`scripts/check.sh` is not a usable gate on this branch. Static validation passes, then the script
+stops at the historical iteration validators, which still point at reports moved to
+`docs/iteration_reports/legacy_reports/` and at UI markers that later refactors renamed. The
+breakage predates 156FG; only the focused suites and `static-validate.py` are used as evidence.
+
+The iteration report is `docs/iteration_reports/nexus-terminal-156FG-report.md` (PARTIAL while the
+remote Windows-to-Linux stage is open).
