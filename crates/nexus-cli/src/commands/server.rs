@@ -1,6 +1,6 @@
 use crate::context::Context;
 use crate::error::{CliError, Result};
-use nexus_client::{RemoteHostStore, SshEndpoint, connect_endpoint};
+use nexus_client::{RemoteHostStore, SshEndpoint, connect_endpoint, linux_helper_candidates};
 use serde_json::json;
 use std::{
     fs,
@@ -403,20 +403,10 @@ fn find_helper(explicit: Option<&Path>, arch: &str) -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        // Installed macOS app: Resources/linux/<arch>/nexus-daemon. Check this before the
-        // sibling daemon, which is a macOS executable when the GUI runs on macOS.
-        if let Some(contents) = directory.parent() {
-            candidates.push(
-                contents
-                    .join("Resources/linux")
-                    .join(arch)
-                    .join("nexus-daemon"),
-            );
-        }
-        candidates.push(directory.join("nexus-daemon"));
+    if let Ok(exe) = std::env::current_exe() {
+        // Portable Windows/Linux folder and installed macOS app both expose
+        // `Resources/linux/<arch>`; the shared helper keeps the two clients in sync.
+        candidates.extend(linux_helper_candidates(&exe, arch));
     }
     if let Ok(current) = std::env::current_dir() {
         candidates.push(

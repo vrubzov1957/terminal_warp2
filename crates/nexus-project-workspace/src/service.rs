@@ -8,7 +8,6 @@ use crate::{
     },
     registry::WorkspaceRegistry,
 };
-use directories::ProjectDirs;
 use nexus_domain::AppConfig;
 use nexus_session::ShellProfile;
 use serde::Serialize;
@@ -32,9 +31,9 @@ pub struct ProjectWorkspaceService {
 impl ProjectWorkspaceService {
     #[must_use]
     pub fn open_default() -> Self {
-        let registry_path = ProjectDirs::from("dev", "nexus", "NexusTerminal").map_or_else(
+        let registry_path = nexus_domain::paths::data_dir().map_or_else(
             || std::env::temp_dir().join("nexus-project-workspaces.sqlite3"),
-            |dirs| dirs.data_local_dir().join("project-workspaces.sqlite3"),
+            |directory| directory.join("project-workspaces.sqlite3"),
         );
         Self {
             registry: WorkspaceRegistry::new(registry_path),

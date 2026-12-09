@@ -11,6 +11,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/toolchain.sh"
+. "$ROOT/scripts/lib/package.sh"
 
 APP_NAME="Nexus Terminal"
 STAGE="$ROOT/dist/$APP_NAME"
@@ -79,10 +80,20 @@ export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
+# The GUI is only a view over daemon-owned panes: the portable folder must carry the daemon and
+# the thin CLI as well as the app. The daemon uses the same Ghostty DLL as the app.
+DAEMON="$ROOT/target/release/nexus-daemon.exe"
+CLI="$ROOT/target/release/nexus.exe"
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-daemon --release --features vt-ghostty
+"$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-cli --release
+[[ -s "$DAEMON" ]] || fail "release build did not produce $DAEMON" "inspect the cargo output above"
+[[ -s "$CLI" ]] || fail "release build did not produce $CLI" "inspect the cargo output above"
 
 rm -rf "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses"
 cp "$EXE" "$STAGE/nexus-terminal.exe"
+cp "$DAEMON" "$STAGE/nexus-daemon.exe"
+cp "$CLI" "$STAGE/nexus.exe"
 cp "$GHOSTTY_VT_DLL" "$STAGE/ghostty-vt.dll"
 
 # Bundle payloads. Themes, shell-integration and the mascot frames are compiled into the
@@ -92,6 +103,8 @@ cp -R assets/themes "$RESOURCES/themes"
 cp -R assets/shell-integration "$RESOURCES/shell-integration"
 cp -R assets/skills "$RESOURCES/skills"
 cp -R assets/mascot "$RESOURCES/mascot"
+# Remote installs from Windows use the same static x86_64 helper as the macOS app.
+stage_linux_helper "$RESOURCES/linux"
 
 # Local command tips are progressive enhancement: if the pinned Cactus/Needle artifacts were
 # prepared, bundle them; otherwise the app stays fully usable and logs that the optional
@@ -176,15 +189,31 @@ so you can delete or move this folder at any time.
 Layout
 ------
   nexus-terminal.exe        the application
-  ghostty-vt.dll            libghostty-vt runtime (required next to the exe)
+  nexus-daemon.exe          the background PTY/layout owner (started automatically)
+  nexus.exe                 the CLI client (the daemon adds this folder to each shell PATH)
+  ghostty-vt.dll            libghostty-vt runtime (required next to the exes)
   Resources/skills          bundled skill catalog
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
   Resources/mascot          mascot frame definitions
   Resources/models          optional local command-tip model (absent unless prepared)
   Resources/cactus          optional Cactus native runtime (absent unless prepared)
+  Resources/linux/x86_64/nexus-daemon  static helper uploaded by `nexus server install`
   licenses/                 third-party licenses
   nexus-terminal.ico        icon for shortcuts and taskbar pinning
+
+CLI
+---
+The daemon prepends this folder to PATH inside every pane, so `nexus` works immediately:
+
+    .
+exus.exe version
+    .
+exus.exe new work
+    .
+exus.exe split
+
+From a normal PowerShell window, use the full path or add this folder to PATH.
 
 This is an unsigned build, so Windows SmartScreen may warn on first launch.
 TXT
@@ -204,5 +233,6 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(path, f"{folder}/{path.relative_to(stage).as_posix()}")
 PY
 
+python3 "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE"
 echo "Created dist/$APP_NAME/ (runnable folder)"
 echo "Created dist/$(basename "$ARCHIVE")"

@@ -1,10 +1,10 @@
-name: Build unsigned macOS release
+name: Build unsigned desktop releases
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version label for the artifact
+        description: Version label for the artifacts
         required: true
         default: 0.3.0-alpha.1
 
@@ -12,7 +12,35 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  # One static helper is shared by all desktop packages. The release artifacts must contain the
+  # daemon their CLI uploads to remote Linux hosts; the helper job builds the x86_64 musl binary
+  # once instead of requiring Zig on every packaging runner.
+  linux-helper:
+    name: Linux helper (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+      - name: Build the static helper
+        run: ./scripts/build-linux-helper.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-linux-helper
+          path: dist/linux-helper
+          if-no-files-found: error
+
+  package-macos:
+    name: macOS .app
+    needs: linux-helper
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -21,6 +49,10 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexus-linux-helper
+          path: dist/linux-helper
       - name: Install icon dependency
         run: python3 -m pip install --break-system-packages Pillow
       - name: Package
@@ -32,3 +64,60 @@ jobs:
           path: dist/Nexus-Terminal-macos-unsigned.zip
           if-no-files-found: error
 
+  package-windows:
+    name: Windows portable
+    needs: linux-helper
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexus-linux-helper
+          path: dist/linux-helper
+      - name: Package
+        shell: bash
+        run: ./scripts/package-windows.sh
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus-Terminal-${{ inputs.version }}-Windows-portable
+          path: dist/Nexus-Terminal-windows-portable.zip
+          if-no-files-found: error
+
+  package-linux:
+    name: Linux portable
+    needs: linux-helper
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexus-linux-helper
+          path: dist/linux-helper
+      - name: Package
+        run: ./scripts/package-linux.sh
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus-Terminal-${{ inputs.version }}-Linux-x86_64
+          path: dist/Nexus-Terminal-linux-x86_64.tar.gz
+          if-no-files-found: error

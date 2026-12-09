@@ -4195,7 +4195,6 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "nexus-activity"
 version = "0.3.0"
 dependencies = [
- "directories",
  "nexus-domain",
  "nexus-platform-memory",
  "serde",
@@ -4397,7 +4396,6 @@ dependencies = [
 name = "nexus-history"
 version = "0.3.0"
 dependencies = [
- "directories",
  "flume",
  "nexus-domain",
  "parking_lot",
@@ -4489,7 +4487,6 @@ dependencies = [
 name = "nexus-mcp"
 version = "0.3.0"
 dependencies = [
- "directories",
  "keyring",
  "nexus-context",
  "nexus-domain",
@@ -4516,7 +4513,6 @@ name = "nexus-output-store"
 version = "0.3.0"
 dependencies = [
  "crc32fast",
- "directories",
  "flate2",
  "flume",
  "nexus-domain",
@@ -4567,7 +4563,6 @@ name = "nexus-project-workspace"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "directories",
  "nexus-domain",
  "nexus-session",
  "pretty_assertions",
@@ -4613,9 +4608,9 @@ name = "nexus-skills"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "directories",
  "flume",
  "mlua",
+ "nexus-domain",
  "nexus-process",
  "once_cell",
  "parking_lot",
@@ -4637,7 +4632,6 @@ name = "nexus-ssh"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "directories",
  "flume",
  "keyring",
  "nexus-domain",

@@ -12,7 +12,6 @@ use crate::{
     },
     runtime::{MiniAppRuntimeEvent, PermissionBroker, execute},
 };
-use directories::ProjectDirs;
 use parking_lot::{Mutex, RwLock};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -1237,15 +1236,11 @@ fn append_compat_warnings(
 }
 
 fn default_roots(config: &SkillServiceConfig) -> (PathBuf, PathBuf, Vec<PathBuf>) {
-    let project_dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal");
-    let data_directory = project_dirs.as_ref().map_or_else(
-        || {
-            env::var_os("HOME")
-                .map_or_else(|| PathBuf::from("."), PathBuf::from)
-                .join(".nexus-terminal")
-        },
-        |dirs| dirs.data_local_dir().to_path_buf(),
-    );
+    let data_directory = nexus_domain::paths::data_dir().unwrap_or_else(|| {
+        env::var_os("HOME")
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+            .join(".nexus-terminal")
+    });
     let managed = data_directory.join("skills");
     let catalog = config
         .catalog_cache_dir
@@ -1264,10 +1259,14 @@ fn bundled_skill_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/skills")];
     if let Ok(executable) = env::current_exe()
         && let Some(executable_dir) = executable.parent()
-        && let Some(contents_dir) = executable_dir.parent()
     {
-        roots.push(contents_dir.join("Resources/skills"));
-        roots.push(contents_dir.join("share/nexus-terminal/skills"));
+        // Portable Windows/Linux folder: Resources next to the executable. macOS keeps the same
+        // payload under Contents/Resources, one level above Contents/MacOS.
+        roots.push(executable_dir.join("Resources/skills"));
+        if let Some(contents_dir) = executable_dir.parent() {
+            roots.push(contents_dir.join("Resources/skills"));
+            roots.push(contents_dir.join("share/nexus-terminal/skills"));
+        }
     }
     roots
 }

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/package.sh"
 APP_NAME="Nexus Terminal"
 BUNDLE="$ROOT/dist/$APP_NAME.app"
 CONTENTS="$BUNDLE/Contents"
@@ -43,6 +44,8 @@ require_file "third_party/cactus/LICENSE-CACTUS" \
   "tracked license file is missing; restore with \`git restore third_party/cactus/LICENSE-CACTUS\`"
 require_file "third_party/needle/LICENSE-NEEDLE" \
   "tracked license file is missing; restore with \`git restore third_party/needle/LICENSE-NEEDLE\`"
+command -v python3 >/dev/null 2>&1 ||
+  fail "python3 is required for the post-package verifier" "install Python 3 and make sure 'python3' resolves"
 
 cd "$ROOT"
 if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
@@ -78,16 +81,9 @@ cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
 cp -R assets/skills "$CONTENTS/Resources/skills"
 
-# The Linux helper is what `nexus server install ssh://...` uploads. It is built separately with
-# scripts/build-linux-helper.sh so packaging the macOS app does not require a cross toolchain.
-# Missing artifacts are a warning: the CLI can still point at --daemon-binary or target/release.
-if [[ -d dist/linux-helper ]]; then
-  mkdir -p "$CONTENTS/Resources/linux"
-  cp -R dist/linux-helper/. "$CONTENTS/Resources/linux/"
-else
-  echo "Warning: dist/linux-helper is missing; remote-install will need --daemon-binary" >&2
-  echo "         optional fix: scripts/build-linux-helper.sh" >&2
-fi
+# The Linux helper is what `nexus server install ssh://...` uploads. The shared helper uses a
+# prebuilt dist/linux-helper (release jobs download it) or builds the x86_64 musl artifact.
+stage_linux_helper "$CONTENTS/Resources/linux"
 
 # Local command tips are progressive enhancement. If the pinned Cactus/Needle
 # artifacts were prepared, bundle them; otherwise the app remains fully usable
@@ -118,5 +114,8 @@ codesign --force --sign - "$SERVER_APP"
 codesign --force --deep --sign - "$BUNDLE"
 mkdir -p dist
 
+codesign --verify --deep --strict "$BUNDLE"
 ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "dist/Nexus-Terminal-macos-unsigned.zip"
+python3 "$ROOT/scripts/verify-package.py" macos "$BUNDLE" \
+  --archive "dist/Nexus-Terminal-macos-unsigned.zip"
 echo "Created dist/Nexus-Terminal-macos-unsigned.zip"

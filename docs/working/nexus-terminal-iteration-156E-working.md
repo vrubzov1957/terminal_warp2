@@ -1,0 +1,117 @@
+# Working document: iteration 156E — desktop packaging completeness
+
+> Document status: in progress
+> Started: 2026-12-09 · Last updated: 2026-12-09
+> This is the iteration's memory. After context compaction, re-read it in full and compare it with `git status`. It must describe the real state of the working tree, not intentions.
+
+## 1. Task
+
+| # | Task item | Acceptance criterion (verifiable) | State | Evidence |
+|---|---|---|---|---|
+| 1 | Audit the macOS `.app` produced by `just package-macos` | The bundle and zip contain the GUI, daemon, CLI, nested `Nexus Server.app` and the static Linux helper; signatures and plists are valid | done | `verify-package.py macos` passed; `codesign --verify --deep --strict` passed; zip hashes match the bundle |
+| 2 | Finish the Windows portable package | Stage contains `nexus-terminal.exe`, `nexus-daemon.exe`, `nexus.exe`, `ghostty-vt.dll`, `Resources/linux/x86_64/nexus-daemon`, assets and licenses; verifier passes | in progress | `package-windows.sh` builds/copies all three binaries and the helper; no real Windows package produced yet |
+| 3 | Add a Linux portable package | A new script stages the GUI, daemon, CLI, resources, desktop entry/icon and helper, then creates a `.tar.gz`; verifier passes | in progress | `scripts/package-linux.sh` added; cannot run on macOS |
+| 4 | Make hidden resources and helper discoverable in portable layouts | `Resources/...` next to the executable and `Resources/linux/<arch>` are checked by skills, Cactus and both helper resolvers | done (unit/code) | `linux_helper_candidates` plus tests; skills/Cactus portable roots added |
+| 5 | Add a post-package verifier and static contracts | Packaging fails when a required runtime file or archive member is missing; static validation guards the markers | done | `scripts/verify-package.py`; `packaging_contracts()` in `static-validate.py` passed |
+| 6 | Build release automation for all desktop targets | One helper job builds the shared static helper; macOS, Windows and Linux jobs download it, package and upload artifacts | done (workflow) | `.github/workflows/release.yml` |
+| 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | in progress | Two Windows compile regressions fixed locally; full Windows test/package/harness re-run pending |
+| 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | in progress | this document; README/report/CHANGELOG pending |
+
+States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
+
+## 2. Initial repository state
+
+- Branch and commit at start: `packaging/windows-linux`, based on `main` at `07f51f0` (`Let the daemon own the layout and the CLI mutate it`).
+- Uncommitted changes at start (`git status`): none; the tree was clean.
+- Previous iteration 156C-2 is committed and pushed; its macOS visual run and 903-test gate are recorded in the 156C report.
+- `repo_recon.py` output: Rust workspace with GPUI/nexus crates, macOS and Windows packaging scripts, and a macOS-only release workflow.
+- The Windows copy of this repository was on an older detached commit (`4914bc2`); it was fast-forwarded to `07f51f0` before testing.
+- The existing macOS package in `dist/` was produced before this branch and was used as the first verifier target.
+
+## 3. Code map
+
+| File / module | Responsibility | What to change | What to verify |
+|---|---|---|---|
+| `scripts/verify-package.py` | Structural post-package verification | New; checks executable magic, required payloads, plists and archive members | macOS bundle passes; missing-file cases fail |
+| `scripts/lib/package.sh` | Shared staging helper | New; stage `dist/linux-helper` or build it | macOS/Windows/Linux scripts source it |
+| `scripts/package-macos.sh` | macOS bundle/zip | Require helper, verify signature and run verifier | Bundle and zip still valid |
+| `scripts/package-windows.sh` | Windows portable folder/zip | Build and copy daemon + CLI, stage helper, update README, verify | Verifier passes on Windows |
+| `scripts/package-linux.sh` | Linux portable folder/tar.gz | New; build GUI/daemon/CLI, stage resources, desktop entry, helper and archive | `bash -n`; Linux run and verifier |
+| `crates/nexus-client/src/remote.rs` | Remote helper resolution | Check portable `Resources/linux` before the app-bundle parent; share candidates | Unit test |
+| `crates/nexus-cli/src/commands/server.rs` | CLI helper resolution | Use the shared candidate list | `nexus-cli` check |
+| `crates/nexus-skills/src/service.rs` | Bundled skill roots | Check `Resources/skills` next to the executable | Code review/build |
+| `crates/nexus-cactus-runtime/src/lib.rs` | Bundled model/runtime roots | Check `Resources/...` next to the executable | Code review/build |
+| `.github/workflows/release.yml` | Release artifacts | Helper job plus macOS/Windows/Linux package jobs | YAML review; real jobs pending |
+| `scripts/visual_test.py` | Desktop visual harness | Add a Windows Popen/capture path and isolated data dirs; keep macOS PTY/CoreGraphics path unchanged | macOS smoke run; Windows launch/screenshots |
+| `crates/nexus-domain/src/paths.rs` | App directories | `NEXUS_DATA_DIR`/`NEXUS_CONFIG_DIR`/`NEXUS_CACHE_DIR` overrides shared by GUI, daemon, CLI and stores | Unit/build; Windows isolation |
+| `scripts/static-validate.py` | Repository contracts | Add `packaging_contracts()` | Static validation passes |
+| `Justfile`, `Makefile`, `README.md` | Developer entry points/docs | Add `package-linux`, document all package commands | `just --list`, static validation |
+
+## 4. Hypotheses and checks
+
+| # | Hypothesis about the cause | How to check | Result | Conclusion |
+|---|---|---|---|---|
+| H1 | The Windows package omits the daemon and CLI | Read `package-windows.sh` and list `dist/Nexus Terminal` | Confirmed: only `nexus-terminal.exe` and `ghostty-vt.dll` were copied | confirmed |
+| H2 | Portable helper lookup only checks the macOS app layout | Read `find_remote_helper` and `find_helper` | Confirmed: both checked `executable_dir.parent()/Resources/linux`, not `executable_dir/Resources/linux` | confirmed |
+| H3 | Portable `Resources` next to the exe is not searched by skills/Cactus | Read `bundled_skill_roots` and `discover_*` | Confirmed: both went to the parent directory first | confirmed |
+| H4 | The visual harness is macOS-only | Read `visual_test.py` for `pty`, `fcntl`, CoreGraphics/Swift | Confirmed: PTY and window discovery are Unix/macOS-specific | confirmed |
+
+## 5. Work plan
+
+- [x] Step 1 — Add the shared Linux-helper staging helper and post-package verifier.
+- [x] Step 2 — Fix portable helper and `Resources` resolution in the client, CLI, skills and Cactus.
+- [x] Step 3 — Add daemon + CLI + helper to the Windows package and verify it.
+- [x] Step 4 — Add the Linux portable package script and `just package-linux`/`make package-linux`.
+- [x] Step 5 — Add the three-platform release workflow and static packaging contracts.
+- [~] Step 6 — Run the real Windows test/build/package/harness and fix regressions. Remaining: Windows full test result, package run, harness/screenshots.
+- [ ] Step 7 — Finish 156E docs/report/CHANGELOG and merge the branch only after Windows verification.
+
+Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
+
+## 6. Decisions, risks, must-not-break
+
+- Decision: packaging uses one shared x86_64 static Linux helper; the user explicitly accepted x86_64 only. No new ADR: this follows the existing remote-install design.
+- Decision: release jobs build the helper once and download it into each package, instead of requiring Zig on the Windows and macOS packaging runners.
+- Decision: keep Windows and Linux as portable runnable folders plus archives; do not add an installer or package-manager repository.
+- Decision: the visual harness must gain a Windows launch/capture path without changing the macOS path. No new ADR unless the capture architecture itself changes.
+- Risk: `package-windows.sh` now cross-builds the daemon with `vt-ghostty`; the DLL must be next to both exes.
+- Risk: the Linux package depends on system X11/Wayland/font libraries; the README must name them.
+- Must not break: the existing macOS signing/bundle, the 156C-2 layout tests, the visual harness macOS behavior, and the remote-helper ELF validation.
+- Must not break: no host addresses or personal paths in `docs/**/*.md`.
+
+## 7. Open questions
+
+- Question: can the Windows runner build the daemon and the CLI with the pinned toolchain? → current Windows full test/build is the evidence; fall back to a smaller daemon-only regression test if the full workspace has unrelated Unix-only failures.
+- Question: does `visual-test-capture` render frames on Windows via GPUI? → test on the Windows host; if not, record the limitation and still package/verify.
+
+## 8. Verification log
+
+| Date and time | Command | Result | Notes |
+|---|---|---|---|
+| 2026-12-09 | `python3 scripts/verify-package.py macos "dist/Nexus Terminal.app" --archive dist/Nexus-Terminal-macos-unsigned.zip` | passed | 15 checks; daemon, CLI, nested server app and helper present |
+| 2026-12-09 | `codesign --verify --deep --strict "dist/Nexus Terminal.app"` | passed | ad-hoc signature valid |
+| 2026-12-09 | `unzip -l dist/Nexus-Terminal-macos-unsigned.zip` | passed | required members present; hashes match the bundle |
+| 2026-12-09 | `cargo test -p nexus-client --lib remote` | passed | 6 tests, including the new candidate-path test |
+| 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-cli -p nexus-skills -p nexus-cactus-runtime` | passed | portable-path changes compile |
+| 2026-12-09 | `python3 scripts/static-validate.py` | passed | `packaging_contracts()` active |
+| 2026-12-09 | Windows `cargo test --workspace` | failed (compile) | `nexus-client` called macOS-only `launch_daemon` and Unix-only `nexus_process::current_uid`; both fixed with non-macOS/`not(unix)` fallbacks |
+| 2026-12-09 | `cargo metadata --offline --config 'resolver.lockfile-path="Cargo.lock"'` | passed | refreshed the tracked root lockfile for the `nexus-skills → nexus-domain` edge |
+| 2026-12-09 | `python3 scripts/static-validate.py` | passed | 85,497 files; packaging and lockfile contracts satisfied |
+| 2026-12-09 | `python3 -m py_compile scripts/visual_test.py` | passed | Windows Popen/capture path added; macOS PTY path preserved |
+| 2026-12-09 | `python3 scripts/visual_test.py --help` | passed | harness imports cleanly on macOS after the platform split |
+| 2026-12-09 | `bash -n scripts/package-macos.sh scripts/package-windows.sh scripts/package-linux.sh scripts/lib/package.sh` | passed | shell syntax |
+
+## 9. Step log
+
+- 2026-12-09 — Audited the macOS bundle and zip; found and fixed the portable helper/Resources lookup gaps; added the shared helper staging and verifier; added Windows daemon/CLI/helper and Linux packaging; added release jobs and static contracts.
+- 2026-12-09 — The first real Windows `cargo test --workspace` exposed two cross-platform compile errors: the client required macOS `launch_daemon` and Unix `current_uid`. Added a direct-spawn fallback for non-macOS and a PID-based owner token for non-Unix hosts.
+- 2026-12-09 — Windows known-folder resolution ignores `HOME`, so the harness could not isolate data. Added `nexus_domain::paths` overrides (`NEXUS_DATA_DIR`, `NEXUS_CONFIG_DIR`, `NEXUS_CACHE_DIR`) and routed `AppConfig`, activity, output, history, SSH, project-workspace, skills and MCP stores through them.
+- 2026-12-09 — Gave `visual_test.py` a Windows launch path (Popen with piped stdout, `taskkill` cleanup, no native window probe, app-render captures as evidence) while keeping the macOS PTY/CoreGraphics path unchanged. Next: push the branch, re-run tests/build/package/harness on Windows, rebuild the macOS bundle, write the 156E report, then merge.
+
+## 10. Remaining work
+
+1. Commit and push `packaging/windows-linux`; check it out on the Windows host.
+2. Run full Windows tests, package and the visual harness; fix failures.
+3. Rebuild/verify the macOS app with `just package-macos`.
+4. Write the 156E report and CHANGELOG entries; run `check_report.py`.
+5. Merge to `main` only after Windows and macOS verification is green.

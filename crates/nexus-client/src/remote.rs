@@ -549,10 +549,22 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     Ok(line.lines().next().unwrap_or_default().trim().to_owned())
 }
 
+/// A stable, per-process owner token for the short forward-socket directory. Unix uses the real
+/// uid; Windows has no uid, so the process id keeps concurrent isolated tunnels distinct.
+#[cfg(unix)]
+fn local_forward_owner() -> u32 {
+    nexus_process::current_uid().unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn local_forward_owner() -> u32 {
+    std::process::id()
+}
+
 /// macOS `sockaddr_un` is about 104 bytes, so the forward socket gets the same hash + `/tmp`
 /// treatment as the local daemon endpoint.
 fn local_forward_path(endpoint: &str) -> io::Result<String> {
-    let uid = nexus_process::current_uid().unwrap_or(0);
+    let uid = local_forward_owner();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in endpoint.as_bytes() {
         hash ^= u64::from(*byte);
@@ -790,6 +802,36 @@ fn remote_arch(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     }
 }
 
+/// Candidate paths for a Linux helper shipped with a desktop package.
+///
+/// A macOS app keeps it under `Contents/Resources/linux/<arch>`. The portable Windows and Linux
+/// folders put `Resources/linux/<arch>` next to the executable. The sibling daemon is the last
+/// candidate because it is the local platform binary on a non-Linux host; `is_linux_elf` rejects
+/// it when the architecture does not match.
+#[must_use]
+pub fn linux_helper_candidates(executable: &Path, arch: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let Some(directory) = executable.parent() else {
+        return candidates;
+    };
+    candidates.push(
+        directory
+            .join("Resources/linux")
+            .join(arch)
+            .join("nexus-daemon"),
+    );
+    if let Some(contents) = directory.parent() {
+        candidates.push(
+            contents
+                .join("Resources/linux")
+                .join(arch)
+                .join("nexus-daemon"),
+        );
+    }
+    candidates.push(directory.join("nexus-daemon"));
+    candidates
+}
+
 /// Find the Linux helper that matches the app bundle. This intentionally checks the installed
 /// app's `Resources/linux/<arch>` first; a debug tree falls back to the build directories.
 pub fn find_remote_helper(arch: &str) -> Result<PathBuf, RemoteError> {
@@ -802,18 +844,8 @@ pub fn find_remote_helper(arch: &str) -> Result<PathBuf, RemoteError> {
             candidates.push(path);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        if let Some(contents) = directory.parent() {
-            candidates.push(
-                contents
-                    .join("Resources/linux")
-                    .join(arch)
-                    .join("nexus-daemon"),
-            );
-        }
-        candidates.push(directory.join("nexus-daemon"));
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(linux_helper_candidates(&exe, arch));
     }
     if let Ok(current) = std::env::current_dir() {
         candidates.push(
@@ -1079,6 +1111,36 @@ mod tests {
             SshEndpoint::parse("https://build.example"),
             Err(RemoteError::UnsupportedTransport(_))
         ));
+    }
+
+    #[test]
+    fn linux_helper_candidates_cover_portable_and_app_bundles() {
+        let portable = Path::new("/opt/Nexus Terminal/nexus");
+        let candidates = linux_helper_candidates(portable, "x86_64");
+        assert_eq!(
+            candidates[0],
+            Path::new("/opt/Nexus Terminal/Resources/linux/x86_64/nexus-daemon")
+        );
+        assert_eq!(
+            candidates[1],
+            Path::new("/opt/Resources/linux/x86_64/nexus-daemon")
+        );
+        assert_eq!(candidates[2], Path::new("/opt/Nexus Terminal/nexus-daemon"));
+
+        let app = Path::new("/Applications/Nexus Terminal.app/Contents/MacOS/nexus");
+        let candidates = linux_helper_candidates(app, "aarch64");
+        assert_eq!(
+            candidates[0],
+            Path::new(
+                "/Applications/Nexus Terminal.app/Contents/MacOS/Resources/linux/aarch64/nexus-daemon"
+            )
+        );
+        assert_eq!(
+            candidates[1],
+            Path::new(
+                "/Applications/Nexus Terminal.app/Contents/Resources/linux/aarch64/nexus-daemon"
+            )
+        );
     }
 
     #[test]

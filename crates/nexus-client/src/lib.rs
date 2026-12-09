@@ -9,8 +9,8 @@ pub mod remote;
 pub use remote::{
     HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteHost,
     RemoteHostStore, SshEndpoint, check_hosts, connect_endpoint, connect_remote,
-    find_remote_helper, host_matches, looks_like_endpoint, spawn_remote_helper_updater,
-    update_remote_helper,
+    find_remote_helper, host_matches, linux_helper_candidates, looks_like_endpoint,
+    spawn_remote_helper_updater, update_remote_helper,
 };
 
 use flume::{Receiver, Sender};
@@ -1673,6 +1673,12 @@ fn spawn_daemon(paths: &DaemonPaths) -> Result<(), DaemonError> {
         paths.remove_record();
     }
     Ok(())
+}
+
+/// Non-macOS hosts have no launchd ownership problem: a detached child is already independent.
+#[cfg(not(target_os = "macos"))]
+fn launch_daemon(paths: &DaemonPaths, binary: &Path) -> Result<(), DaemonError> {
+    spawn_direct(paths, binary)
 }
 
 /// Arguments every platform uses to start the daemon. The daemon derives its own record, log

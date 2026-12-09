@@ -28,10 +28,8 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import json
 import os
-import pty
 import shutil
 import signal
 import subprocess
@@ -42,8 +40,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+if sys.platform != "win32":  # pragma: no branch - one platform per run
+    import fcntl
+    import pty
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BINARY = REPO_ROOT / "target" / "debug" / "nexus-terminal"
+EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
+BINARY = REPO_ROOT / "target" / "debug" / f"nexus-terminal{EXE_SUFFIX}"
 STARTUP_MARKERS = (
     b"registered bundled Hack terminal font family",
     b"Nexus Terminal",
@@ -55,10 +58,15 @@ LOG_TAIL_BYTES = 256 * 1024
 def window_for_pid(pid: int) -> dict | None:
     """Return the largest on-screen Nexus window as a plain dict.
 
+    Only macOS exposes a non-invasive window probe here. Windows and Linux runs rely on the
+    application's own render captures, which the harness already records.
+
     `kCGWindowOwnerPID` casts have been unreliable on recent macOS builds (the shutdown probe
     hit the same problem), so the owner name is the primary match. Only one harness instance runs
     at a time, which makes that safe; the pid is still recorded for diagnostics.
     """
+    if sys.platform != "darwin":
+        return None
     swift = """
 import CoreGraphics
 import Foundation
@@ -168,12 +176,7 @@ def seed_remote_host(home: Path, spec: str) -> None:
     label, _, endpoint = spec.partition("=")
     if not label or not endpoint:
         raise SystemExit(f"invalid --seed-remote-host {spec!r}; expected label=endpoint")
-    data = (
-        home
-        / "Library"
-        / "Application Support"
-        / "dev.nexus.NexusTerminal"
-    )
+    data = app_data_dir(home)
     data.mkdir(parents=True, exist_ok=True)
     path = data / "hosts.json"
     inventory = {"schema_version": 1, "hosts": []}
@@ -224,14 +227,7 @@ def seed_ssh_host(home: Path, spec: str) -> None:
         0,
     ]
     stamp_text = ",\n    ".join(str(part) for part in stamp)
-    data = (
-        home
-        / "Library"
-        / "Application Support"
-        / "dev.nexus.NexusTerminal"
-        / "infrastructure"
-        / "default"
-    )
+    data = app_data_dir(home) / "infrastructure" / "default"
     hosts = data / "hosts"
     hosts.mkdir(parents=True, exist_ok=True)
     (data / "nexus.workspace.toml").write_text(
@@ -269,13 +265,50 @@ def math_seconds(milliseconds: int) -> float:
 def app_data_dir(home: Path) -> Path:
     """Return the app data directory the isolated process will use.
 
-    macOS uses `~/Library/Application Support/dev.nexus.NexusTerminal`; the harness also sets
-    `XDG_DATA_HOME`, which is where `directories` looks on Linux. Both are derived from the
-    isolated HOME, so every path stays inside the test tree.
+    macOS uses `~/Library/Application Support/dev.nexus.NexusTerminal`. Linux derives its path
+    from `XDG_DATA_HOME`. Windows ignores `HOME`, so the path lives under the isolated profile
+    and is passed explicitly as `NEXUS_DATA_DIR`, which the shared `nexus_domain::paths`
+    resolver honours.
     """
+    if sys.platform == "win32":
+        return home / "AppData" / "Local" / "dev.nexus.NexusTerminal"
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "dev.nexus.NexusTerminal"
     return home / ".local" / "share" / "dev.nexus.NexusTerminal"
+
+
+def app_config_dir(home: Path) -> Path:
+    """Return the directory that owns `config.toml` for the isolated process."""
+    if sys.platform == "win32":
+        return home / "AppData" / "Roaming" / "dev.nexus.NexusTerminal"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "dev.nexus.NexusTerminal"
+    return home / ".config" / "dev.nexus.NexusTerminal"
+
+
+def app_cache_dir(home: Path) -> Path:
+    """Return the cache directory for the isolated process."""
+    if sys.platform == "win32":
+        return home / "AppData" / "Local" / "dev.nexus.NexusTerminal" / "cache"
+    if sys.platform == "darwin":
+        return home / "Library" / "Caches" / "dev.nexus.NexusTerminal"
+    return home / ".cache" / "dev.nexus.NexusTerminal"
+
+
+def isolated_environment(home: Path) -> dict[str, str]:
+    """Environment variables that keep every process inside the isolated profile."""
+    return {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "NEXUS_DATA_DIR": str(app_data_dir(home)),
+        "NEXUS_CONFIG_DIR": str(app_config_dir(home)),
+        "NEXUS_CACHE_DIR": str(app_cache_dir(home)),
+    }
 
 
 def daemon_record(home: Path) -> Path:
@@ -306,6 +339,13 @@ def stop_daemon(home: Path) -> None:
         pid = int(payload["pid"])
         endpoint = str(payload["endpoint"])
     except (OSError, ValueError, KeyError, TypeError):
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+        )
         return
     if sys.platform == "darwin":
         service = f"gui/{os.getuid()}/{daemon_job_label(endpoint)}"
@@ -449,12 +489,15 @@ class Session:
     capture_interval_ms: int = 500
     capture_limit: int = 240
     master: int | None = None
+    proc: subprocess.Popen | None = None
     pid: int = -1
     daemon_pid: int | None = None
     done: threading.Event = field(default_factory=threading.Event)
     rss_samples: list[int] = field(default_factory=list)
 
     def _sample_memory(self) -> None:
+        if sys.platform == "win32":
+            return
         pid = self.pid
         while not self.done.is_set() and pid > 0:
             try:
@@ -471,13 +514,21 @@ class Session:
                 return
             self.done.wait(0.5)
 
+    def _exited(self) -> bool:
+        """Whether the app process has exited, without blocking."""
+        if self.proc is not None:
+            return self.proc.poll() is not None
+        if self.pid <= 0:
+            return True
+        try:
+            return os.waitpid(self.pid, os.WNOHANG)[0] == self.pid
+        except ChildProcessError:
+            return True
+
     def start(self) -> bool:
         env = dict(os.environ)
+        env.update(isolated_environment(self.home))
         env.update(
-            HOME=str(self.home),
-            XDG_DATA_HOME=str(self.home / ".local" / "share"),
-            XDG_CONFIG_HOME=str(self.home / ".config"),
-            XDG_CACHE_HOME=str(self.home / ".cache"),
             NEXUS_VISUAL_TEST="1",
             NEXUS_VISUAL_TEST_CAPTURE_DIR=str(self.capture_dir),
             NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS=str(self.capture_interval_ms),
@@ -507,36 +558,61 @@ class Session:
                 "nexus_client=debug,nexus_daemon=info"
             ),
         )
-        pid, master = pty.fork()
-        if pid == 0:  # pragma: no cover - child process
-            try:
-                os.execvpe(str(self.binary), [str(self.binary)], env)
-            except Exception as error:
-                print(f"[visual-test] exec failed: {error}", file=sys.stderr)
-                os._exit(127)
-        self.pid, self.master = pid, master
-        flags = fcntl.fcntl(master, fcntl.F_GETFL)
-        fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        if sys.platform == "win32":
+            # Windows has no PTY fork. The app writes its log to stdout, which is all the
+            # harness needs: scripted commands, actions and captures arrive through the
+            # NEXUS_VISUAL_TEST_* environment, not through the console.
+            self.proc = subprocess.Popen(
+                [str(self.binary)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.pid = self.proc.pid
 
-        def reader() -> None:
-            with self.log_path.open("wb") as sink:
-                while not self.done.is_set():
-                    try:
-                        chunk = os.read(master, 65536)
-                    except BlockingIOError:
-                        time.sleep(0.02)
-                        continue
-                    except OSError as error:
-                        if error.errno in (errno.EIO, errno.EBADF):
+            def reader() -> None:
+                assert self.proc is not None and self.proc.stdout is not None
+                with self.log_path.open("wb") as sink:
+                    while True:
+                        chunk = self.proc.stdout.read(65536)
+                        if not chunk:
                             break
-                        raise
-                    if not chunk:
-                        break
-                    sink.write(chunk)
-                    sink.flush()
-                    self.chunks.append(chunk)
+                        sink.write(chunk)
+                        sink.flush()
+                        self.chunks.append(chunk)
 
-        threading.Thread(target=reader, daemon=True).start()
+            threading.Thread(target=reader, daemon=True).start()
+        else:
+            pid, master = pty.fork()
+            if pid == 0:  # pragma: no cover - child process
+                try:
+                    os.execvpe(str(self.binary), [str(self.binary)], env)
+                except Exception as error:
+                    print(f"[visual-test] exec failed: {error}", file=sys.stderr)
+                    os._exit(127)
+            self.pid, self.master = pid, master
+            flags = fcntl.fcntl(master, fcntl.F_GETFL)
+            fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+            def reader() -> None:
+                with self.log_path.open("wb") as sink:
+                    while not self.done.is_set():
+                        try:
+                            chunk = os.read(master, 65536)
+                        except BlockingIOError:
+                            time.sleep(0.02)
+                            continue
+                        except OSError as error:
+                            if error.errno in (errno.EIO, errno.EBADF):
+                                break
+                            raise
+                        if not chunk:
+                            break
+                        sink.write(chunk)
+                        sink.flush()
+                        self.chunks.append(chunk)
+
+            threading.Thread(target=reader, daemon=True).start()
         threading.Thread(target=self._sample_memory, daemon=True).start()
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -557,7 +633,7 @@ class Session:
                             pass
                     time.sleep(0.1)
                 return True
-            if self.pid > 0 and os.waitpid(self.pid, os.WNOHANG)[0] == self.pid:
+            if self._exited():
                 return False
             time.sleep(0.1)
         return False
@@ -566,6 +642,30 @@ class Session:
         if self.pid <= 0:
             self.done.set()
             return None
+        if self.proc is not None:
+            if self.quit_after_ms > 0:
+                try:
+                    code = self.proc.wait(timeout=15.0)
+                    self.done.set()
+                    return code
+                except subprocess.TimeoutExpired:
+                    pass
+            self.done.set()
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+            try:
+                return self.proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                try:
+                    return self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    return None
         if self.quit_after_ms > 0:
             # The GUI was asked to quit through the same AppKit path as Dock → Quit. Let it
             # finish and reap it; a timeout falls back to SIGTERM so a broken build cannot hang CI.
@@ -630,19 +730,14 @@ def external_environment(home: Path, binary: Path, shim_dir: Path) -> dict[str, 
     binary, and NEXUS_DAEMON_BIN points at the sibling daemon build for the autostart path.
     """
     env = dict(os.environ)
-    env.update(
-        HOME=str(home),
-        XDG_DATA_HOME=str(home / ".local" / "share"),
-        XDG_CONFIG_HOME=str(home / ".config"),
-        XDG_CACHE_HOME=str(home / ".cache"),
-        NEXUS_SESSION_BACKEND="daemon",
-    )
+    env.update(isolated_environment(home))
+    env.update(NEXUS_SESSION_BACKEND="daemon")
     entries = [str(shim_dir), str(binary.parent)]
     path = env.get("PATH", "")
     if path:
         entries.append(path)
     env["PATH"] = os.pathsep.join(entries)
-    daemon_bin = binary.parent / "nexus-daemon"
+    daemon_bin = binary.parent / f"nexus-daemon{EXE_SUFFIX}"
     if daemon_bin.is_file():
         env.setdefault("NEXUS_DAEMON_BIN", str(daemon_bin))
     return env
@@ -1065,7 +1160,7 @@ def main() -> int:
     cli_binary = (
         Path(args.cli_binary).expanduser().resolve()
         if args.cli_binary
-        else binary.parent / "nexus"
+        else binary.parent / f"nexus{EXE_SUFFIX}"
     )
     if external_specs and not cli_binary.is_file():
         print(
@@ -1084,7 +1179,7 @@ def main() -> int:
     if shim_dir.exists():
         shutil.rmtree(shim_dir)
     shim_dir.mkdir(parents=True)
-    if cli_binary.is_file():
+    if cli_binary.is_file() and sys.platform != "win32":
         os.symlink(cli_binary, shim_dir / "nexus")
     if args.seed_history:
         # The picker merges Nexus history with the shell's own history files. Seeding them here
@@ -1175,14 +1270,15 @@ def main() -> int:
     ]
 
     window = None
-    deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline:
-        window = window_for_pid(session.pid)
-        if window:
-            break
-        time.sleep(0.5)
-    if window is None:
-        print("[visual-test] FAIL: no on-screen window found for the process", file=sys.stderr)
+    if sys.platform == "darwin":
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            window = window_for_pid(session.pid)
+            if window:
+                break
+            time.sleep(0.5)
+        if window is None:
+            print("[visual-test] FAIL: no on-screen window found for the process", file=sys.stderr)
 
     screenshots: list[dict] = []
     for name, delay in shots:
@@ -1262,12 +1358,13 @@ def main() -> int:
         restored_screenshot: dict = {"name": "restored", "ok": False}
         if started_ok:
             restored_started = time.monotonic()
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline:
-                restored_window = window_for_pid(restored_session.pid)
-                if restored_window:
-                    break
-                time.sleep(0.5)
+            if sys.platform == "darwin":
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    restored_window = window_for_pid(restored_session.pid)
+                    if restored_window:
+                        break
+                    time.sleep(0.5)
             target = max(0.0, restored_started + args.relaunch_wait - time.monotonic())
             if target:
                 time.sleep(target)
@@ -1385,7 +1482,7 @@ def main() -> int:
     if restored and restored["screenshot"]["ok"]:
         print(f"[visual-test] restored screenshot: {restored['screenshot']['path']}")
 
-    if window is None or not captures:
+    if (sys.platform == "darwin" and window is None) or not captures:
         status = 3
     elif args.relaunch and not (
         restored

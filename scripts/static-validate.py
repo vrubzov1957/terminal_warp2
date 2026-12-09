@@ -978,7 +978,9 @@ def iteration_156c_lifecycle_contracts() -> None:
         "fn sha256_file",
     ):
         if marker not in remote:
-            fail(f"iteration-156C lifecycle contract: helper update marker lost ({marker!r})")
+            fail(
+                f"iteration-156C lifecycle contract: helper update marker lost ({marker!r})"
+            )
 
     cli_main = (ROOT / "crates/nexus-cli/src/main.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -990,25 +992,35 @@ def iteration_156c_lifecycle_contracts() -> None:
     server = (ROOT / "crates/nexus-cli/src/commands/server.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ("pub fn update(", "nexus_client::update_remote_helper", "pub fn restart("):
+    for marker in (
+        "pub fn update(",
+        "nexus_client::update_remote_helper",
+        "pub fn restart(",
+    ):
         if marker not in server:
-            fail(f"iteration-156C lifecycle contract: server command marker lost ({marker!r})")
+            fail(
+                f"iteration-156C lifecycle contract: server command marker lost ({marker!r})"
+            )
 
     app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
         encoding="utf-8", errors="replace"
     )
     if "spawn_remote_helper_updater" not in app:
-        fail("iteration-156C lifecycle contract: the app no longer starts the helper updater")
+        fail(
+            "iteration-156C lifecycle contract: the app no longer starts the helper updater"
+        )
 
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
         encoding="utf-8", errors="replace"
     )
     if "inspect_local_daemon" not in workspace:
-        fail("iteration-156C lifecycle contract: Background Sessions stopped reporting old daemons")
+        fail(
+            "iteration-156C lifecycle contract: Background Sessions stopped reporting old daemons"
+        )
 
-    worklog = (ROOT / "docs/working/nexus-terminal-iteration-156C-working.md").read_text(
-        encoding="utf-8", errors="replace"
-    )
+    worklog = (
+        ROOT / "docs/working/nexus-terminal-iteration-156C-working.md"
+    ).read_text(encoding="utf-8", errors="replace")
     for marker in ("C-D11", "C-D17", "CONTROL_API_VERSION"):
         if marker not in worklog:
             fail(f"iteration-156C lifecycle contract: worklog marker lost ({marker!r})")
@@ -2208,6 +2220,68 @@ def iteration_26_contracts() -> None:
         fail("iteration-26 contract: scoped foreground paste action is missing")
 
 
+def packaging_contracts() -> None:
+    """Guard the desktop packages: app, daemon, CLI and the static Linux helper ship together."""
+
+    macos = (ROOT / "scripts/package-macos.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "stage_linux_helper",
+        "verify-package.py",
+        "codesign --verify --deep --strict",
+    ):
+        if marker not in macos:
+            fail(f"packaging contract: macOS bundle marker lost ({marker!r})")
+
+    windows = (ROOT / "scripts/package-windows.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "build --locked -p nexus-daemon --release --features vt-ghostty",
+        "build --locked -p nexus-cli --release",
+        "target/release/nexus-daemon.exe",
+        "target/release/nexus.exe",
+        "stage_linux_helper",
+        "verify-package.py",
+    ):
+        if marker not in windows:
+            fail(f"packaging contract: Windows bundle marker lost ({marker!r})")
+
+    linux = (ROOT / "scripts/package-linux.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "build --locked -p nexus-app --release --features vt-ghostty",
+        "build --locked -p nexus-daemon --release --features vt-ghostty",
+        "build --locked -p nexus-cli --release",
+        "nexus-terminal.desktop",
+        "verify-package.py",
+    ):
+        if marker not in linux:
+            fail(f"packaging contract: Linux bundle marker lost ({marker!r})")
+
+    helper = (ROOT / "scripts/lib/package.sh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("stage_linux_helper", "build-linux-helper.sh"):
+        if marker not in helper:
+            fail(f"packaging contract: shared helper marker lost ({marker!r})")
+
+    release = (ROOT / ".github/workflows/release.yml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "nexus-linux-helper",
+        "package-windows.sh",
+        "package-linux.sh",
+        "Nexus-Terminal-windows-portable.zip",
+        "Nexus-Terminal-linux-x86_64.tar.gz",
+    ):
+        if marker not in release:
+            fail(f"packaging contract: release workflow marker lost ({marker!r})")
+
+
 def required_assets() -> None:
     required = [
         "assets/icons/NexusTerminal.icns",
@@ -2283,6 +2357,7 @@ def main() -> int:
     iteration_156_contracts()
     iteration_156a_contracts()
     iteration_156c_lifecycle_contracts()
+    packaging_contracts()
     rust_source_sanity()
     required_assets()
     shell_syntax()

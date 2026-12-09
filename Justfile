@@ -154,10 +154,15 @@ package-macos:
 linux-helper:
     ./scripts/build-linux-helper.sh
 
-# Windows counterpart of package-macos: builds the release binary, stages a runnable
+# Windows counterpart of package-macos: builds the app, daemon and CLI, stages a runnable
 # portable folder under dist/ and zips it. Guards itself against running on the wrong OS.
 package-windows:
     ./scripts/package-windows.sh
+
+# Linux counterpart: builds the app, daemon and CLI with the static Ghostty engine, stages a
+# runnable portable folder plus desktop entry/icon and creates a .tar.gz.
+package-linux:
+    ./scripts/package-linux.sh
 
 # Regenerate deterministic app icons into assets/icons via the repo-local
 # tools/icons uv environment (never global site-packages).

@@ -1,7 +1,6 @@
 //! Local-first command history backed by SQLite/WAL/FTS5 with a bounded hot
 //! cache and an in-memory fail-open mode.
 
-use directories::ProjectDirs;
 use flume::{Receiver, Sender};
 use nexus_domain::{
     BlockId, CommandSource, HistoryConfig, HistoryEntryId, ProfileId, SessionId, TabLineageId,
@@ -1109,8 +1108,7 @@ fn query_transition_stats(
 }
 
 fn history_database_path() -> Option<PathBuf> {
-    ProjectDirs::from("dev", "nexus", "NexusTerminal")
-        .map(|dirs| dirs.data_local_dir().join("history.sqlite3"))
+    nexus_domain::paths::data_dir().map(|directory| directory.join("history.sqlite3"))
 }
 
 fn prepare_database(path: &Path) -> Result<(), HistoryError> {

@@ -1,4 +1,3 @@
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -1414,15 +1413,12 @@ fn trim_url_in_place(value: &mut String) {
 
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .ok_or(ConfigError::NoProjectDirectory)?;
-        Ok(dirs.config_dir().join("config.toml"))
+        let directory = crate::paths::config_dir().ok_or(ConfigError::NoProjectDirectory)?;
+        Ok(directory.join("config.toml"))
     }
 
     pub fn data_dir() -> Result<PathBuf, ConfigError> {
-        let dirs = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .ok_or(ConfigError::NoProjectDirectory)?;
-        Ok(dirs.data_local_dir().to_path_buf())
+        crate::paths::data_dir().ok_or(ConfigError::NoProjectDirectory)
     }
 
     /// Directory that holds the rotating diagnostic log ring.

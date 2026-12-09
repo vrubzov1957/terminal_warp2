@@ -4,7 +4,6 @@
 //! own authoritative domain models. This crate only orders lightweight typed
 //! references for a shared, virtualized timeline.
 
-use directories::ProjectDirs;
 use nexus_domain::{
     ActivityItemId, BlockId, ClosedSessionArchiveId, SearchActivityId, SessionId, TabLineageId,
 };
@@ -424,8 +423,8 @@ impl Default for SessionTopologyStore {
 impl SessionTopologyStore {
     #[must_use]
     pub fn open_default() -> Self {
-        let path = ProjectDirs::from("dev", "nexus", "NexusTerminal")
-            .map(|dirs| dirs.data_local_dir().join("open-sessions.json"));
+        let path =
+            nexus_domain::paths::data_dir().map(|directory| directory.join("open-sessions.json"));
         Self {
             path,
             save_lock: Arc::new(Mutex::new(())),

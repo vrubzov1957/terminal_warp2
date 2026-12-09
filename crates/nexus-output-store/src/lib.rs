@@ -1278,8 +1278,7 @@ fn secure_file(_path: &Path) -> std::io::Result<()> {
 }
 
 fn default_database_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("dev", "nexus", "NexusTerminal")
-        .map(|directories| directories.data_local_dir().join("output.sqlite3"))
+    nexus_domain::paths::data_dir().map(|directory| directory.join("output.sqlite3"))
 }
 
 fn now_ms() -> i64 {
