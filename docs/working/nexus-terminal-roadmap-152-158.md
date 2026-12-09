@@ -3,9 +3,9 @@
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
 > 156B (tray) is planned; 156C-1 (lean model, daemon store, protocol 3) landed, while GUI adoption
-> and `nexus new|run|split` remain 156C-2; 156D (client-resolved terminal colors) is planned after a
-> 2026-12-09 finding; 157 (remote) is partially delivered (transport, install, CLI/GUI sessions,
-> restore, three-attempt reconnect); 158 (cleanup) remains planned.**
+> and `nexus new|run|split` remain 156C-2; 156D (client-resolved terminal colors) is delivered
+> (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
+> CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
 > iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
@@ -196,7 +196,7 @@ Rules:
 - Effort: 1–2 focused weeks. Recommended before 157 (now landed first; reconcile in C4). Do not
   fold into 158.
 
-### 156D — Client-resolved terminal colors (planned)
+### 156D — Client-resolved terminal colors (COMPLETE)
 
 - Working doc: `nexus-terminal-iteration-156D-working.md`.
 - Finding: `TextStyle` carries resolved RGB from the daemon, and `TerminalPalette` is process-global,
@@ -207,8 +207,11 @@ Rules:
   theme at paint time. No old-client compatibility required and no in-app migrator: a one-off
   local script (or deleting the archive) migrates `open-sessions.json` and the SQLite output store,
   with a backup and a clear refusal if skipped. Protocol bump to 4 (or share 156C-2's bump).
-- Effort: 2–3 focused days plus the migration tool. Orthogonal to 156C-2; schedule before shipping
-  remote themes broadly or immediately after 156C-2.
+- Delivered: tagged `TerminalColor` through domain/adapters/transcript/UI; both VT engines keep
+  palette references; protocol 4; output codec `nexus-binary-deflate/2`; a one-off
+  `tools/migrate-terminal-colors` with a backup, plus a clear refusal for unmigrated data. The 41
+  Rex themes were already ported (0 ANSI mismatches), so no import was needed. Report:
+  `nexus-terminal-156D-report.md`; ADR-0054. Remote helpers still need a protocol-4 rebuild.
 
 ### 157 — Remote sessions over SSH (PARTIAL, in progress)
 

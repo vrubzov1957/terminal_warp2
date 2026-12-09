@@ -1,7 +1,7 @@
 //! Render a `PaneCapture` without re-parsing terminal escape sequences. The daemon already owns
 //! the VT model; the CLI only chooses a presentation format.
 
-use nexus_domain::{StyledLine, TextStyle};
+use nexus_domain::{StyledLine, TerminalColor, TextStyle};
 use nexus_ipc::PaneCapture;
 use std::fmt::Write as _;
 
@@ -96,10 +96,10 @@ fn render_vt(lines: &[StyledLine]) -> String {
 
 fn style_attribute(style: &TextStyle) -> String {
     let mut declarations = Vec::new();
-    if let Some(color) = style.foreground {
+    if let Some(color) = style.foreground_rgb() {
         declarations.push(format!("color:#{:06x}", color.to_hex()));
     }
-    if let Some(color) = style.background {
+    if let Some(color) = style.background_rgb() {
         declarations.push(format!("background-color:#{:06x}", color.to_hex()));
     }
     if style.bold {
@@ -140,13 +140,24 @@ fn sgr_codes(style: &TextStyle) -> String {
     if style.strikethrough {
         codes.push("9".to_owned());
     }
-    if let Some(color) = style.foreground {
-        codes.push(format!("38;2;{};{};{}", color.r, color.g, color.b));
+    if let Some(code) = sgr_color(38, style.foreground) {
+        codes.push(code);
     }
-    if let Some(color) = style.background {
-        codes.push(format!("48;2;{};{};{}", color.r, color.g, color.b));
+    if let Some(code) = sgr_color(48, style.background) {
+        codes.push(code);
     }
     codes.join(";")
+}
+
+/// Preserve the original encoding: palette entries stay `38;5;n` / `48;5;n`, truecolor stays
+/// `38;2;r;g;b` / `48;2;r;g;b`. A VT consumer with its own theme should see the same palette
+/// index the program emitted.
+fn sgr_color(base: u8, color: Option<TerminalColor>) -> Option<String> {
+    match color {
+        Some(TerminalColor::Indexed { index }) => Some(format!("{base};5;{index}")),
+        Some(TerminalColor::Rgb { r, g, b }) => Some(format!("{base};2;{r};{g};{b}")),
+        None => None,
+    }
 }
 
 fn escape_html(value: &str) -> String {
@@ -160,7 +171,7 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_domain::{RgbColor, StyledRun};
+    use nexus_domain::{RgbColor, StyledRun, TerminalColor};
     use nexus_ipc::PaneCapture;
     use std::sync::Arc;
 
@@ -212,7 +223,7 @@ mod tests {
             runs: vec![StyledRun {
                 text: "<b>".to_owned(),
                 style: TextStyle {
-                    foreground: Some(RgbColor::new(0xff, 0x00, 0x00)),
+                    foreground: Some(TerminalColor::rgb(RgbColor::new(0xff, 0x00, 0x00))),
                     ..TextStyle::default()
                 },
                 hyperlink: Some("https://example.com?a=1&b=2".to_owned()),
@@ -224,6 +235,36 @@ mod tests {
         assert!(html.contains("color:#ff0000"));
         assert!(html.contains("&lt;b&gt;"));
         assert!(html.contains("a=1&amp;b=2"));
+    }
+
+    #[test]
+    fn vt_keeps_palette_indices_and_truecolor() {
+        let capture = capture_with(vec![StyledLine {
+            runs: vec![
+                StyledRun {
+                    text: "indexed".to_owned(),
+                    style: TextStyle {
+                        foreground: Some(TerminalColor::indexed(196)),
+                        ..TextStyle::default()
+                    },
+                    hyperlink: None,
+                    cell_widths: Vec::new(),
+                },
+                StyledRun {
+                    text: "rgb".to_owned(),
+                    style: TextStyle {
+                        background: Some(TerminalColor::rgb(RgbColor::new(1, 2, 3))),
+                        ..TextStyle::default()
+                    },
+                    hyperlink: None,
+                    cell_widths: Vec::new(),
+                },
+            ],
+            wrapped: false,
+        }]);
+        let vt = render(&capture, CaptureFormat::Vt, false);
+        assert!(vt.contains("38;5;196"));
+        assert!(vt.contains("48;2;1;2;3"));
     }
 
     #[test]

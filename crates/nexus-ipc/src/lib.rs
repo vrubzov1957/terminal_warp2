@@ -25,8 +25,9 @@ use std::{
 
 /// Bumped whenever a message's shape changes in a way an older peer cannot understand.
 ///
-/// 3 adds the daemon-owned layout reads and mutations; a 2 peer cannot decode them.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4 carries `TerminalColor` (tagged indexed/RGB) in every style; a 3 peer cannot decode it.
+/// 3 added the daemon-owned layout reads and mutations.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Hard ceiling for one frame. Frames carry bounded pane rows, never the raw PTY stream.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const LENGTH_PREFIX_BYTES: usize = 4;

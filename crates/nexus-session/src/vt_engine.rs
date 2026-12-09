@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use nexus_domain::{MouseTracking, RgbColor, StyledLine, TerminalDimensions, TerminalModes};
+use nexus_domain::{MouseTracking, StyledLine, TerminalColor, TerminalDimensions, TerminalModes};
 use nexus_vt_engine::{
     VtColor, VtCursor, VtDirty, VtEngine, VtModes, VtMouseTracking, VtRow, VtRun, VtSnapshot,
     VtStyle,
@@ -125,8 +125,8 @@ fn run_from_styled_run(run: &nexus_domain::StyledRun) -> VtRun {
 
 fn style_from_domain(style: &nexus_domain::TextStyle) -> VtStyle {
     VtStyle {
-        foreground: style.foreground.map(color_from_rgb),
-        background: style.background.map(color_from_rgb),
+        foreground: style.foreground.map(color_from_domain),
+        background: style.background.map(color_from_domain),
         bold: style.bold,
         faint: style.faint,
         italic: style.italic,
@@ -136,11 +136,10 @@ fn style_from_domain(style: &nexus_domain::TextStyle) -> VtStyle {
     }
 }
 
-fn color_from_rgb(color: RgbColor) -> VtColor {
-    VtColor::Rgb {
-        r: color.r,
-        g: color.g,
-        b: color.b,
+fn color_from_domain(color: TerminalColor) -> VtColor {
+    match color {
+        TerminalColor::Indexed { index } => VtColor::Palette(index),
+        TerminalColor::Rgb { r, g, b } => VtColor::Rgb { r, g, b },
     }
 }
 

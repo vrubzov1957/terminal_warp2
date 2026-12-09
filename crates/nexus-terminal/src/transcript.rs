@@ -1,4 +1,4 @@
-use nexus_domain::{RgbColor, StyledLine, StyledRun, TerminalPalette, TextStyle};
+use nexus_domain::{RgbColor, StyledLine, StyledRun, TerminalColor, TextStyle};
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -552,18 +552,34 @@ impl TranscriptBuffer {
                 24 => self.style.underline = false,
                 27 => self.style.inverse = false,
                 29 => self.style.strikethrough = false,
-                30..=37 => self.style.foreground = Some(ansi_color(params[i] - 30, false)),
+                30..=37 => {
+                    self.style.foreground = Some(TerminalColor::indexed(
+                        u8::try_from(params[i] - 30).unwrap_or(0),
+                    ));
+                }
                 39 => self.style.foreground = None,
-                40..=47 => self.style.background = Some(ansi_color(params[i] - 40, false)),
+                40..=47 => {
+                    self.style.background = Some(TerminalColor::indexed(
+                        u8::try_from(params[i] - 40).unwrap_or(0),
+                    ));
+                }
                 49 => self.style.background = None,
-                90..=97 => self.style.foreground = Some(ansi_color(params[i] - 90, true)),
-                100..=107 => self.style.background = Some(ansi_color(params[i] - 100, true)),
+                90..=97 => {
+                    self.style.foreground = Some(TerminalColor::indexed(
+                        u8::try_from(params[i] - 90).unwrap_or(0).saturating_add(8),
+                    ));
+                }
+                100..=107 => {
+                    self.style.background = Some(TerminalColor::indexed(
+                        u8::try_from(params[i] - 100).unwrap_or(0).saturating_add(8),
+                    ));
+                }
                 38 | 48 => {
                     let foreground = params[i] == 38;
                     if params.get(i + 1) == Some(&5) {
                         if let Some(index) = params.get(i + 2).copied() {
                             if let Ok(index) = u8::try_from(index) {
-                                let color = xterm_color(index);
+                                let color = TerminalColor::indexed(index);
                                 if foreground {
                                     self.style.foreground = Some(color);
                                 } else {
@@ -573,11 +589,11 @@ impl TranscriptBuffer {
                             i += 2;
                         }
                     } else if params.get(i + 1) == Some(&2) && i + 4 < params.len() {
-                        let color = RgbColor::new(
+                        let color = TerminalColor::rgb(RgbColor::new(
                             u8::try_from(params[i + 2].min(255)).unwrap_or(u8::MAX),
                             u8::try_from(params[i + 3].min(255)).unwrap_or(u8::MAX),
                             u8::try_from(params[i + 4].min(255)).unwrap_or(u8::MAX),
-                        );
+                        ));
                         if foreground {
                             self.style.foreground = Some(color);
                         } else {
@@ -823,74 +839,31 @@ fn clear_grapheme_at(line: &mut [Cell], column: usize) {
     }
 }
 
-fn ansi_color(index: u16, bright: bool) -> RgbColor {
-    let base = u8::try_from(index.min(7)).unwrap_or(7);
-    TerminalPalette::ansi(if bright { base.saturating_add(8) } else { base })
-}
-
-fn xterm_color(index: u8) -> RgbColor {
-    if index < 8 {
-        return ansi_color(u16::from(index), false);
-    }
-    if index < 16 {
-        return ansi_color(u16::from(index - 8), true);
-    }
-    if index < 232 {
-        let value = index - 16;
-        let r = value / 36;
-        let g = (value % 36) / 6;
-        let b = value % 6;
-        let component = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
-        return RgbColor::new(component(r), component(g), component(b));
-    }
-    let gray = 8 + (index - 232) * 10;
-    RgbColor::new(gray, gray, gray)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn standard_ansi_colors_match_the_warp_like_terminal_palette() {
-        let normal = [
-            0x001d_2b3a,
-            0x00d9_7d8b,
-            0x005e_e561,
-            0x00c8_c858,
-            0x0017_e1dc,
-            0x00b6_9ad8,
-            0x007b_ad9b,
-            0x009f_a3a7,
-        ];
-        let bright = [
-            0x0070_8393,
-            0x00ff_899d,
-            0x005e_e561,
-            0x00e7_d36f,
-            0x008f_b8c9,
-            0x00cb_a6f7,
-            0x0017_e1dc,
-            0x00d7_dde4,
-        ];
-        for (index, expected) in normal.into_iter().enumerate() {
-            assert_eq!(
-                ansi_color(
-                    u16::try_from(index).expect("ANSI palette index fits u16"),
-                    false
-                ),
-                RgbColor::from_hex(expected)
-            );
-        }
-        for (index, expected) in bright.into_iter().enumerate() {
-            assert_eq!(
-                ansi_color(
-                    u16::try_from(index).expect("ANSI palette index fits u16"),
-                    true,
-                ),
-                RgbColor::from_hex(expected)
-            );
-        }
+    fn ansi_sgr_keeps_palette_indices_unresolved() {
+        let mut parser = TranscriptBuffer::new(TranscriptLimits::default());
+        parser.apply_sgr(&[31]);
+        parser.print('r');
+        parser.apply_sgr(&[94]);
+        parser.print('b');
+        parser.apply_sgr(&[38, 5, 196]);
+        parser.print('e');
+        parser.apply_sgr(&[38, 2, 9, 8, 7]);
+        parser.print('t');
+        parser.apply_sgr(&[0]);
+        let lines = parser.styled_lines();
+        let runs = &lines[0].runs;
+        assert_eq!(runs[0].style.foreground, Some(TerminalColor::indexed(1)));
+        assert_eq!(runs[1].style.foreground, Some(TerminalColor::indexed(12)));
+        assert_eq!(runs[2].style.foreground, Some(TerminalColor::indexed(196)));
+        assert_eq!(
+            runs[3].style.foreground,
+            Some(TerminalColor::rgb(RgbColor::new(9, 8, 7)))
+        );
     }
 
     #[test]

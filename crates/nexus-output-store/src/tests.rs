@@ -1,5 +1,5 @@
 use super::*;
-use nexus_domain::{RgbColor, StyledLine, StyledRun, TextStyle};
+use nexus_domain::{StyledLine, StyledRun, TerminalColor, TextStyle};
 use std::time::{Duration, Instant};
 
 fn meta(block_id: BlockId) -> StoredBlockMeta {
@@ -21,7 +21,7 @@ fn line(text: &str) -> StyledLine {
         runs: vec![StyledRun {
             text: text.to_owned(),
             style: TextStyle {
-                foreground: Some(RgbColor::new(10, 20, 30)),
+                foreground: Some(TerminalColor::rgb(nexus_domain::RgbColor::new(10, 20, 30))),
                 ..TextStyle::default()
             },
             hyperlink: None,

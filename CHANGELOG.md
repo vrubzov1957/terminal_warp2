@@ -1,3 +1,12 @@
+# Iteration 156D — Client-resolved terminal colors
+
+- **ANSI colors now belong to the client.** `TextStyle.foreground/background` carry `TerminalColor::{Indexed, Rgb}`; the daemon and both VT adapters preserve palette indices, and the GUI resolves them through its own theme at paint time. A remote daemon can no longer tint output with its own palette, two clients can show different themes for one pane, and a theme switch recolors live and archived text without a daemon round-trip. ADR-0054.
+- **Rex themes are the palette.** All 41 Rex themes were already present in `assets/themes/nexus-themes.json` with matching ANSI values; the three local extras (`nexus-eva-dim`, `horizon`, `horizon-bright`) remain.
+- **Hard protocol break.** `PROTOCOL_VERSION` is 4 because a 3 peer cannot decode the tagged style. Rebuild/reinstall every remote helper before using it.
+- **Archive codec v2.** New chunks use `nexus-binary-deflate/2` with an explicit color tag (`none`/`indexed`/`rgb`). Runtime reads accept only v2 and refuse a legacy store with an actionable message.
+- **One-off local migration.** `scripts/migrate-terminal-colors` backs up both stores, rewrites `open-sessions.json` color objects, decodes/re-encodes every v1 SQLite chunk, recomputes the CRC and updates the encoding. It supports `--dry-run`; deleting the archive is an acceptable alternative when history is disposable. It never runs automatically.
+- **Deferred:** the extended 256-color theme palette, Rex contrast correction, and protocol-4 helper verification on remote test hosts.
+
 # Iteration 156C-1 — daemon-owned layout foundation
 
 - **A lean layout model, not the GUI topology.** `nexus_domain::layout::WorkspaceLayout` stores

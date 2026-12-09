@@ -5,6 +5,7 @@ This does not replace cargo check or macOS runtime testing. It catches malformed
 metadata, missing local crates, unfinished macros, common source corruption and
 packaging errors before the Rust toolchain is invoked.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -64,8 +65,9 @@ def local_dependencies() -> None:
                 if isinstance(value, dict) and "path" in value:
                     target = (manifest.parent / value["path"]).resolve()
                     if not (target / "Cargo.toml").is_file():
-                        fail(f"{manifest.relative_to(ROOT)}: missing local dependency {name} -> {target}")
-
+                        fail(
+                            f"{manifest.relative_to(ROOT)}: missing local dependency {name} -> {target}"
+                        )
 
 
 def direct_namespace_dependencies() -> None:
@@ -90,9 +92,15 @@ def direct_namespace_dependencies() -> None:
         source_dir = manifest.parent / "src"
         if not source_dir.is_dir():
             continue
-        source = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sorted(source_dir.rglob("*.rs")))
+        source = "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in sorted(source_dir.rglob("*.rs"))
+        )
         for namespace, dependency in namespace_to_dependency.items():
-            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(namespace)}::", source) and dependency not in declared:
+            if (
+                re.search(rf"(?<![A-Za-z0-9_]){re.escape(namespace)}::", source)
+                and dependency not in declared
+            ):
                 fail(
                     f"{manifest.relative_to(ROOT)}: source uses {namespace}:: but Cargo dependency {dependency!r} is missing"
                 )
@@ -115,7 +123,9 @@ def local_package_lock_dependencies() -> None:
     workspace_renames: dict[str, str] = {}
     try:
         root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        for name, value in root_manifest.get("workspace", {}).get("dependencies", {}).items():
+        for name, value in (
+            root_manifest.get("workspace", {}).get("dependencies", {}).items()
+        ):
             if isinstance(value, dict) and "package" in value:
                 workspace_renames[name] = value["package"]
     except Exception:  # noqa: BLE001
@@ -145,51 +155,86 @@ def local_package_lock_dependencies() -> None:
                 # manifest (`gpui = { package = "gpui-pre", ... }`), and Cargo.lock records the real
                 # package name, so the rename has to be resolved here too.
                 package = (
-                    value.get("package")
-                    if isinstance(value, dict)
-                    else None
+                    value.get("package") if isinstance(value, dict) else None
                 ) or workspace_renames.get(name, name)
                 expected.add(package)
-        locked_names = {str(item).split(" ", 1)[0] for item in locked.get("dependencies", [])}
+        locked_names = {
+            str(item).split(" ", 1)[0] for item in locked.get("dependencies", [])
+        }
         missing = sorted(expected - locked_names)
         if missing:
             fail(
                 f"Cargo.lock local package {package_name}: missing dependency entries {', '.join(missing)}"
             )
 
+
 def iteration_148_contracts() -> None:
     """Guard the 148 product contract: minimal chrome, theme registry, vertical tabs, skills flag."""
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    ui_theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
-    style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
-    theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(encoding="utf-8", errors="replace")
-    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(encoding="utf-8", errors="replace")
-    ui_manifest = (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8", errors="replace")
-    app_manifest = (ROOT / "crates/nexus-app/Cargo.toml").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ui_theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ui_manifest = (ROOT / "crates/nexus-ui/Cargo.toml").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    app_manifest = (ROOT / "crates/nexus-app/Cargo.toml").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     # The theme registry is the only owner of both UI and terminal colors; the accessors must
     # keep delegating so a new theme stays a data change.
-    for marker in ("pub enum ThemeId", "HorizonBright", "pub fn active_theme", "active_border"):
+    for marker in (
+        "pub enum ThemeId",
+        "HorizonBright",
+        "pub fn active_theme",
+        "active_border",
+    ):
         if marker not in theme:
             fail(f"iteration-148 contract: theme registry lost marker {marker!r}")
     if "0x00ec_697a" not in theme:
-        fail("iteration-148 contract: Horizon accent #EC697A is missing from the registry")
+        fail(
+            "iteration-148 contract: Horizon accent #EC697A is missing from the registry"
+        )
     for marker in ("active_theme().ui",):
         if marker not in ui_theme:
-            fail(f"iteration-148 contract: nexus-ui Palette no longer delegates to the registry ({marker!r})")
+            fail(
+                f"iteration-148 contract: nexus-ui Palette no longer delegates to the registry ({marker!r})"
+            )
     for marker in ("active_theme",):
         if marker not in style:
-            fail("iteration-148 contract: TerminalPalette no longer reads the active theme")
-    for marker in ("theme: String", "vertical_tabs: bool", "vertical_tabs_width: f32", "composer_height: Option<f32>"):
+            fail(
+                "iteration-148 contract: TerminalPalette no longer reads the active theme"
+            )
+    for marker in (
+        "theme: String",
+        "vertical_tabs: bool",
+        "vertical_tabs_width: f32",
+        "composer_height: Option<f32>",
+    ):
         if marker not in config:
             fail(f"iteration-148 contract: appearance config lost marker {marker!r}")
 
     # Skills are compile-time opt-in. The default binary must not link the runtime.
-    for marker in ("skills = [\"dep:nexus-skills\"]", "optional = true"):
+    for marker in ('skills = ["dep:nexus-skills"]', "optional = true"):
         if marker not in ui_manifest:
-            fail(f"iteration-148 contract: skills feature lost manifest marker {marker!r}")
-    if "skills = [\"nexus-ui/skills\"]" not in app_manifest:
+            fail(
+                f"iteration-148 contract: skills feature lost manifest marker {marker!r}"
+            )
+    if 'skills = ["nexus-ui/skills"]' not in app_manifest:
         fail("iteration-148 contract: nexus-app no longer forwards the skills feature")
     if '#[cfg(feature = "skills")]' not in pane:
         fail("iteration-148 contract: the skill runtime is no longer gated in the pane")
@@ -198,9 +243,16 @@ def iteration_148_contracts() -> None:
     for marker in ("COMPOSER_CHROME_HEIGHT", "COMPOSER_MIN_EDITOR_HEIGHT"):
         if marker not in pane:
             fail(f"iteration-148 contract: compact composer lost marker {marker!r}")
-    for forbidden in ("Tab complete", "ask Cactus", "^R history", "Input is owned by the running command"):
+    for forbidden in (
+        "Tab complete",
+        "ask Cactus",
+        "^R history",
+        "Input is owned by the running command",
+    ):
         if forbidden in pane:
-            fail(f"iteration-148 contract: composer shortcut/metadata hint returned {forbidden!r}")
+            fail(
+                f"iteration-148 contract: composer shortcut/metadata hint returned {forbidden!r}"
+            )
 
     # The pane header owns the metadata and the running affordance; the top bar is 28 px and the
     # vertical rail reuses tab items in the normal flex flow.
@@ -220,14 +272,22 @@ def iteration_148_contracts() -> None:
 
     # A tab is named after its focused pane on every surface: definition plus two call sites.
     if workspace.count("focused_pane_tab_title(") < 3:
-        fail("iteration-148 contract: tab titles no longer resolve from the focused pane")
+        fail(
+            "iteration-148 contract: tab titles no longer resolve from the focused pane"
+        )
 
 
 def iteration_149_contracts() -> None:
     """Guard the line-exact timeline: one row per item, no chunk ranges, no placeholder rows."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
-    for marker in ("BlockOutputRow", "fn item_index_for_line", "virtual-block-footer-details"):
+    for marker in (
+        "BlockOutputRow",
+        "fn item_index_for_line",
+        "virtual-block-footer-details",
+    ):
         if marker not in pane:
             fail(f"iteration-149 contract: line timeline lost marker {marker!r}")
     for forbidden in (
@@ -239,14 +299,18 @@ def iteration_149_contracts() -> None:
         "rebuild_output_chunks",
     ):
         if forbidden in pane:
-            fail(f"iteration-149 contract: the old 24-row chunk model returned ({forbidden!r})")
+            fail(
+                f"iteration-149 contract: the old 24-row chunk model returned ({forbidden!r})"
+            )
     for forbidden in (
         "retained but not materialized",
         "retained output lines are not materialized",
         "Loading history",
     ):
         if forbidden in pane:
-            fail(f"iteration-149 contract: a height-changing placeholder row returned ({forbidden!r})")
+            fail(
+                f"iteration-149 contract: a height-changing placeholder row returned ({forbidden!r})"
+            )
 
 
 def iteration_151_contracts() -> None:
@@ -254,8 +318,12 @@ def iteration_151_contracts() -> None:
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         "traffic_light_inset",
@@ -278,7 +346,9 @@ def iteration_151_contracts() -> None:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
     for forbidden in ("fn render_compact_top_bar", "Toggle Terminal / Blocks"):
         if forbidden in workspace:
-            fail(f"iteration-151 contract: the old title strip/name returned ({forbidden!r})")
+            fail(
+                f"iteration-151 contract: the old title strip/name returned ({forbidden!r})"
+            )
     for marker in (
         "chrome_overlay_owns_focus",
         "set_chrome_overlay_focus",
@@ -315,14 +385,18 @@ def iteration_152_contracts() -> None:
     workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
         encoding="utf-8", errors="replace"
     )
     split_tree = (ROOT / "crates/nexus-ui/src/split_tree.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    visual_test = (ROOT / "scripts/visual_test.py").read_text(encoding="utf-8", errors="replace")
+    visual_test = (ROOT / "scripts/visual_test.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         "restore_ssh_split_tab",
@@ -352,7 +426,9 @@ def iteration_152_contracts() -> None:
         if marker not in pane:
             fail(f"iteration-152 contract: pane marker lost ({marker!r})")
     if "picker-centered-scrim" in pane:
-        fail("iteration-152 contract: the centered search scrim returned; search is composer-attached")
+        fail(
+            "iteration-152 contract: the centered search scrim returned; search is composer-attached"
+        )
     for marker in ("OpenHostsManager", '"open-hosts"'):
         if marker not in actions:
             fail(f"iteration-152 contract: action marker lost ({marker!r})")
@@ -379,7 +455,9 @@ def iteration_152_contracts() -> None:
         text = (ROOT / surface).read_text(encoding="utf-8", errors="replace")
         for marker in ("try_frame_for_active_block", "try_frame_for_viewport"):
             if marker not in text:
-                fail(f"iteration-152 contract: non-blocking frame read lost in {surface!r}")
+                fail(
+                    f"iteration-152 contract: non-blocking frame read lost in {surface!r}"
+                )
     for marker in ("--relaunch", "--seed-history", "topology-run2.json"):
         if marker not in visual_test:
             fail(f"iteration-152 contract: harness marker lost ({marker!r})")
@@ -414,7 +492,9 @@ def iteration_153_contracts() -> None:
     if "vt-ghostty = []" not in domain_manifest:
         fail("iteration-153 contract: nexus-domain lost its vt-ghostty feature")
     if "nexus-domain/vt-ghostty" not in session_manifest:
-        fail("iteration-153 contract: nexus-session does not forward vt-ghostty to the domain")
+        fail(
+            "iteration-153 contract: nexus-session does not forward vt-ghostty to the domain"
+        )
     if "nexus-session/vt-ghostty" not in ui_manifest:
         fail("iteration-153 contract: nexus-ui does not forward vt-ghostty")
 
@@ -423,22 +503,36 @@ def iteration_153_contracts() -> None:
         fail("iteration-153 contract: missing differential conformance test")
     else:
         text = corpus.read_text(encoding="utf-8", errors="replace")
-        for marker in ("#![cfg(feature = \"libghostty-vt\")]", "cases()", "difference("):
+        for marker in ('#![cfg(feature = "libghostty-vt")]', "cases()", "difference("):
             if marker not in text:
-                fail(f"iteration-153 contract: conformance test marker lost ({marker!r})")
+                fail(
+                    f"iteration-153 contract: conformance test marker lost ({marker!r})"
+                )
 
     ghostty = (ROOT / "crates/nexus-vt-ghostty/src/lib.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ("rows_in_screen_range", "render_state_row_iterator_new", "viewport_rows"):
+    for marker in (
+        "rows_in_screen_range",
+        "render_state_row_iterator_new",
+        "viewport_rows",
+    ):
         if marker not in ghostty:
-            fail(f"iteration-153 contract: Ghostty bulk snapshot marker lost ({marker!r})")
+            fail(
+                f"iteration-153 contract: Ghostty bulk snapshot marker lost ({marker!r})"
+            )
     surface = (ROOT / "crates/nexus-session/src/ghostty_surface.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ("rebalance_grid_budget", "enter_grid_surface", "reserved_grid_cells"):
+    for marker in (
+        "rebalance_grid_budget",
+        "enter_grid_surface",
+        "reserved_grid_cells",
+    ):
         if marker not in surface:
-            fail(f"iteration-153 contract: Ghostty grid budget marker lost ({marker!r})")
+            fail(
+                f"iteration-153 contract: Ghostty grid budget marker lost ({marker!r})"
+            )
 
     bench = (ROOT / "tools/nexus-vt-bench/src/main.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -461,7 +555,9 @@ def iteration_153_contracts() -> None:
         if marker not in wrapper:
             fail(f"iteration-153 contract: benchmark wrapper marker lost ({marker!r})")
 
-    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8", errors="replace")
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for marker in ("vt-ghostty", "libghostty-vt", "NEXUS_LIBGHOSTTY_VT=1"):
         if marker not in ci:
             fail(f"iteration-153 contract: CI marker lost ({marker!r})")
@@ -505,7 +601,9 @@ def iteration_155_contracts() -> None:
         "LEGACY_SESSION_ID",
     ):
         if marker not in activity:
-            fail(f"iteration-155 contract: session persistence marker lost ({marker!r})")
+            fail(
+                f"iteration-155 contract: session persistence marker lost ({marker!r})"
+            )
 
     actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -589,7 +687,11 @@ def iteration_156_contracts() -> None:
     paths = (ROOT / "crates/nexus-ipc/src/paths.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ("runtime_endpoint_directory", 'join("d.sock")', "endpoint_directory"):
+    for marker in (
+        "runtime_endpoint_directory",
+        'join("d.sock")',
+        "endpoint_directory",
+    ):
         if marker not in paths:
             fail(f"iteration-156 contract: short socket path marker lost ({marker!r})")
 
@@ -626,7 +728,9 @@ def iteration_156_contracts() -> None:
         'skip_serializing_if = "String::is_empty"',
     ):
         if marker not in activity:
-            fail(f"iteration-156 contract: pane identity persistence marker lost ({marker!r})")
+            fail(
+                f"iteration-156 contract: pane identity persistence marker lost ({marker!r})"
+            )
 
     app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -750,7 +854,11 @@ def iteration_156a_contracts() -> None:
     packaging = (ROOT / "scripts/package-macos.sh").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ("build -p nexus-cli", "MacOS/nexus", "SERVER_APP/Contents/MacOS/nexus"):
+    for marker in (
+        "build -p nexus-cli",
+        "MacOS/nexus",
+        "SERVER_APP/Contents/MacOS/nexus",
+    ):
         if marker not in packaging:
             fail(f"iteration-156A contract: CLI packaging marker lost ({marker!r})")
 
@@ -799,7 +907,7 @@ def iteration_156a_contracts() -> None:
     cli_path = (ROOT / "crates/nexus-app/src/cli_path.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    for marker in ('.local', 'join("bin")', "symlink"):
+    for marker in (".local", 'join("bin")', "symlink"):
         if marker not in cli_path:
             fail(f"iteration-156A contract: PATH installer marker lost ({marker!r})")
 
@@ -808,7 +916,9 @@ def iteration_156a_contracts() -> None:
     )
     for marker in ("cli-portable", "check -p nexus-cli --all-targets"):
         if marker not in ci:
-            fail(f"iteration-156A contract: cross-platform CLI CI marker lost ({marker!r})")
+            fail(
+                f"iteration-156A contract: cross-platform CLI CI marker lost ({marker!r})"
+            )
 
     cli_daemon_test = (cli / "tests/cli_daemon.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -864,14 +974,22 @@ def iteration_154_contracts() -> None:
     keys = {entry.get("key") for entry in entries}
     missing_legacy = legacy - keys
     if missing_legacy:
-        fail(f"iteration-154 contract: compatibility palettes lost ({sorted(missing_legacy)!r})")
+        fail(
+            f"iteration-154 contract: compatibility palettes lost ({sorted(missing_legacy)!r})"
+        )
     for entry in entries:
         if entry.get("appearance") not in {"dark", "light"}:
-            fail(f"iteration-154 contract: theme {entry.get('key')!r} has no appearance")
+            fail(
+                f"iteration-154 contract: theme {entry.get('key')!r} has no appearance"
+            )
         if len(entry.get("terminal", {}).get("ansi", [])) != 16:
-            fail(f"iteration-154 contract: theme {entry.get('key')!r} lost its 16 ANSI colors")
+            fail(
+                f"iteration-154 contract: theme {entry.get('key')!r} lost its 16 ANSI colors"
+            )
         if not entry.get("ui"):
-            fail(f"iteration-154 contract: theme {entry.get('key')!r} lost its UI tokens")
+            fail(
+                f"iteration-154 contract: theme {entry.get('key')!r} lost its UI tokens"
+            )
 
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
         encoding="utf-8", errors="replace"
@@ -905,11 +1023,13 @@ def iteration_154_contracts() -> None:
         "scrolling_output_never_steals_rows_above_the_command",
     ):
         if marker not in ghostty:
-            fail(f"iteration-154 contract: running-block extent marker lost ({marker!r})")
+            fail(
+                f"iteration-154 contract: running-block extent marker lost ({marker!r})"
+            )
 
-    terminal_surface = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(
-        encoding="utf-8", errors="replace"
-    )
+    terminal_surface = (
+        ROOT / "crates/nexus-session/src/terminal_surface.rs"
+    ).read_text(encoding="utf-8", errors="replace")
     for marker in (
         "scrolled > 0 || damage_full",
         "!damage_full && scrolled == 0",
@@ -943,7 +1063,9 @@ def iteration_154_contracts() -> None:
 
 
 def rust_source_sanity() -> None:
-    unfinished = re.compile(r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I)
+    unfinished = re.compile(
+        r"\b(?:todo|unimplemented)!\s*\(|panic!\s*\(\s*\"not implemented", re.I
+    )
     rust_paths = [
         *sorted((ROOT / "crates").rglob("*.rs")),
         *sorted((ROOT / "tools").rglob("*.rs")),
@@ -1051,11 +1173,12 @@ def check_balanced_rust(path: Path, text: str) -> None:
         fail(f"{path.relative_to(ROOT)}:{opened_line}: unclosed {char}")
 
 
-
 def terminal_core_contract() -> None:
     try:
         root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
+        ui_manifest = tomllib.loads(
+            (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8")
+        )
     except Exception as error:  # noqa: BLE001
         fail(f"terminal-core contract could not parse manifests: {error}")
         return
@@ -1071,19 +1194,33 @@ def terminal_core_contract() -> None:
     # are the single owner of that wire format, not which crate ships them.
     ui_dependencies = ui_manifest.get("dependencies", {})
     if "gpui-terminal" in ui_dependencies or "gpui-terminal" in workspace_dependencies:
-        fail("terminal-core contract: gpui-terminal must not return (it targets gpui 0.2.2)")
-    ui_lib = (ROOT / "crates/nexus-ui/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+        fail(
+            "terminal-core contract: gpui-terminal must not return (it targets gpui 0.2.2)"
+        )
+    ui_lib = (ROOT / "crates/nexus-ui/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for module in ("terminal_keys", "terminal_mouse"):
         if f"mod {module};" not in ui_lib:
-            fail(f"terminal-core contract: nexus-ui must own the {module} encoder module")
+            fail(
+                f"terminal-core contract: nexus-ui must own the {module} encoder module"
+            )
 
-    pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(encoding="utf-8", errors="replace")
-    surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(encoding="utf-8", errors="replace")
+    pane_source = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    session_source = (ROOT / "crates/nexus-session/src/session.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    surface_source = (ROOT / "crates/nexus-session/src/terminal_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     # Iteration 156 moved the pane field to `PaneSurface`, whose `Local` variant still wraps the
     # authoritative `TerminalSurfaceHandle`; the remote variant mirrors daemon frames.
     if "PaneSurface" not in pane_source:
-        fail("terminal-core contract: pane adapter no longer consumes the authoritative terminal surface")
+        fail(
+            "terminal-core contract: pane adapter no longer consumes the authoritative terminal surface"
+        )
     # Iteration 143 routes construction through `new_budgeted_with_writer` so the process-wide
     # cell budget is claimed at creation; the contract is still a single authoritative surface.
     constructs_surface = (
@@ -1091,7 +1228,9 @@ def terminal_core_contract() -> None:
         or "TerminalSurfaceHandle::new_budgeted_with_writer" in session_source
     )
     if not constructs_surface:
-        fail("terminal-core contract: session no longer constructs one authoritative terminal surface")
+        fail(
+            "terminal-core contract: session no longer constructs one authoritative terminal surface"
+        )
     # The chunk must reach exactly one `Term` through exactly one parser. Iteration 140 feeds it line
     # by line (`advance_observing_scroll`) so the scroll can be measured where each line feed applies;
     # the bytes still go through a single `Processor::advance` call chain and no second emulator is
@@ -1107,72 +1246,142 @@ def terminal_core_contract() -> None:
         is not None
     )
     if "Term<SurfaceEvents>" not in surface_source or not applies_chunk:
-        fail("terminal-core contract: authoritative alacritty terminal surface is incomplete")
+        fail(
+            "terminal-core contract: authoritative alacritty terminal surface is incomplete"
+        )
     if "TerminalView::new(" in pane_source:
-        fail("terminal-core contract: a second gpui-terminal TerminalView must not be constructed")
+        fail(
+            "terminal-core contract: a second gpui-terminal TerminalView must not be constructed"
+        )
 
-    projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    projection_docs = (ROOT / "crates/nexus-terminal/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     if "extracts only presentation-safe semantic metadata" not in projection_docs:
-        fail("terminal-core contract: semantic projection boundary is no longer documented")
+        fail(
+            "terminal-core contract: semantic projection boundary is no longer documented"
+        )
 
 
 def iteration_17_contracts() -> None:
     """Guard the file-backed infrastructure and project-workspace boundaries."""
     try:
         root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        ssh_manifest = tomllib.loads((ROOT / "crates/nexus-ssh/Cargo.toml").read_text(encoding="utf-8"))
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
+        ssh_manifest = tomllib.loads(
+            (ROOT / "crates/nexus-ssh/Cargo.toml").read_text(encoding="utf-8")
+        )
+        ui_manifest = tomllib.loads(
+            (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8")
+        )
     except Exception as error:  # noqa: BLE001
         fail(f"iteration-17 contract could not parse manifests: {error}")
         return
 
     members = set(root_manifest.get("workspace", {}).get("members", []))
     if "crates/nexus-project-workspace" not in members:
-        fail("iteration-17 contract: project workspace crate is missing from the Cargo workspace")
+        fail(
+            "iteration-17 contract: project workspace crate is missing from the Cargo workspace"
+        )
 
-    project_dependency = ui_manifest.get("dependencies", {}).get("nexus-project-workspace")
-    if not (isinstance(project_dependency, dict) and project_dependency.get("path") == "../nexus-project-workspace"):
-        fail("iteration-17 contract: nexus-ui must use the local project-workspace crate")
+    project_dependency = ui_manifest.get("dependencies", {}).get(
+        "nexus-project-workspace"
+    )
+    if not (
+        isinstance(project_dependency, dict)
+        and project_dependency.get("path") == "../nexus-project-workspace"
+    ):
+        fail(
+            "iteration-17 contract: nexus-ui must use the local project-workspace crate"
+        )
 
     ssh_toml = ssh_manifest.get("dependencies", {}).get("toml")
     if not (isinstance(ssh_toml, dict) and ssh_toml.get("workspace") is True):
-        fail("iteration-17 contract: file-backed SSH storage must depend on workspace TOML")
+        fail(
+            "iteration-17 contract: file-backed SSH storage must depend on workspace TOML"
+        )
 
-    store = (ROOT / "crates/nexus-ssh/src/store.rs").read_text(encoding="utf-8", errors="replace")
+    store = (ROOT / "crates/nexus-ssh/src/store.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     host_file = store.split("struct HostFile", 1)[-1].split("impl HostFile", 1)[0]
     if "keychain_ref" in host_file:
         fail("iteration-17 contract: HostFile must not serialize keychain references")
-    for marker in ("nexus.workspace.toml", ".host.toml", "atomic_write_toml", "workspace-bindings"):
+    for marker in (
+        "nexus.workspace.toml",
+        ".host.toml",
+        "atomic_write_toml",
+        "workspace-bindings",
+    ):
         if marker not in store:
-            fail(f"iteration-17 contract: SSH file store lost required marker {marker!r}")
+            fail(
+                f"iteration-17 contract: SSH file store lost required marker {marker!r}"
+            )
 
-    workspace_service = (ROOT / "crates/nexus-project-workspace/src/service.rs").read_text(encoding="utf-8", errors="replace")
-    workspace_env = (ROOT / "crates/nexus-project-workspace/src/environment.rs").read_text(encoding="utf-8", errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    history = (ROOT / "crates/nexus-history/src/lib.rs").read_text(encoding="utf-8", errors="replace")
-    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(encoding="utf-8", errors="replace")
+    workspace_service = (
+        ROOT / "crates/nexus-project-workspace/src/service.rs"
+    ).read_text(encoding="utf-8", errors="replace")
+    workspace_env = (
+        ROOT / "crates/nexus-project-workspace/src/environment.rs"
+    ).read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    history = (ROOT / "crates/nexus-history/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
-    for marker in (".nexus/workspace.toml", "WorkspaceTrustState", "build_restricted_entry_session"):
+    for marker in (
+        ".nexus/workspace.toml",
+        "WorkspaceTrustState",
+        "build_restricted_entry_session",
+    ):
         if marker not in workspace_service:
-            fail(f"iteration-17 contract: project workspace service lost required marker {marker!r}")
-    if "NEXUS_WORKSPACE_INIT_CMD" in workspace_service or "Command::new(\"eval\")" in workspace_service:
-        fail("iteration-17 contract: project bootstrap must not use hidden environment eval")
+            fail(
+                f"iteration-17 contract: project workspace service lost required marker {marker!r}"
+            )
+    if (
+        "NEXUS_WORKSPACE_INIT_CMD" in workspace_service
+        or 'Command::new("eval")' in workspace_service
+    ):
+        fail(
+            "iteration-17 contract: project bootstrap must not use hidden environment eval"
+        )
     for marker in ("${workspaceRoot}", "${env:", "cycle detected", "secret binding"):
         if marker not in workspace_env:
-            fail(f"iteration-17 contract: safe environment resolver lost required marker {marker!r}")
+            fail(
+                f"iteration-17 contract: safe environment resolver lost required marker {marker!r}"
+            )
     for marker in ("CommandSource::WorkspaceBootstrap", "queue_submit_with_source"):
         if marker not in pane:
-            fail(f"iteration-17 contract: workspace startup lost normal block submission marker {marker!r}")
-    for marker in ("project_workspace_id", "session_template_id", "workspace_generation"):
+            fail(
+                f"iteration-17 contract: workspace startup lost normal block submission marker {marker!r}"
+            )
+    for marker in (
+        "project_workspace_id",
+        "session_template_id",
+        "workspace_generation",
+    ):
         if marker not in history:
-            fail(f"iteration-17 contract: history schema lost workspace field {marker!r}")
+            fail(
+                f"iteration-17 contract: history schema lost workspace field {marker!r}"
+            )
     if "environment_remove" not in profile or "env_remove" not in profile:
-        fail("iteration-17 contract: session environment unsets are not wired to the process builder")
+        fail(
+            "iteration-17 contract: session environment unsets are not wired to the process builder"
+        )
+
 
 def iteration_18_contracts() -> None:
     """Guard the unified resource sidebar and scoped SFTP file-drop MVP."""
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     project_service = (
         ROOT / "crates/nexus-project-workspace/src/service.rs"
     ).read_text(encoding="utf-8", errors="replace")
@@ -1193,12 +1402,18 @@ def iteration_18_contracts() -> None:
             fail(f"iteration-18 contract: unified side panel lost marker {marker!r}")
     # Iteration 148 moved the side panel's header toggle to the palette; the panel itself and
     # the toggle command must both stay reachable.
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     if '"toggle-side-panel"' not in actions or "ToggleSidePanel" not in workspace:
-        fail("iteration-18/148 contract: side panel toggle is no longer reachable from the palette")
+        fail(
+            "iteration-18/148 contract: side panel toggle is no longer reachable from the palette"
+        )
 
     if "session_launcher_open" in workspace or "render_session_launcher" in workspace:
-        fail("iteration-18 contract: project workspaces regressed to the modal launcher")
+        fail(
+            "iteration-18 contract: project workspaces regressed to the modal launcher"
+        )
 
     for marker in (
         "ExternalPaths",
@@ -1211,32 +1426,55 @@ def iteration_18_contracts() -> None:
 
     for marker in ("ssh_editing_host", "begin_edit_ssh_host", "Save changes"):
         if marker not in workspace:
-            fail(f"iteration-18 contract: SSH file-backed editing lost marker {marker!r}")
+            fail(
+                f"iteration-18 contract: SSH file-backed editing lost marker {marker!r}"
+            )
 
     if "ToggleSidePanel" not in actions or "ToggleSshManager" in actions:
-        fail("iteration-18 contract: sidebar action is not the generic ToggleSidePanel action")
+        fail(
+            "iteration-18 contract: sidebar action is not the generic ToggleSidePanel action"
+        )
     if 'KeyBinding::new("cmd-shift-n", OpenSessionLauncher' not in actions:
-        fail("iteration-18 contract: workspace shortcut no longer opens the workspace panel")
+        fail(
+            "iteration-18 contract: workspace shortcut no longer opens the workspace panel"
+        )
 
     if "pub fn forget(" not in project_service:
-        fail("iteration-18 contract: project workspace service cannot forget a local registry row")
+        fail(
+            "iteration-18 contract: project workspace service cannot forget a local registry row"
+        )
     if "DELETE FROM project_workspace_registry" not in project_registry:
-        fail("iteration-18 contract: project workspace forget must delete only the registry row")
-
+        fail(
+            "iteration-18 contract: project workspace forget must delete only the registry row"
+        )
 
 
 def iteration_19_contracts() -> None:
     """Guard the editor/output ergonomics and Remote Edit Phase A MVP."""
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    syntax = (ROOT / "crates/nexus-intelligence/src/syntax.rs").read_text(encoding="utf-8", errors="replace")
-    targets = (ROOT / "crates/nexus-intelligence/src/output_target.rs").read_text(encoding="utf-8", errors="replace")
-    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(encoding="utf-8", errors="replace")
-    ssh_service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(encoding="utf-8", errors="replace")
-    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(encoding="utf-8", errors="replace")
-    project_model = (
-        ROOT / "crates/nexus-project-workspace/src/model.rs"
-    ).read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    syntax = (ROOT / "crates/nexus-intelligence/src/syntax.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    targets = (ROOT / "crates/nexus-intelligence/src/output_target.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ssh_service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ssh_model = (ROOT / "crates/nexus-ssh/src/model.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    project_model = (ROOT / "crates/nexus-project-workspace/src/model.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     ssh_tab = workspace.find('"side-panel-ssh"')
     workspace_tab = workspace.find('"side-panel-workspaces"')
@@ -1251,7 +1489,9 @@ def iteration_19_contracts() -> None:
         if marker not in workspace:
             fail(f"iteration-19 contract: side panel lost marker {marker!r}")
     if '"⚡"' in workspace or '"▦"' in workspace:
-        fail("iteration-19 contract: side-panel tabs must use native icons, not emoji glyphs")
+        fail(
+            "iteration-19 contract: side-panel tabs must use native icons, not emoji glyphs"
+        )
 
     for marker in (
         "exact_uri_target",
@@ -1260,7 +1500,9 @@ def iteration_19_contracts() -> None:
         "OutputTargetKind::Path",
     ):
         if marker not in targets:
-            fail(f"iteration-19 contract: output target foundation lost marker {marker!r}")
+            fail(
+                f"iteration-19 contract: output target foundation lost marker {marker!r}"
+            )
     for marker in (
         "event.modifiers.platform",
         "activate_output_target",
@@ -1271,7 +1513,9 @@ def iteration_19_contracts() -> None:
         "copy-output-target",
     ):
         if marker not in pane:
-            fail(f"iteration-19 contract: Cmd+Hover/OpenTarget flow lost marker {marker!r}")
+            fail(
+                f"iteration-19 contract: Cmd+Hover/OpenTarget flow lost marker {marker!r}"
+            )
 
     for marker in (
         "pub fn command_tokens",
@@ -1281,7 +1525,9 @@ def iteration_19_contracts() -> None:
         "CommandTokenState::Dynamic",
     ):
         if marker not in syntax:
-            fail(f"iteration-19 contract: conservative command resolver lost marker {marker!r}")
+            fail(
+                f"iteration-19 contract: conservative command resolver lost marker {marker!r}"
+            )
     for marker in (
         "command_decorations_for_environment",
         "environment_path_caches",
@@ -1292,7 +1538,9 @@ def iteration_19_contracts() -> None:
             fail(f"iteration-19 contract: command catalog lost marker {marker!r}")
     for marker in ("environment_digest", "path_environment"):
         if marker not in project_model:
-            fail(f"iteration-19 contract: workspace PATH isolation lost marker {marker!r}")
+            fail(
+                f"iteration-19 contract: workspace PATH isolation lost marker {marker!r}"
+            )
 
     for marker in (
         "RemoteEditSnapshot",
@@ -1303,19 +1551,31 @@ def iteration_19_contracts() -> None:
         "secure_remote_edit_file",
         "validate_remote_edit_file_type",
     ):
-        source = ssh_model if marker in ("RemoteEditSnapshot", "RemoteEditState") else ssh_service
+        source = (
+            ssh_model
+            if marker in ("RemoteEditSnapshot", "RemoteEditState")
+            else ssh_service
+        )
         if marker not in source:
             fail(f"iteration-19 contract: Remote Edit Phase A lost marker {marker!r}")
     remote_edit_section = ssh_service.split("fn run_remote_edit", 1)[-1]
     if "scp" in remote_edit_section.lower():
-        fail("iteration-19 contract: Remote Edit must reuse SFTP and must not add an SCP path")
+        fail(
+            "iteration-19 contract: Remote Edit must reuse SFTP and must not add an SCP path"
+        )
 
 
 def iteration_20_contracts() -> None:
     """Guard focus-scoped selection, bounded multiline input and sidebar overflow."""
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         'id("ssh-side-panel-scroll")',
@@ -1330,7 +1590,9 @@ def iteration_20_contracts() -> None:
         'KeyBinding::new("cmd-a", InputSelectAll, Some("NexusPrompt && Input"))',
     ):
         if marker not in actions:
-            fail(f"iteration-20 contract: composer Select All routing lost marker {marker!r}")
+            fail(
+                f"iteration-20 contract: composer Select All routing lost marker {marker!r}"
+            )
 
     for marker in (
         "composer_focused: bool",
@@ -1342,9 +1604,13 @@ def iteration_20_contracts() -> None:
         if marker not in pane:
             fail(f"iteration-20 contract: pane ergonomics lost marker {marker!r}")
 
-    old_fixed_rows = "const COMPOSER_MAX_ROWS: usize = 3;" in pane and ".rows(COMPOSER_MAX_ROWS)" in pane
+    old_fixed_rows = (
+        "const COMPOSER_MAX_ROWS: usize = 3;" in pane
+        and ".rows(COMPOSER_MAX_ROWS)" in pane
+    )
     native_auto_grow = (
-        ".auto_grow(" in pane and "composer_auto_grow_max_rows(" in pane
+        ".auto_grow(" in pane
+        and "composer_auto_grow_max_rows(" in pane
         and ".soft_wrap(true)" in pane
         and "nexus_visual_rows" in pane
     )
@@ -1352,15 +1618,18 @@ def iteration_20_contracts() -> None:
         fail("iteration-20 contract: composer lost bounded multiline row ownership")
 
     if "echo alpha beta gamma" in pane:
-        fail("iteration-20 contract: multiline history must not be flattened into one line")
-
+        fail(
+            "iteration-20 contract: multiline history must not be flattened into one line"
+        )
 
 
 def iteration_21_contracts() -> None:
     """Guard read-only Git Review, pure mascot projection and native Ask/Analyze AI."""
     try:
         root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        ui_manifest = tomllib.loads((ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8"))
+        ui_manifest = tomllib.loads(
+            (ROOT / "crates/nexus-ui/Cargo.toml").read_text(encoding="utf-8")
+        )
     except Exception as error:  # noqa: BLE001
         fail(f"iteration-21 contract could not parse manifests: {error}")
         return
@@ -1373,10 +1642,14 @@ def iteration_21_contracts() -> None:
     ui_dependencies = ui_manifest.get("dependencies", {})
     for name in ("nexus-git-review", "nexus-mascot", "nexus-ai"):
         dependency = ui_dependencies.get(name)
-        if not (isinstance(dependency, dict) and dependency.get("path") == f"../{name}"):
+        if not (
+            isinstance(dependency, dict) and dependency.get("path") == f"../{name}"
+        ):
             fail(f"iteration-21 contract: nexus-ui must use local {name}")
 
-    git_review = (ROOT / "crates/nexus-git-review/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    git_review = (ROOT / "crates/nexus-git-review/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for marker in (
         '"--no-ext-diff"',
         '"GIT_TERMINAL_PROMPT", "0"',
@@ -1387,19 +1660,32 @@ def iteration_21_contracts() -> None:
     ):
         if marker not in git_review:
             fail(f"iteration-21 contract: Git Review lost marker {marker!r}")
-    for forbidden in ("git2::", "libgit2", 'Command::new("sh")', 'Command::new("bash")'):
+    for forbidden in (
+        "git2::",
+        "libgit2",
+        'Command::new("sh")',
+        'Command::new("bash")',
+    ):
         if forbidden in git_review:
-            fail(f"iteration-21 contract: Git Review contains forbidden path {forbidden!r}")
+            fail(
+                f"iteration-21 contract: Git Review contains forbidden path {forbidden!r}"
+            )
 
-    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for marker in ("project_mascot_state", "AppActivitySummary", "AwaitingApproval"):
         if marker not in mascot:
             fail(f"iteration-21 contract: mascot projection lost marker {marker!r}")
     for forbidden in ("std::process", "tokio::", "gpui::"):
         if forbidden in mascot:
-            fail(f"iteration-21 contract: mascot must remain a pure projection ({forbidden!r})")
+            fail(
+                f"iteration-21 contract: mascot must remain a pure projection ({forbidden!r})"
+            )
 
-    ai = (ROOT / "crates/nexus-ai/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    ai = (ROOT / "crates/nexus-ai/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for marker in (
         "OpenAiResponses",
         "OpenAiCompatible",
@@ -1411,14 +1697,22 @@ def iteration_21_contracts() -> None:
         if marker not in ai:
             fail(f"iteration-21 contract: native AI foundation lost marker {marker!r}")
     if "KEYCHAIN_SERVICE" not in ai and "CREDENTIAL_STORE_MAGIC" not in ai:
-        fail("iteration-21 contract: native AI credential isolation lost both legacy Keychain and protected local-store markers")
+        fail(
+            "iteration-21 contract: native AI credential isolation lost both legacy Keychain and protected local-store markers"
+        )
 
-    for forbidden in ('Command::new(', "std::fs::write", "tokio::process"):
+    for forbidden in ("Command::new(", "std::fs::write", "tokio::process"):
         if forbidden in ai:
-            fail(f"iteration-21 contract: AI MVP must not execute commands or write files ({forbidden!r})")
+            fail(
+                f"iteration-21 contract: AI MVP must not execute commands or write files ({forbidden!r})"
+            )
 
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     for marker in (
         "ai_include_latest_block",
         "latest block is opt-in",
@@ -1434,17 +1728,33 @@ def iteration_21_contracts() -> None:
 
 def iteration_22_contracts() -> None:
     """Guard the Git Review entry point, mascot assets, settings UX and macOS reopen path."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    theme = (ROOT / "crates/nexus-ui/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     theme_data = (ROOT / "assets/themes/nexus-themes.json").read_text(
         encoding="utf-8", errors="replace"
     )
-    transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(encoding="utf-8", errors="replace")
-    domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(encoding="utf-8", errors="replace")
-    domain_theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(encoding="utf-8", errors="replace")
-    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(encoding="utf-8", errors="replace")
-    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    transcript = (ROOT / "crates/nexus-terminal/src/transcript.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    domain_style = (ROOT / "crates/nexus-domain/src/style.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    domain_theme = (ROOT / "crates/nexus-domain/src/theme.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    mascot = (ROOT / "crates/nexus-mascot/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
 
     for marker in (
@@ -1457,7 +1767,9 @@ def iteration_22_contracts() -> None:
         if marker not in pane:
             fail(f"iteration-22 contract: pane UX lost marker {marker!r}")
     if '.placeholder("Run command")' in pane:
-        fail("iteration-81 contract: Run command must be an overlay, not Input-owned scrollable placeholder text")
+        fail(
+            "iteration-81 contract: Run command must be an overlay, not Input-owned scrollable placeholder text"
+        )
 
     for marker in (
         "SettingsSection::General",
@@ -1485,13 +1797,28 @@ def iteration_22_contracts() -> None:
             and marker not in domain_theme
             and marker not in theme_data
         ):
-            fail(f"iteration-22/47/119 contract: shared terminal palette lost marker {marker!r}")
-    if "TerminalPalette::ansi" not in transcript:
-        fail("iteration-119 contract: completed transcript no longer consumes the shared ANSI palette")
-    if "standard_ansi_colors_match_the_warp_like_terminal_palette" not in transcript:
-        fail("iteration-22/47 contract: transcript palette synchronization test is missing")
+            fail(
+                f"iteration-22/47/119 contract: shared terminal palette lost marker {marker!r}"
+            )
+    # 156D moved palette resolution to the client: the transcript must keep the ANSI index as a
+    # TerminalColor reference, and the domain resolver owns the shared palette. The transcript test
+    # that used to compare resolved RGB now asserts that indices survive parsing.
+    if "TerminalColor::indexed" not in transcript:
+        fail(
+            "iteration-156D contract: transcript no longer preserves ANSI palette indices"
+        )
+    if "ansi_sgr_keeps_palette_indices_unresolved" not in transcript:
+        fail("iteration-156D contract: transcript palette-index test is missing")
+    if "TerminalPalette::ansi" not in domain_style:
+        fail(
+            "iteration-22/47/119 contract: domain palette resolver lost TerminalPalette::ansi"
+        )
 
-    for marker in ("application.on_reopen", "cx.windows().is_empty()", "cx.activate(true)"):
+    for marker in (
+        "application.on_reopen",
+        "cx.windows().is_empty()",
+        "cx.activate(true)",
+    ):
         if marker not in app:
             fail(f"iteration-22 contract: macOS reopen path lost marker {marker!r}")
 
@@ -1522,19 +1849,34 @@ def iteration_22_contracts() -> None:
 
     # The breathing clock notifies only when the face actually changes; the comparison was
     # refactored from `current.face != next.face` into `current.face == next.face` + inversion.
-    for marker in ("mascot_last_state", "current.face == next.face", "self.mascot_tick"):
+    for marker in (
+        "mascot_last_state",
+        "current.face == next.face",
+        "self.mascot_tick",
+    ):
         if marker not in workspace:
-            fail(f"iteration-22 contract: shared mascot breathing clock lost marker {marker!r}")
+            fail(
+                f"iteration-22 contract: shared mascot breathing clock lost marker {marker!r}"
+            )
 
     for marker in ("include_str!", "frame_hold", "reduced_motion", "ALL_STATES"):
         if marker not in mascot:
-            fail(f"iteration-22 contract: mascot animation runtime lost marker {marker!r}")
+            fail(
+                f"iteration-22 contract: mascot animation runtime lost marker {marker!r}"
+            )
+
 
 def iteration_23_contracts() -> None:
     """Guard large-diff virtualization and stable prompt/mascot geometry."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
     mascot_asset_path = ROOT / "assets/mascot/nexus-mascot.toml"
     fixture_path = ROOT / "scripts/git-review-stress-fixture.py"
 
@@ -1554,7 +1896,9 @@ def iteration_23_contracts() -> None:
     # communicates the same contract with a `Running` chip and an `Interrupt` button.
     for marker in ('"Running"', '"Interrupt"', "interrupt_running"):
         if marker not in workspace:
-            fail(f"iteration-23/148 contract: running pane header lost marker {marker!r}")
+            fail(
+                f"iteration-23/148 contract: running pane header lost marker {marker!r}"
+            )
     for forbidden in (
         "fn render_git_file_diff",
         "MAX_RENDERED_LINES: usize = 5_000",
@@ -1562,10 +1906,14 @@ def iteration_23_contracts() -> None:
         "git_review_snapshot: Option<GitReviewSnapshot>",
     ):
         if forbidden in pane:
-            fail(f"iteration-23 contract: non-virtualized/stale UI path returned {forbidden!r}")
+            fail(
+                f"iteration-23 contract: non-virtualized/stale UI path returned {forbidden!r}"
+            )
 
     if "snapshot.text.trim().is_empty()" not in ergonomics:
-        fail("iteration-23 contract: whitespace-only command validation is not suppressed")
+        fail(
+            "iteration-23 contract: whitespace-only command validation is not suppressed"
+        )
     fixed_mascot_geometry = all(
         marker in workspace
         for marker in (".w(px(66.0))", ".min_w(px(66.0))", ".max_w(px(66.0))")
@@ -1596,8 +1944,12 @@ def iteration_23_contracts() -> None:
 
 def iteration_24_contracts() -> None:
     """Guard restored diff scrolling, PTY key routing and stable startup surfaces."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         "prepare_running_command_surface",
@@ -1616,19 +1968,36 @@ def iteration_24_contracts() -> None:
         pane,
         flags=re.S,
     ):
-        fail("iteration-24 contract: Git Review UniformList must remain the scroll owner")
-    if "InterruptRunningCommand" not in actions or 'Some("NexusBusyPrompt")' not in actions:
+        fail(
+            "iteration-24 contract: Git Review UniformList must remain the scroll owner"
+        )
+    if (
+        "InterruptRunningCommand" not in actions
+        or 'Some("NexusBusyPrompt")' not in actions
+    ):
         fail("iteration-24 contract: busy-prompt Ctrl+C action binding is missing")
 
 
 def iteration_25_contracts() -> None:
     """Guard dual running-command layouts, full PTY input and prompt-fast startup."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(encoding="utf-8", errors="replace")
-    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(encoding="utf-8", errors="replace")
-    bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(encoding="utf-8", errors="replace")
-    zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(encoding="utf-8", errors="replace")
-    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    bash = (ROOT / "assets/shell-integration/nexus-bash-integration.bash").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    zsh = (ROOT / "assets/shell-integration/nexus-zsh-integration.zsh").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    profile = (ROOT / "crates/nexus-session/src/profile.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         "RunningCommandPresentation",
@@ -1651,9 +2020,13 @@ def iteration_25_contracts() -> None:
     # the pane header; the header chip is the only remaining running affordance.
     for marker in ('"Running"', "Palette::success()"):
         if marker not in workspace:
-            fail(f"iteration-25/148 contract: running pane status affordance lost marker {marker!r}")
+            fail(
+                f"iteration-25/148 contract: running pane status affordance lost marker {marker!r}"
+            )
     if "running_elapsed_seconds" in pane or "running_status_task" in pane:
-        fail("iteration-25 contract: long-lived running surface must remain event-driven")
+        fail(
+            "iteration-25 contract: long-lived running surface must remain event-driven"
+        )
 
     for marker in (
         '"Running command layout"',
@@ -1663,24 +2036,42 @@ def iteration_25_contracts() -> None:
         if marker not in workspace:
             fail(f"iteration-25 contract: General settings lost marker {marker!r}")
 
-    if "SHORT_COMMAND_CAPTURE_GRACE" in pane or "LOCAL_BOOTSTRAP_FALLBACK_GRACE" in pane:
+    if (
+        "SHORT_COMMAND_CAPTURE_GRACE" in pane
+        or "LOCAL_BOOTSTRAP_FALLBACK_GRACE" in pane
+    ):
         fail("iteration-25 contract: automatic timed terminal handoff returned")
     if "integration_timeout_ms: 5_000" not in config:
         fail("iteration-25 contract: managed shell warm-up default is not five seconds")
     for marker in ("MIN_MANAGED_INTEGRATION_WARMUP", "Duration::from_secs(5)"):
         if marker not in profile:
-            fail(f"iteration-25 contract: managed shell warm-up policy lost marker {marker!r}")
+            fail(
+                f"iteration-25 contract: managed shell warm-up policy lost marker {marker!r}"
+            )
     for shell_name, source in (("bash", bash), ("zsh", zsh)):
         if "__nexus_schedule_catalog_once" not in source:
-            fail(f"iteration-25 contract: {shell_name} lost deferred shell catalog scheduling")
-        prompt_section = source.split("__nexus_prompt_command", 1)[-1] if shell_name == "bash" else source.split("__nexus_precmd", 1)[-1]
+            fail(
+                f"iteration-25 contract: {shell_name} lost deferred shell catalog scheduling"
+            )
+        prompt_section = (
+            source.split("__nexus_prompt_command", 1)[-1]
+            if shell_name == "bash"
+            else source.split("__nexus_precmd", 1)[-1]
+        )
         if "__nexus_emit_catalog_once" in prompt_section:
-            fail(f"iteration-25 contract: {shell_name} catalog returned to the first-prompt critical path")
+            fail(
+                f"iteration-25 contract: {shell_name} catalog returned to the first-prompt critical path"
+            )
+
 
 def iteration_26_contracts() -> None:
     """Guard pane-owned foreground input and the true Warp block lifecycle."""
-    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
-    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(encoding="utf-8", errors="replace")
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    actions = (ROOT / "crates/nexus-ui/src/actions.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     for marker in (
         "foreground_input_focus",
@@ -1703,16 +2094,27 @@ def iteration_26_contracts() -> None:
     if pane.find("if self.foreground_input_active_for_mode(mode)") > pane.find(
         "else if matches!(mode, InteractionMode::NativePrompt)"
     ):
-        fail("iteration-26 contract: NativePrompt is checked before foreground PTY ownership")
+        fail(
+            "iteration-26 contract: NativePrompt is checked before foreground PTY ownership"
+        )
     if re.search(
         r"let composer_interactive = matches!\(self\.effective_mode\(\), InteractionMode::NativePrompt\)"
         r"(?![\s\S]{0,160}!foreground_input_active)",
         pane,
     ):
-        fail("iteration-26 contract: running block can still leave the native composer editable")
-    if "SHORT_COMMAND_CAPTURE_GRACE" in pane or "Timer::after(Duration::from_secs(1)).await;\n            self.expand_inline_capture" in pane:
+        fail(
+            "iteration-26 contract: running block can still leave the native composer editable"
+        )
+    if (
+        "SHORT_COMMAND_CAPTURE_GRACE" in pane
+        or "Timer::after(Duration::from_secs(1)).await;\n            self.expand_inline_capture"
+        in pane
+    ):
         fail("iteration-26 contract: timed full-terminal handoff returned")
-    if "PasteForegroundInput" not in actions or 'Some("NexusForegroundProcess")' not in actions:
+    if (
+        "PasteForegroundInput" not in actions
+        or 'Some("NexusForegroundProcess")' not in actions
+    ):
         fail("iteration-26 contract: scoped foreground paste action is missing")
 
 
@@ -1750,7 +2152,10 @@ def shell_syntax() -> None:
 
 
 def executable_bits() -> None:
-    for path in [*sorted((ROOT / "scripts").glob("*.sh")), *sorted((ROOT / "scripts").glob("*.py"))]:
+    for path in [
+        *sorted((ROOT / "scripts").glob("*.sh")),
+        *sorted((ROOT / "scripts").glob("*.py")),
+    ]:
         if not os.access(path, os.X_OK):
             fail(f"script is not executable: {path.relative_to(ROOT)}")
 
@@ -1804,4 +2209,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

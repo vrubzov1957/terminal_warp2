@@ -20,7 +20,7 @@ use crate::{
     services::{AppServices, AppToast, SessionBackend},
     terminal_batch::TerminalPaintBatchCounter,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
-    theme::{Palette, domain_color},
+    theme::{Palette, terminal_color},
 };
 use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
@@ -49,9 +49,9 @@ use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
     AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
     HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy, PaneKind,
-    ProjectionSnapshot, RemoteInteractionMode, RequestId, RgbColor, RunningCommandPresentation,
-    SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalDimensions,
-    TerminalModes, TextStyle,
+    ProjectionSnapshot, RemoteInteractionMode, RequestId, RunningCommandPresentation, SessionId,
+    SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalColor,
+    TerminalDimensions, TerminalModes, TextStyle,
 };
 use nexus_ergonomics::next_command::{
     MAX_CONTEXTUAL_HISTORY_EXAMPLES, MAX_RANKED_CONTEXTUAL_CANDIDATES, MAX_RECENT_BLOCK_CONTEXT,
@@ -1277,7 +1277,7 @@ struct TerminalGlyphVariant {
 enum TerminalColorToken {
     DefaultForeground,
     DefaultBackground,
-    Rgb(RgbColor),
+    Color(TerminalColor),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1380,6 +1380,7 @@ struct TerminalScenePaintGroup {
 struct CaptureScenePaint {
     frame_revision: u64,
     typography_signature: u64,
+    theme_signature: u64,
     cell_width_px: f32,
     columns: u16,
     chunk: Arc<TerminalScenePaintChunk>,
@@ -2245,6 +2246,9 @@ struct TerminalChunkSourceKey {
 struct TerminalChunkPaintKey {
     source: TerminalChunkSourceKey,
     typography_signature: u64,
+    /// Resolved foreground/background `Hsla` values live in the paint chunk. A theme switch must
+    /// not reuse them, so the active theme is part of the key.
+    theme_signature: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2569,6 +2573,7 @@ impl TimelineViewportPipeline {
         let paint_key = TerminalChunkPaintKey {
             source: previous,
             typography_signature,
+            theme_signature: terminal_theme_signature(),
         };
         if let Some(entry) = self.paint_chunk_cache.remove(&paint_key) {
             self.paint_cache_bytes = self.paint_cache_bytes.saturating_sub(entry.estimated_bytes);
@@ -2593,6 +2598,7 @@ impl TimelineViewportPipeline {
             let paint_key = TerminalChunkPaintKey {
                 source,
                 typography_signature,
+                theme_signature: terminal_theme_signature(),
             };
             if let Some(entry) = self.paint_chunk_cache.remove(&paint_key) {
                 self.paint_cache_bytes =
@@ -2613,6 +2619,7 @@ impl TimelineViewportPipeline {
         let paint_key = TerminalChunkPaintKey {
             source: source_key,
             typography_signature: state.glyph_typography_signature,
+            theme_signature: terminal_theme_signature(),
         };
         let cache_clock = self.next_cache_clock();
         if let Some(entry) = self.paint_chunk_cache.get_mut(&paint_key) {
@@ -3772,8 +3779,20 @@ fn styled_line_display_width(line: &StyledLine) -> usize {
     column
 }
 
+/// Stable hash of the active theme key. Distinct themes always have distinct keys, and a theme
+/// switch must invalidate prepared paint colors even when the text and cell styles are unchanged.
+fn terminal_theme_signature() -> u64 {
+    let mut hasher = DefaultHasher::new();
+    nexus_domain::theme::active_theme_key().hash(&mut hasher);
+    hasher.finish()
+}
+
 fn styled_line_cache_signature(line: &StyledLine) -> u64 {
     let mut hasher = DefaultHasher::new();
+    // Colors are resolved at paint time, but scene source caches still key off the style. Mix in
+    // the theme so a theme switch cannot reuse a cached source whose resolved paint was built
+    // against the previous palette.
+    nexus_domain::theme::active_theme_key().hash(&mut hasher);
     line.wrapped.hash(&mut hasher);
     for run in &line.runs {
         run.text.hash(&mut hasher);
@@ -3786,14 +3805,8 @@ fn styled_line_cache_signature(line: &StyledLine) -> u64 {
         style.underline.hash(&mut hasher);
         style.inverse.hash(&mut hasher);
         style.strikethrough.hash(&mut hasher);
-        style
-            .foreground
-            .map(|color| (color.r, color.g, color.b))
-            .hash(&mut hasher);
-        style
-            .background
-            .map(|color| (color.r, color.g, color.b))
-            .hash(&mut hasher);
+        style.foreground.hash(&mut hasher);
+        style.background.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -14955,19 +14968,19 @@ impl PaneView {
                     let foreground = if run.style.inverse {
                         run.style
                             .background
-                            .map_or(Palette::background(), domain_color)
+                            .map_or(Palette::background(), terminal_color)
                     } else {
                         run.style
                             .foreground
-                            .map_or(Palette::terminal_foreground(), domain_color)
+                            .map_or(Palette::terminal_foreground(), terminal_color)
                     };
                     let background = if run.style.inverse {
                         run.style
                             .foreground
-                            .map(domain_color)
+                            .map(terminal_color)
                             .or(Some(Palette::foreground()))
                     } else {
-                        run.style.background.map(domain_color)
+                        run.style.background.map(terminal_color)
                     };
                     div()
                         .flex_shrink_0()
@@ -15063,6 +15076,7 @@ impl PaneView {
             return None;
         }
         let typography_signature = self.terminal_glyph_typography_signature();
+        let theme_signature = terminal_theme_signature();
         let cell_width_px = self.terminal_cell_width_px.max(1.0);
         let columns = frame.columns;
         // Pixel-exact equality below is intentional: both widths come from the same
@@ -15071,6 +15085,7 @@ impl PaneView {
         if let Some(scene) = self.capture_scene.as_ref()
             && scene.frame_revision == frame.revision
             && scene.typography_signature == typography_signature
+            && scene.theme_signature == theme_signature
             && scene.cell_width_px == cell_width_px
             && scene.columns == columns
         {
@@ -15111,6 +15126,7 @@ impl PaneView {
         let scene = CaptureScenePaint {
             frame_revision: frame.revision,
             typography_signature,
+            theme_signature,
             cell_width_px,
             columns,
             chunk,
@@ -22747,19 +22763,19 @@ fn render_timeline_virtual_display_line(
                     let foreground = if run.style.inverse {
                         run.style
                             .background
-                            .map_or(Palette::background(), domain_color)
+                            .map_or(Palette::background(), terminal_color)
                     } else {
                         run.style
                             .foreground
-                            .map_or(Palette::terminal_foreground(), domain_color)
+                            .map_or(Palette::terminal_foreground(), terminal_color)
                     };
                     let background = if run.style.inverse {
                         run.style
                             .foreground
-                            .map(domain_color)
+                            .map(terminal_color)
                             .or(Some(Palette::foreground()))
                     } else {
-                        run.style.background.map(domain_color)
+                        run.style.background.map(terminal_color)
                     };
                     let style = run.style;
                     let cell_width = state.terminal_cell_width;
@@ -22955,13 +22971,13 @@ fn terminal_style_colors(style: TextStyle) -> (TerminalPaintColor, Option<Termin
             TerminalPaintColor {
                 color: style.background.map_or(
                     TerminalColorToken::DefaultBackground,
-                    TerminalColorToken::Rgb,
+                    TerminalColorToken::Color,
                 ),
                 faint: style.faint,
             },
             Some(style.foreground.map_or(
                 TerminalColorToken::DefaultForeground,
-                TerminalColorToken::Rgb,
+                TerminalColorToken::Color,
             )),
         )
     } else {
@@ -22969,11 +22985,11 @@ fn terminal_style_colors(style: TextStyle) -> (TerminalPaintColor, Option<Termin
             TerminalPaintColor {
                 color: style.foreground.map_or(
                     TerminalColorToken::DefaultForeground,
-                    TerminalColorToken::Rgb,
+                    TerminalColorToken::Color,
                 ),
                 faint: style.faint,
             },
-            style.background.map(TerminalColorToken::Rgb),
+            style.background.map(TerminalColorToken::Color),
         )
     }
 }
@@ -23397,7 +23413,7 @@ fn terminal_fast_color(token: TerminalColorToken) -> gpui::Rgba {
     match token {
         TerminalColorToken::DefaultForeground => Palette::terminal_foreground(),
         TerminalColorToken::DefaultBackground => Palette::background(),
-        TerminalColorToken::Rgb(color) => domain_color(color),
+        TerminalColorToken::Color(color) => terminal_color(color),
     }
 }
 
@@ -24156,7 +24172,9 @@ fn render_timeline_virtual_transcript_row(
             let color = if is_ip_address {
                 Palette::ip_address()
             } else if style.inverse {
-                style.background.map_or(Palette::background(), domain_color)
+                style
+                    .background
+                    .map_or(Palette::background(), terminal_color)
             } else if let Some(syntax_color) = syntax_color {
                 syntax_color
             } else {
@@ -24168,16 +24186,16 @@ fn render_timeline_virtual_transcript_row(
                             Palette::terminal_foreground()
                         }
                     },
-                    domain_color,
+                    terminal_color,
                 )
             };
             let background = if style.inverse {
                 style
                     .foreground
-                    .map(domain_color)
+                    .map(terminal_color)
                     .or(Some(Palette::foreground()))
             } else {
-                style.background.map(domain_color)
+                style.background.map(terminal_color)
             };
 
             if let Some(target) = target {
@@ -27110,7 +27128,9 @@ impl PaneView {
                 let color = if is_ip_address {
                     Palette::ip_address()
                 } else if style.inverse {
-                    style.background.map_or(Palette::background(), domain_color)
+                    style
+                        .background
+                        .map_or(Palette::background(), terminal_color)
                 } else if let Some(syntax_color) = syntax_color {
                     syntax_color
                 } else {
@@ -27122,16 +27142,16 @@ impl PaneView {
                                 Palette::muted()
                             }
                         },
-                        domain_color,
+                        terminal_color,
                     )
                 };
                 let background = if style.inverse {
                     style
                         .foreground
-                        .map(domain_color)
+                        .map(terminal_color)
                         .or(Some(Palette::foreground()))
                 } else {
-                    style.background.map(domain_color)
+                    style.background.map(terminal_color)
                 };
                 if let Some(target) = target {
                     let key = OutputTargetKey {
@@ -29047,19 +29067,19 @@ fn render_output_line(
                     let foreground = if run.style.inverse {
                         run.style
                             .background
-                            .map_or(Palette::background(), domain_color)
+                            .map_or(Palette::background(), terminal_color)
                     } else if linked {
                         Palette::accent()
                     } else {
-                        run.style.foreground.map_or(fallback, domain_color)
+                        run.style.foreground.map_or(fallback, terminal_color)
                     };
                     let background = if run.style.inverse {
                         run.style
                             .foreground
-                            .map(domain_color)
+                            .map(terminal_color)
                             .or(Some(Palette::foreground()))
                     } else {
-                        run.style.background.map(domain_color)
+                        run.style.background.map(terminal_color)
                     };
                     div()
                         .flex_shrink_0()
@@ -29479,7 +29499,8 @@ mod tests {
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode,
         MouseTracking, PaneId, PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId,
-        SessionStatus, StyledLine, StyledRun, TerminalDimensions, TerminalModes, TextStyle,
+        SessionStatus, StyledLine, StyledRun, TerminalColor, TerminalDimensions, TerminalModes,
+        TextStyle,
     };
     use nexus_ergonomics::{
         CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
@@ -33325,7 +33346,9 @@ mod tests {
                 StyledRun {
                     text: "12:34:56".to_owned(),
                     style: TextStyle {
-                        foreground: Some(nexus_domain::RgbColor::from_hex(0x005e_e561)),
+                        foreground: Some(TerminalColor::rgb(nexus_domain::RgbColor::from_hex(
+                            0x005e_e561,
+                        ))),
                         faint: true,
                         ..TextStyle::default()
                     },
@@ -33335,7 +33358,9 @@ mod tests {
                 StyledRun {
                     text: " DEBUG".to_owned(),
                     style: TextStyle {
-                        foreground: Some(nexus_domain::RgbColor::from_hex(0x0000_d7d7)),
+                        foreground: Some(TerminalColor::rgb(nexus_domain::RgbColor::from_hex(
+                            0x0000_d7d7,
+                        ))),
                         bold: true,
                         ..TextStyle::default()
                     },
@@ -33392,7 +33417,9 @@ mod tests {
                 ..TextStyle::default()
             },
             TextStyle {
-                background: Some(nexus_domain::RgbColor::from_hex(0x0011_2233)),
+                background: Some(TerminalColor::rgb(nexus_domain::RgbColor::from_hex(
+                    0x0011_2233,
+                ))),
                 ..TextStyle::default()
             },
         ] {
@@ -33468,6 +33495,7 @@ mod tests {
             super::TerminalChunkPaintKey {
                 source: source_key,
                 typography_signature: 7,
+                theme_signature: super::terminal_theme_signature(),
             },
             super::TerminalPaintCacheEntry {
                 value: empty_paint_chunk(),
@@ -33519,6 +33547,7 @@ mod tests {
         let paint_key = super::TerminalChunkPaintKey {
             source: source_key,
             typography_signature: 9,
+            theme_signature: super::terminal_theme_signature(),
         };
         viewport.paint_chunk_cache.insert(
             paint_key,
@@ -33570,6 +33599,7 @@ mod tests {
         let old_paint = super::TerminalChunkPaintKey {
             source: old,
             typography_signature: 3,
+            theme_signature: super::terminal_theme_signature(),
         };
         viewport.paint_chunk_cache.insert(
             old_paint,
@@ -33609,6 +33639,7 @@ mod tests {
         let new_paint = super::TerminalChunkPaintKey {
             source: new,
             typography_signature: 3,
+            theme_signature: super::terminal_theme_signature(),
         };
         viewport.paint_chunk_cache.insert(
             new_paint,
@@ -33715,6 +33746,7 @@ mod tests {
                 super::TerminalChunkPaintKey {
                     source,
                     typography_signature: 11,
+                    theme_signature: super::terminal_theme_signature(),
                 },
                 super::TerminalPaintCacheEntry {
                     value: empty_paint_chunk(),
@@ -33735,6 +33767,7 @@ mod tests {
                 .contains_key(&super::TerminalChunkPaintKey {
                     source: test_source_key(block_id, 0),
                     typography_signature: 11,
+                    theme_signature: super::terminal_theme_signature(),
                 })
         );
     }

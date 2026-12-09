@@ -199,6 +199,13 @@ pub fn domain_color(value: RgbColor) -> Rgba {
     rgb((u32::from(value.r) << 16) | (u32::from(value.g) << 8) | u32::from(value.b))
 }
 
+/// Resolve a terminal color through the *currently active* theme at paint time. This is the
+/// client-side half of 156D: ANSI indices arrive unresolved, so switching the theme repaints
+/// historic output without re-reading the daemon or rewriting the archive.
+pub fn terminal_color(value: nexus_domain::TerminalColor) -> Rgba {
+    domain_color(value.resolve())
+}
+
 fn from_rgb(value: RgbColor) -> Rgba {
     domain_color(value)
 }

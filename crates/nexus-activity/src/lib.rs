@@ -384,6 +384,33 @@ pub enum SessionTopologyError {
     Json(#[from] serde_json::Error),
     #[error("unsupported session topology schema version {0}")]
     UnsupportedSchema(u32),
+    #[error(
+        "session archive uses the old RGB color shape; run scripts/migrate-terminal-colors \
+         to migrate open-sessions.json"
+    )]
+    LegacyColorEncoding,
+}
+
+/// Detect the pre-156D `{"r":..,"g":..,"b":..}` color object after a typed parse has failed.
+/// Only used on the error path, so the successful load does not build a second JSON tree.
+fn has_legacy_rgb_color(bytes: &[u8]) -> bool {
+    fn is_old_color(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+        map.len() == 3
+            && ["r", "g", "b"]
+                .iter()
+                .all(|key| map.get(*key).is_some_and(serde_json::Value::is_u64))
+    }
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => is_old_color(map) || map.values().any(walk),
+            serde_json::Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    walk(&value)
 }
 
 impl Default for SessionTopologyStore {
@@ -470,7 +497,18 @@ impl SessionTopologyStore {
             )));
         }
         let bytes = fs::read(path)?;
-        let state: PersistedWorkspaceState = serde_json::from_slice(&bytes)?;
+        let state: PersistedWorkspaceState = match serde_json::from_slice(&bytes) {
+            Ok(state) => state,
+            Err(error) => {
+                // The old style shape `{"r":..,"g":..,"b":..}` no longer deserializes. Say so
+                // explicitly instead of surfacing a bare "expected tagged enum" parse error:
+                // the fix is the one-off migration tool, and the data is still recoverable.
+                if has_legacy_rgb_color(&bytes) {
+                    return Err(SessionTopologyError::LegacyColorEncoding);
+                }
+                return Err(error.into());
+            }
+        };
         // Only a *newer* version is rejected. Version 1 spelled out every style field on
         // every run; version 2 omits the default-valued ones. Every omitted field carries a
         // serde default, so a v1 file still deserializes exactly — refusing it would throw
@@ -933,6 +971,22 @@ mod topology_tests {
         let decoded = store.load().expect("load topology");
         assert_eq!(decoded.schema_version, TOPOLOGY_SCHEMA_VERSION);
         assert!(decoded.tabs.is_empty());
+    }
+
+    #[test]
+    fn old_rgb_colors_are_detected_on_the_parse_error_path() {
+        assert!(has_legacy_rgb_color(
+            br#"{"style":{"foreground":{"r":1,"g":2,"b":3}}}"#
+        ));
+        assert!(has_legacy_rgb_color(
+            br#"{"runs":[{"style":{"background":{"r":9,"g":8,"b":7}}}]}"#
+        ));
+        assert!(!has_legacy_rgb_color(
+            br#"{"style":{"foreground":{"kind":"rgb","r":1,"g":2,"b":3}}}"#
+        ));
+        assert!(!has_legacy_rgb_color(
+            br#"{"style":{"foreground":{"kind":"indexed","index":1}}}"#
+        ));
     }
 
     #[test]

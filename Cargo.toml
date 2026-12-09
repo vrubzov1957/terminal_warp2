@@ -34,6 +34,7 @@ members = [
   "crates/nexus-cli",
   "crates/nexus-daemon",
   "crates/nexus-platform-memory",
+  "tools/migrate-terminal-colors",
   "tools/nexus-mcp-stdio",
   "tools/nexus-vt-bench",
 ]

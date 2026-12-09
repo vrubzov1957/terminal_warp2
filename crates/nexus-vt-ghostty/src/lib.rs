@@ -1303,13 +1303,10 @@ impl GhosttyVt {
         match color.tag {
             0 => None,
             GHOSTTY_STYLE_COLOR_PALETTE => {
+                // Keep the index unresolved: the client's theme, not the daemon's, decides
+                // what palette entry 1 looks like.
                 let palette = unsafe { color.value.palette };
-                let rgb = self.palette[usize::from(palette)];
-                Some(VtColor::Rgb {
-                    r: rgb.r,
-                    g: rgb.g,
-                    b: rgb.b,
-                })
+                Some(VtColor::Palette(palette))
             }
             GHOSTTY_STYLE_COLOR_RGB => {
                 let rgb = unsafe { color.value.rgb };
@@ -1888,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_ramp_matches_the_shipping_surface() {
+    fn palette_indices_are_preserved_instead_of_resolved() {
         let mut terminal = GhosttyVt::new(20, 2).expect("ghostty terminal");
         terminal.set_palette(product_palette());
         terminal.write(b"\x1b[38;5;196mred\x1b[0m \x1b[38;5;244mgray\x1b[0m");
@@ -1899,17 +1896,7 @@ mod tests {
             .flat_map(|row| &row.runs)
             .filter_map(|run| run.style.foreground)
             .collect::<Vec<_>>();
-        assert_eq!(
-            colors,
-            vec![
-                VtColor::Rgb { r: 255, g: 0, b: 0 },
-                VtColor::Rgb {
-                    r: 128,
-                    g: 128,
-                    b: 128
-                },
-            ]
-        );
+        assert_eq!(colors, vec![VtColor::Palette(196), VtColor::Palette(244)]);
     }
 
     #[test]

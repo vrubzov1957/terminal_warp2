@@ -321,7 +321,7 @@ fn slice_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::style::{RgbColor, TextStyle};
+    use crate::style::{RgbColor, TerminalColor, TextStyle};
 
     fn run(text: &str) -> StyledRun {
         StyledRun {
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn runs_styles_hyperlinks_and_cell_widths_survive_the_wrap_boundary() {
         let accent = TextStyle {
-            foreground: Some(RgbColor::new(1, 2, 3)),
+            foreground: Some(TerminalColor::rgb(RgbColor::new(1, 2, 3))),
             bold: true,
             ..TextStyle::default()
         };

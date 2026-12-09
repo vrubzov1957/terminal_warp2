@@ -16,8 +16,8 @@ use alacritty_terminal::{
     vte::ansi::{Color, Processor},
 };
 use nexus_domain::{
-    BlockId, MouseTracking, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes,
-    TerminalPalette, TextStyle, VtEngineKind,
+    BlockId, MouseTracking, StyledLine, StyledRun, TerminalColor, TerminalDimensions,
+    TerminalModes, TextStyle, VtEngineKind,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -2154,31 +2154,21 @@ fn style_from_cell(cell: &Cell) -> TextStyle {
     }
 }
 
-fn terminal_color(color: Color) -> Option<RgbColor> {
+/// Preserve palette indices. The daemon must not resolve them: a client can use a different
+/// theme, so `0..=15` stay indices and only truecolor becomes RGB here.
+fn terminal_color(color: Color) -> Option<TerminalColor> {
     match color {
-        Color::Spec(rgb) => Some(RgbColor::new(rgb.r, rgb.g, rgb.b)),
-        Color::Indexed(index) => Some(xterm_color(index)),
+        Color::Spec(rgb) => Some(TerminalColor::Rgb {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+        }),
+        Color::Indexed(index) => Some(TerminalColor::Indexed { index }),
         Color::Named(named) => {
             let index = named as usize;
-            (index < 16).then(|| xterm_color(u8::try_from(index).unwrap_or(0)))
-        }
-    }
-}
-
-fn xterm_color(index: u8) -> RgbColor {
-    match index {
-        0..=15 => TerminalPalette::ansi(index),
-        16..=231 => {
-            let value = index - 16;
-            let r = value / 36;
-            let g = (value % 36) / 6;
-            let b = value % 6;
-            let component = |part: u8| if part == 0 { 0 } else { 55 + part * 40 };
-            RgbColor::new(component(r), component(g), component(b))
-        }
-        _ => {
-            let level = 8u8.saturating_add(index.saturating_sub(232).saturating_mul(10));
-            RgbColor::new(level, level, level)
+            (index < 16).then(|| TerminalColor::Indexed {
+                index: u8::try_from(index).unwrap_or(0),
+            })
         }
     }
 }
@@ -2963,7 +2953,7 @@ mod tests {
             .flat_map(|line| line.runs.iter())
             .find(|run| run.text.contains("red"))
             .and_then(|run| run.style.foreground);
-        assert_eq!(red, Some(TerminalPalette::ansi(1)));
+        assert_eq!(red, Some(TerminalColor::Indexed { index: 1 }));
     }
 
     #[test]
@@ -3658,7 +3648,10 @@ mod tests {
         let frame = surface.frame_for_viewport();
         let last = frame.lines[0].runs.last().expect("painted run");
         assert!(last.text.chars().all(char::is_whitespace));
-        assert_eq!(last.style.background, Some(TerminalPalette::ansi(4)));
+        assert_eq!(
+            last.style.background,
+            Some(TerminalColor::Indexed { index: 4 })
+        );
 
         // Unpainted trailing spaces keep disappearing like before.
         surface.advance(b"\r\nplain   ");

@@ -163,7 +163,7 @@ fn cli_reads_types_and_waits_without_a_gui() {
     let status = nexus(&endpoint, &["status", "--json"]);
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
-    assert_eq!(status["protocol"], 3);
+    assert_eq!(status["protocol"], nexus_ipc::PROTOCOL_VERSION);
     assert_eq!(status["alive_panes"], 1);
 
     let panes = nexus(&endpoint, &["ls", "--panes", "--json"]);

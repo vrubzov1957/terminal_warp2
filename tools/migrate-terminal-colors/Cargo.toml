@@ -1,0 +1,28 @@
+[package]
+name = "migrate-terminal-colors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One-off migration of pre-156D terminal colors to tagged TerminalColor"
+publish = false
+
+[[bin]]
+name = "migrate-terminal-colors"
+path = "src/main.rs"
+
+[dependencies]
+nexus-output-store = { path = "../../crates/nexus-output-store" }
+anyhow.workspace = true
+directories.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+nexus-domain = { path = "../../crates/nexus-domain" }
+crc32fast = "1.5.3"
+flate2 = "1.1.10"
+tempfile.workspace = true

@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nexus_domain::{
-    BlockId, MouseTracking, RgbColor, StyledLine, StyledRun, TerminalDimensions, TerminalModes,
-    TerminalPalette, TextStyle,
+    BlockId, MouseTracking, StyledLine, StyledRun, TerminalColor, TerminalDimensions,
+    TerminalModes, TerminalPalette, TextStyle,
 };
 use nexus_vt_engine::{VtColor, VtDirty, VtModes, VtStyle};
 use nexus_vt_ghostty::{GhosttyPalette, GhosttyRgb, GhosttyTrackedRef, GhosttyVt};
@@ -986,8 +986,8 @@ fn styled_line(row: &nexus_vt_ghostty::GhosttyRowSnapshot) -> StyledLine {
 
 fn text_style(style: &VtStyle) -> TextStyle {
     TextStyle {
-        foreground: rgb(style.foreground),
-        background: rgb(style.background),
+        foreground: terminal_color(style.foreground),
+        background: terminal_color(style.background),
         bold: style.bold,
         faint: style.faint,
         italic: style.italic,
@@ -997,10 +997,12 @@ fn text_style(style: &VtStyle) -> TextStyle {
     }
 }
 
-fn rgb(color: Option<VtColor>) -> Option<RgbColor> {
+/// Keep palette indices on the wire; only truecolor is absolute.
+fn terminal_color(color: Option<VtColor>) -> Option<TerminalColor> {
     match color {
-        Some(VtColor::Rgb { r, g, b }) => Some(RgbColor::new(r, g, b)),
-        _ => None,
+        Some(VtColor::Palette(index)) => Some(TerminalColor::Indexed { index }),
+        Some(VtColor::Rgb { r, g, b }) => Some(TerminalColor::Rgb { r, g, b }),
+        Some(VtColor::Default) | None => None,
     }
 }
 

@@ -58,6 +58,68 @@ impl TerminalPalette {
     }
 }
 
+/// One terminal cell color as it crosses the daemon/client boundary and the archive.
+///
+/// The daemon must not resolve ANSI indices for the client: a remote daemon has its own theme,
+/// and two clients can show different themes for the same pane. The index travels unresolved and
+/// [`TerminalColor::resolve`] runs in the GUI with the client's active theme. Truecolor is already
+/// absolute, so it is stored as RGB.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum TerminalColor {
+    /// SGR 30–37/90–97, 40–47/100–107 and 38;5/48;5. 0–15 use the theme ANSI palette; 16–255
+    /// use the standard xterm ramp until an extended theme palette is introduced.
+    Indexed { index: u8 },
+    /// SGR 38;2 / 48;2.
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+impl TerminalColor {
+    #[must_use]
+    pub const fn indexed(index: u8) -> Self {
+        Self::Indexed { index }
+    }
+
+    #[must_use]
+    pub const fn rgb(color: RgbColor) -> Self {
+        Self::Rgb {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+        }
+    }
+
+    /// Resolve against the *current process* theme. The GUI calls this at paint time; the daemon
+    /// only resolves for its own engine state, never for a serialized client style.
+    #[must_use]
+    pub fn resolve(self) -> RgbColor {
+        match self {
+            Self::Indexed { index } => indexed_color(index),
+            Self::Rgb { r, g, b } => RgbColor::new(r, g, b),
+        }
+    }
+}
+
+/// The standard xterm 256-color ramp, with the first 16 slots taken from the active theme.
+#[must_use]
+pub fn indexed_color(index: u8) -> RgbColor {
+    match index {
+        0..=15 => TerminalPalette::ansi(index),
+        16..=231 => {
+            let value = index - 16;
+            let r = value / 36;
+            let g = (value % 36) / 6;
+            let b = value % 6;
+            let component = |part: u8| if part == 0 { 0 } else { 55 + part * 40 };
+            RgbColor::new(component(r), component(g), component(b))
+        }
+        _ => {
+            let level = 8u8.saturating_add(index.saturating_sub(232).saturating_mul(10));
+            RgbColor::new(level, level, level)
+        }
+    }
+}
+
 /// `skip_serializing_if` helper: a `false` flag is the default and is not written out.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
@@ -77,9 +139,9 @@ fn is_false(value: &bool) -> bool {
 #[allow(clippy::struct_excessive_bools)]
 pub struct TextStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub foreground: Option<RgbColor>,
+    pub foreground: Option<TerminalColor>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub background: Option<RgbColor>,
+    pub background: Option<TerminalColor>,
     #[serde(skip_serializing_if = "is_false")]
     pub bold: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -92,6 +154,20 @@ pub struct TextStyle {
     pub inverse: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub strikethrough: bool,
+}
+
+impl TextStyle {
+    /// Resolve this style's colors through the current theme. The GUI calls this at paint time;
+    /// the daemon must not use it to prepare a client style.
+    #[must_use]
+    pub fn foreground_rgb(&self) -> Option<RgbColor> {
+        self.foreground.map(TerminalColor::resolve)
+    }
+
+    #[must_use]
+    pub fn background_rgb(&self) -> Option<RgbColor> {
+        self.background.map(TerminalColor::resolve)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -233,7 +309,7 @@ mod tests {
         let styled = StyledRun {
             text: "warn".to_owned(),
             style: TextStyle {
-                foreground: Some(RgbColor::new(1, 2, 3)),
+                foreground: Some(TerminalColor::rgb(RgbColor::new(1, 2, 3))),
                 bold: true,
                 underline: true,
                 ..TextStyle::default()
@@ -265,12 +341,12 @@ mod tests {
 
     #[test]
     fn a_style_written_before_defaults_were_omitted_still_deserializes() {
-        // Backwards compatibility: an archive written by an older build spells out every
-        // field, including the defaults. A present field must always win over the default.
+        // A migrated archive spells out every field, including the defaults. A present field
+        // must always win over the default.
         let legacy = r#"{
             "text": "old",
             "style": {
-                "foreground": {"r": 9, "g": 8, "b": 7},
+                "foreground": {"kind": "rgb", "r": 9, "g": 8, "b": 7},
                 "background": null,
                 "bold": true,
                 "faint": false,
@@ -282,12 +358,71 @@ mod tests {
             "hyperlink": null,
             "cell_widths": []
         }"#;
-        let restored: StyledRun = serde_json::from_str(legacy).expect("deserialize legacy run");
+        let restored: StyledRun = serde_json::from_str(legacy).expect("deserialize migrated run");
         assert_eq!(restored.text, "old");
-        assert_eq!(restored.style.foreground, Some(RgbColor::new(9, 8, 7)));
+        assert_eq!(
+            restored.style.foreground,
+            Some(TerminalColor::rgb(RgbColor::new(9, 8, 7)))
+        );
         assert!(restored.style.bold);
         assert!(!restored.style.faint);
         assert_eq!(restored.hyperlink, None);
         assert!(restored.cell_widths.is_empty());
+    }
+
+    #[test]
+    fn terminal_color_serializes_as_a_tagged_object() {
+        let indexed = serde_json::to_string(&TerminalColor::indexed(4)).expect("serialize indexed");
+        assert_eq!(indexed, r#"{"kind":"indexed","index":4}"#);
+        let rgb = serde_json::to_string(&TerminalColor::rgb(RgbColor::new(9, 8, 7)))
+            .expect("serialize rgb");
+        assert_eq!(rgb, r#"{"kind":"rgb","r":9,"g":8,"b":7}"#);
+    }
+
+    #[test]
+    fn the_untagged_rgb_shape_is_rejected() {
+        // Old archives must be migrated, not silently read. Make the failure explicit.
+        let error = serde_json::from_str::<TerminalColor>(r#"{"r":9,"g":8,"b":7}"#)
+            .expect_err("untagged RGB is not the new model");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn indexed_colors_resolve_through_the_active_theme_for_the_first_sixteen() {
+        crate::theme::set_active_theme(crate::theme::ThemeId::Legacy);
+        for index in 0..=15u8 {
+            assert_eq!(
+                TerminalColor::indexed(index).resolve(),
+                TerminalPalette::ansi(index)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_colors_resolve_to_the_standard_xterm_ramp_above_fifteen() {
+        // 16 is black in the 6x6x6 cube, 196 is pure red, 231 is white, 232-255 are grays.
+        assert_eq!(TerminalColor::indexed(16).resolve(), RgbColor::new(0, 0, 0));
+        assert_eq!(
+            TerminalColor::indexed(196).resolve(),
+            RgbColor::new(255, 0, 0)
+        );
+        assert_eq!(
+            TerminalColor::indexed(231).resolve(),
+            RgbColor::new(255, 255, 255)
+        );
+        assert_eq!(
+            TerminalColor::indexed(232).resolve(),
+            RgbColor::new(8, 8, 8)
+        );
+        assert_eq!(
+            TerminalColor::indexed(255).resolve(),
+            RgbColor::new(238, 238, 238)
+        );
+    }
+
+    #[test]
+    fn rgb_colors_resolve_absolutely() {
+        let color = TerminalColor::rgb(RgbColor::new(0x12, 0x34, 0x56));
+        assert_eq!(color.resolve(), RgbColor::new(0x12, 0x34, 0x56));
     }
 }

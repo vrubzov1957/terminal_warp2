@@ -16,7 +16,9 @@
 
 mod codec;
 
-pub use codec::{CHUNK_LINES, CodecError, ENCODING};
+pub use codec::{
+    CHUNK_LINES, CodecError, ENCODING, LEGACY_ENCODING_V1, decode, decode_legacy_v1, encode,
+};
 
 use nexus_domain::{BlockId, StyledLine};
 use parking_lot::{Mutex, RwLock};
@@ -320,6 +322,11 @@ impl OutputStore {
         };
         if let Some(error) = prepare_path(&path).err() {
             shared.status.write().last_error = Some(error.to_string());
+            shared.status.write().enabled = false;
+            return Arc::new(Self { shared });
+        }
+        if let Some(hint) = legacy_encoding_hint(&path) {
+            shared.status.write().last_error = Some(hint);
             shared.status.write().enabled = false;
             return Arc::new(Self { shared });
         }
@@ -636,6 +643,31 @@ impl PendingBlock {
             stored_from_line: usize::MAX,
         }
     }
+}
+
+/// Refuse a store written by the version-1 codec instead of silently reading half its rows.
+///
+/// This is the only place the old encoding is detected at runtime. The fix is the one-off
+/// `scripts/migrate-terminal-colors` tool, not an in-app upgrade path.
+fn legacy_encoding_hint(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let connection = Connection::open(path).ok()?;
+    let legacy: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM output_chunk WHERE encoding = ?1",
+            [LEGACY_ENCODING_V1],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    (legacy > 0).then(|| {
+        format!(
+            "output store {} uses the old color encoding ({LEGACY_ENCODING_V1}); run scripts/migrate-terminal-colors before opening the app",
+            path.display()
+        )
+    })
 }
 
 fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
