@@ -162,8 +162,23 @@ pub fn now_unix_ms() -> i64 {
 #[cfg(windows)]
 fn windows_user_token() -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
-    user.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+    account_token(&user)
+}
+
+/// Normalize the account name for the endpoint directory. Windows user names are
+/// case-insensitive, and different launch paths (Explorer, Task Scheduler, SSH) can report the
+/// same account with different casing. The endpoint must not depend on that casing, or the GUI
+/// and the CLI would resolve different sockets for the same data directory.
+#[cfg(windows)]
+fn account_token(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -193,6 +208,12 @@ mod windows_tests {
         let first = DaemonPaths::under(Path::new(r"C:\one"));
         let second = DaemonPaths::under(Path::new(r"C:\two"));
         assert_ne!(first.endpoint, second.endpoint);
+    }
+
+    #[test]
+    fn windows_account_token_is_case_insensitive() {
+        assert_eq!(super::account_token("User"), super::account_token("user"));
+        assert_eq!(super::account_token(r"DOMAIN\User"), "domain_user");
     }
 }
 
