@@ -167,5 +167,7 @@ contract test. The icon generator now produces thirteen candidates and a new rev
 smooth and use a top-opaque/bottom-translucent glyph gradient.
 
 macOS after the follow-up: fmt, clippy and i18n audits pass; `nexus-ui` 277 tests and `nexus-ssh`
-tests pass; the icon check reports 45 files. Windows native tests/clippy are rerun from the pushed
-commit. The only remaining GUI checks need an interactive Windows session; SSH lands in session 0.
+tests pass; the icon check reports 53 files. On Windows at `ce07c2c`, full workspace clippy
+`--all-targets -- -D warnings` passed and the five ConPTY integration tests passed 5/5, including
+the one-line matrix that guards the duplicated prompt row. The only remaining GUI checks need an
+interactive Windows session; SSH lands in session 0.

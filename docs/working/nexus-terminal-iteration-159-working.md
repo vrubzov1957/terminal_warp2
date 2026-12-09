@@ -1280,9 +1280,20 @@ in `assets/icons/candidates/preview.png`; the shipping ICNS is unchanged.
 | `i18n_catalog.py --check --report` | 28/68 (41.2 %), no dead keys |
 | `generate_icon_variants.py --check` | 45 files |
 
-### 18.9 Remaining for a Windows GUI session
+### 18.9 Windows final verification (commit `ce07c2c`)
+
+| Command | Result |
+|---|---|
+| `clippy --workspace --all-targets -- -D warnings` | passed |
+| `test -p nexus-session --test windows_powershell_integration` | 5/5 passed |
+| `test -p nexus-ssh` (earlier run at `7076edf`) | passed |
+
+The five ConPTY tests include the one-line ×5 matrix that guards the duplicated `PS C:\...` row,
+the block-output boundary, native prompt/CWD, composer submission and the classic fallback.
+
+### 18.10 Remaining for a Windows GUI session
 
 The SSH bench is headless (session 0), so the Windows-local GUI checks still need an interactive
-session: the scroll-to-current-block click, block separators and the duplicated prompt row. The
-ConPTY integration suite already covers prompt leakage and one-line output; the GUI click itself
+session: the scroll-to-current-block click and block separators. The duplicated prompt row is
+covered by `windows_powershell_one_line_output_never_leaks_the_next_prompt`; the GUI click itself
 is not observable from SSH.
