@@ -486,6 +486,9 @@ class Session:
     action_startup_ms: int = 2500
     action_delay_ms: int = 1500
     topology_path: Path | None = None
+    # Debug builds default to in-process sessions. `--daemon` forces the real client/server path
+    # so a relaunch proves the PTY outlived the window instead of silently testing inproc.
+    daemon: bool = False
     # >0 asks the GUI to perform a normal application quit (AppKit terminate) after this delay.
     # 0 keeps the harness-owned SIGTERM stop used by every run before iteration 156's lifecycle
     # fix. The app-quit path is the one that used to reap the daemon through loginwindow.
@@ -535,6 +538,7 @@ class Session:
         env.update(isolated_environment(self.home))
         env.update(
             NEXUS_VISUAL_TEST="1",
+            **({"NEXUS_SESSION_BACKEND": "daemon"} if self.daemon else {}),
             NEXUS_VISUAL_TEST_CAPTURE_DIR=str(self.capture_dir),
             NEXUS_VISUAL_TEST_CAPTURE_INTERVAL_MS=str(self.capture_interval_ms),
             NEXUS_VISUAL_TEST_CAPTURE_LIMIT=str(self.capture_limit),
@@ -1077,6 +1081,14 @@ def main() -> int:
         help="seconds after launch when --resize is applied",
     )
     parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help=(
+            "force the background-daemon session backend (debug builds default to in-process); "
+            "use with --relaunch to prove a PTY survives the window"
+        ),
+    )
+    parser.add_argument(
         "--relaunch",
         action="store_true",
         help="start a second run on the same isolated HOME and assert the restored topology",
@@ -1253,11 +1265,14 @@ def main() -> int:
         action_startup_ms=max(0, args.action_startup_ms),
         action_delay_ms=max(50, args.action_delay_ms),
         topology_path=out / "topology-run1.json",
+        daemon=args.daemon,
         quit_after_ms=max(0, args.quit_after_ms),
         capture_interval_ms=max(1, args.capture_interval_ms),
         capture_limit=max(1, args.capture_limit),
     )
     print(f"[visual-test] launching {binary} with HOME={home}")
+    if args.daemon:
+        print("[visual-test] requested session backend: daemon")
     started_wall = time.time()
     if not session.start():
         print("[visual-test] FAIL: startup marker not seen; see application.log", file=sys.stderr)
@@ -1362,6 +1377,7 @@ def main() -> int:
             action_startup_ms=max(0, args.action_startup_ms),
             action_delay_ms=max(50, args.action_delay_ms),
             topology_path=out / "topology-run2.json",
+            daemon=args.daemon,
             quit_after_ms=max(0, args.quit_after_ms),
             capture_interval_ms=max(1, args.capture_interval_ms),
             capture_limit=max(1, args.capture_limit),
@@ -1484,6 +1500,8 @@ def main() -> int:
         "screenshots": screenshots,
         "memory": memory,
         "exit_status": exit_status,
+        "requested_backend": "daemon" if args.daemon else "default",
+        "daemon_active": session.daemon_pid is not None,
         "daemon_pid": session.daemon_pid,
         "log_tail": log_tail(log_path),
         "restored": restored,
@@ -1499,8 +1517,23 @@ def main() -> int:
     if restored and restored["screenshot"]["ok"]:
         print(f"[visual-test] restored screenshot: {restored['screenshot']['path']}")
 
+    if args.daemon and session.daemon_pid is None:
+        # Windows has no named-pipe transport yet (ADR-0048), so the app legitimately falls back
+        # to in-process sessions there. Every other platform must exercise the daemon.
+        if sys.platform == "win32":
+            print(
+                "[visual-test] WARNING: daemon backend unavailable on Windows; "
+                "the run used in-process sessions"
+            )
+        else:
+            print(
+                "[visual-test] FAIL: --daemon requested but the app stayed in-process",
+                file=sys.stderr,
+            )
     if (sys.platform == "darwin" and window is None) or not captures:
         status = 3
+    elif args.daemon and sys.platform != "win32" and session.daemon_pid is None:
+        status = 6
     elif args.relaunch and not (
         restored
         and restored["screenshot"]["ok"]
