@@ -1,3 +1,36 @@
+# Iteration 156E — Desktop packaging completeness
+
+- **Every desktop artifact carries the full runtime.** The macOS `.app`/zip contain the GUI,
+  daemon, CLI, nested `Nexus Server.app` and the static Linux helper; the Windows portable folder
+  contains the GUI, daemon, CLI, `ghostty-vt.dll`, helper, assets, licenses and icon; the new Linux
+  packager stages the same runtime plus a desktop entry and `Nexus-Terminal-linux-<arch>.tar.gz`.
+  `scripts/verify-package.py` fails the build when a required executable, payload or archive
+  member is missing.
+- **One shared x86_64 static helper.** A release helper job builds it once and every packager
+  stages it under `Resources/linux/x86_64`; the client, CLI, skills and Cactus resolve portable
+  `Resources/...` paths next to the executable.
+- **Isolated directories.** `NEXUS_DATA_DIR`, `NEXUS_CONFIG_DIR` and `NEXUS_CACHE_DIR` route
+  `AppConfig` and all background stores, so portable folders and visual runs never depend on
+  Windows known folders.
+- **Windows is green.** The full suite passes 900 tests / 79 suites after fixing non-macOS daemon
+  launch, non-Unix forward-socket ownership, the Unix-only `signal-hook` dependency, the `whoami`
+  uid, Windows verbatim paths, and PowerShell prompt readiness races. The release GUI/daemon/CLI
+  package passes the verifier with 13 checks.
+- **The visual harness runs on Windows.** It launches through `Popen` with piped stdout, reads
+  with `read1` so the startup marker is not delayed, uses `taskkill` for the daemon, and treats
+  app-render captures as evidence. The macOS PTY/CoreGraphics path is unchanged. Because an SSH
+  shell runs in session 0, the real run is started in the interactive console with PsExec `-i 1`.
+- **Windows named pipes remain deferred (ADR-0048).** The package includes the daemon and CLI for
+  layout parity, but Windows currently uses in-process sessions; the portable README says so.
+- **Line endings are LF.** The single CRLF outlier became LF and `.gitattributes` enforces LF for
+  text files while keeping `.bat`/`.cmd` on CRLF.
+- **Verification.** macOS `cargo test --workspace` 904 passed / 78 suites / 0 failed; Windows
+  900 passed / 79 suites / 0 failed; macOS package verifier 15 checks; Windows package verifier
+  13 checks and 24 archive members with matching executable hashes.
+- **Limits.** The Linux package was validated structurally on macOS and in the release workflow;
+  this host had no Linux runner or Docker to execute it. Windows named-pipe daemon mode is still
+  the next platform step.
+
 # Iteration 156D — Client-resolved terminal colors
 
 - **ANSI colors now belong to the client.** `TextStyle.foreground/background` carry `TerminalColor::{Indexed, Rgb}`; the daemon and both VT adapters preserve palette indices, and the GUI resolves them through its own theme at paint time. A remote daemon can no longer tint output with its own palette, two clients can show different themes for one pane, and a theme switch recolors live and archived text without a daemon round-trip. ADR-0054.

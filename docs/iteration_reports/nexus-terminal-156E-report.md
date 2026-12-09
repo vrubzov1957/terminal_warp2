@@ -59,9 +59,12 @@ execute it. The Windows and macOS artifacts were built, verified and exercised o
    `crates/nexus-client/src/remote.rs`, `crates/nexus-app/Cargo.toml`,
    `crates/nexus-daemon/Cargo.toml`, `crates/nexus-cli/src/commands/whoami.rs`.
 10. **Visual harness Windows path — done.** `scripts/visual_test.py` launches through `Popen` on
-    Windows with piped stdout, uses `taskkill` for the daemon, skips the macOS window probe and
-    treats app-render captures as the screenshot evidence. The macOS PTY/CoreGraphics path is
-    unchanged. Evidence: `scripts/visual_test.py`; Windows run recorded in the verification table.
+    Windows with piped stdout, reads with `read1` so the startup marker is not delayed, uses
+    `taskkill` for the daemon, skips the macOS window probe and treats app-render captures as the
+    screenshot evidence. The macOS PTY/CoreGraphics path is unchanged. Because an SSH shell runs
+    in session 0, the real GUI run is started in the interactive console session with PsExec
+    `-i 1`. Evidence: `scripts/visual_test.py`; 25 Windows captures and two screenshots in the
+    verification table.
 11. **Line-ending standard — done.** The repository had 902 LF text files and one CRLF outlier,
     `scripts/static-validate.py`. It is now LF, and `.gitattributes` enforces LF for text while
     keeping `.bat`/`.cmd` on CRLF. Evidence: `git ls-files --eol`, `.gitattributes`.
@@ -130,8 +133,8 @@ execute it. The Windows and macOS artifacts were built, verified and exercised o
 | Windows `scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client` | skipped | `#![cfg(unix)]`; the Windows named-pipe transport is deferred (ADR-0048). |
 | `just package-macos` | passed | `verify-package.py macos` reported 15 checks; signature and archive valid. |
 | `NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-vis-smoke --wait 4 --command 'echo harness-ok'` | passed | 11 app captures and `initial.png`; macOS PTY path unchanged. |
-| Windows `scripts/package-windows.sh` | pending | builds the release GUI, daemon and CLI, stages the helper and runs the verifier |
-| Windows visual harness run | pending | real screenshots from the packaged/debug Windows build |
+| Windows `scripts/package-windows.sh` | passed | verifier reported 13 checks; zip is 39,516,822 bytes with 24 members, and the four main payload hashes match the staged folder. |
+| Windows visual harness run (interactive session 1) | passed | exit 0; 25 app captures; `initial.png` 1920x1200 and `after.png` 2000x1400 after the 1000x700 resize; the pane submitted `1..20` and completed with exit 0. |
 | `python3 scripts/static-validate.py` | passed | 88,476 files; packaging and manifest contracts satisfied. |
 | `git ls-files --eol` | passed | 904 tracked text files report `i/lf`; no CRLF sources remain. |
 | `bash -n scripts/package-macos.sh scripts/package-windows.sh scripts/package-linux.sh scripts/lib/package.sh` | passed | Shell syntax. |

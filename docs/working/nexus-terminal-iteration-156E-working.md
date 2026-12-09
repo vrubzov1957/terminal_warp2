@@ -9,12 +9,12 @@
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
 | 1 | Audit the macOS `.app` produced by `just package-macos` | The bundle and zip contain the GUI, daemon, CLI, nested `Nexus Server.app` and the static Linux helper; signatures and plists are valid | done | `verify-package.py macos` passed; `codesign --verify --deep --strict` passed; zip hashes match the bundle |
-| 2 | Finish the Windows portable package | Stage contains `nexus-terminal.exe`, `nexus-daemon.exe`, `nexus.exe`, `ghostty-vt.dll`, `Resources/linux/x86_64/nexus-daemon`, assets and licenses; verifier passes | in progress | `package-windows.sh` builds/copies all three binaries and the helper; no real Windows package produced yet |
+| 2 | Finish the Windows portable package | Stage contains `nexus-terminal.exe`, `nexus-daemon.exe`, `nexus.exe`, `ghostty-vt.dll`, `Resources/linux/x86_64/nexus-daemon`, assets and licenses; verifier passes | done | Windows `package-windows.sh`: verifier 13 checks; 24 archive members; executable hashes match |
 | 3 | Add a Linux portable package | A new script stages the GUI, daemon, CLI, resources, desktop entry/icon and helper, then creates a `.tar.gz`; verifier passes | in progress | `scripts/package-linux.sh` added; cannot run on macOS |
 | 4 | Make hidden resources and helper discoverable in portable layouts | `Resources/...` next to the executable and `Resources/linux/<arch>` are checked by skills, Cactus and both helper resolvers | done (unit/code) | `linux_helper_candidates` plus tests; skills/Cactus portable roots added |
 | 5 | Add a post-package verifier and static contracts | Packaging fails when a required runtime file or archive member is missing; static validation guards the markers | done | `scripts/verify-package.py`; `packaging_contracts()` in `static-validate.py` passed |
 | 6 | Build release automation for all desktop targets | One helper job builds the shared static helper; macOS, Windows and Linux jobs download it, package and upload artifacts | done (workflow) | `.github/workflows/release.yml` |
-| 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | in progress | Windows full test is green (900/79/0); package and visual run pending |
+| 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | done | 900/79/0 tests; package 13 checks; 25 captures and two 1920x1200/2000x1400 screenshots in session 1 |
 | 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | in progress | this document; README/report/CHANGELOG pending |
 
 States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
@@ -64,7 +64,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - [x] Step 3 — Add daemon + CLI + helper to the Windows package and verify it.
 - [x] Step 4 — Add the Linux portable package script and `just package-linux`/`make package-linux`.
 - [x] Step 5 — Add the three-platform release workflow and static packaging contracts.
-- [~] Step 6 — Run the real Windows test/build/package/harness and fix regressions. Remaining: Windows full test result, package run, harness/screenshots.
+- [x] Step 6 — Run the real Windows test/build/package/harness and fix regressions.
 - [ ] Step 7 — Finish 156E docs/report/CHANGELOG and merge the branch only after Windows verification.
 
 Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
@@ -111,6 +111,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | Windows `scripts/package-windows.sh` | passed | verifier 13 checks; zip 39,516,822 bytes / 24 members; executable hashes match the staged folder |
 | 2026-12-09 | Windows visual harness from the SSH shell | failed (environment) | GPUI reported `cannot open windows while headless`: an SSH shell runs in session 0. The interactive console is session 1, so the harness is launched there with PsExec `-i 1` |
 | 2026-12-09 | Windows visual harness in session 1 (first run) | failed (harness) | The GUI produced 80 capture frames, but `Popen.stdout.read(65536)` waited for a full buffer, so the startup marker was not seen until EOF. Windows now uses `read1` |
+| 2026-12-09 | Windows visual harness in session 1 (final) | passed | exit 0; 25 captures; `initial.png` 1920x1200, `after.png` 2000x1400; `1..20` completed with exit 0 |
 | 2026-12-09 | Windows `cargo test -p nexus-session --test windows_powershell_integration` | passed | 4 tests after waiting for the settled native prompt |
 | 2026-12-09 | `git ls-files --eol` + `scripts/static-validate.py` | passed | the only CRLF file was `static-validate.py`; normalized to LF and added `.gitattributes` (`* text=auto eol=lf`, `.bat`/`.cmd` CRLF) |
 | 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-app -p nexus-daemon` | passed | target-specific `signal-hook` still compiles on macOS |
