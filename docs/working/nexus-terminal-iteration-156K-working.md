@@ -224,3 +224,40 @@ tick script confirmed the transport and the pane, not a Nexus defect.
 
 The remote helper and the user service are removed after the test so the server is left clean;
 `nexus server install ssh://root@95.182.114.99` recreates them when needed.
+
+## 13. Packaging: optional payloads follow the compiled features
+
+`skills`, `mascot` and `cactus` are opt-in app features. The packagers used to copy
+`assets/skills`, `assets/mascot` and the prepared Cactus/Needle payloads unconditionally, so the
+portable folder could advertise a catalog, mascot or model that the binary did not compile in.
+
+The shared `scripts/lib/package.sh` now exposes `bundle_feature_enabled`, and the macOS, Windows and
+Linux packagers:
+
+- build `nexus-app` with `vt-ghostty` plus the optional features named in
+  `NEXUS_BUNDLE_EXTRA_FEATURES` (comma or space separated);
+- stage `assets/skills` / `assets/mascot` only when the matching feature is enabled;
+- run `prepare-cactus-needle.sh` and stage `Resources/models` / `Resources/cactus` only when the
+  `cactus` feature is enabled;
+- pass the same feature list to `verify-package.py`, which requires the payload when the feature is
+  on and rejects it when the feature is off. The verifier is therefore the anti-drift gate between
+  the cargo feature set, the staged folder and the archive.
+
+The default product package (`NEXUS_BUNDLE_EXTRA_FEATURES` unset) contains themes,
+shell-integration, licenses, the Linux helper and the runtime binaries only. The macOS bundle and
+zip were rebuilt and list no `skills`, `mascot`, `models` or `cactus` directory.
+
+## 14. Self-provisioning Linux helper build
+
+`package-windows.sh` stopped with `cargo-zigbuild is required: cargo install ...` on a clean bench.
+The helper build now provisions its one-time tools instead of asking the developer to do it:
+
+- `cargo-zigbuild` is installed with `cargo install cargo-zigbuild --locked` when missing;
+- Zig is installed with `pip install ziglang` into `target/zig-tool`, a repo-local venv, and the
+  wheel's real compiler directory (`site-packages/ziglang`) is put on `PATH`;
+- the musl target is added to the pinned rustup toolchain;
+- the Python probe accepts `python` or `python3` and rejects the Windows Store alias, which exists
+  but cannot create a venv.
+
+The helper is still reused when `dist/linux-helper` or `NEXUS_LINUX_HELPER_DIR` already contains a
+staged artifact, so release jobs that download the helper do not pay the build cost.
