@@ -136,4 +136,12 @@ if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; the
   printf '%s\n' "$FINGERPRINT" > "$FINGERPRINT_FILE"
 fi
 
+# `cargo clippy` is an external subcommand: it re-invokes cargo for the actual check without the
+# global `--config` that was passed to the outer cargo. On Windows that silently drops the
+# portable-pty patch and compiles against crates.io. Cargo-clippy does forward a `--config` placed
+# after the subcommand, so pass it there for that one command.
+if [[ "${1:-}" == "clippy" ]]; then
+  shift
+  exec "$REAL_CARGO" clippy --config "$NATIVE_CONFIG_FILE" "$@"
+fi
 exec "$REAL_CARGO" --config "$NATIVE_CONFIG_FILE" "$@"

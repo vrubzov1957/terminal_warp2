@@ -1109,6 +1109,19 @@ Also fixed the Windows-only clippy gate: `nexus-output-store`'s non-Unix `secure
 `secure_file` keep the Unix signature and now carry
 `#[allow(clippy::unnecessary_wraps)]`. This was pre-existing, not a 159 regression.
 
+The second Windows run exposed the *head* half of the same ConPTY ordering: the trusted C can
+arrive before the echoed command row, so the boundary anchored on the prompt row and late echo
+damage lowered the block floor onto `PS C:\Users\User> Write-Output …`. Two guards now keep it
+out:
+
+- `anchor_block_at_cursor_locked` floors the confirmed C row at the `begin_block` anchor (the row
+  after the submit prompt), so a stale C cannot move the start upward;
+- the deferred settle path raises `min_absolute_line` back to the output boundary before freezing,
+  because the late output/echo damage can still lower it.
+
+New regression test: `conpty_marker_before_echo_keeps_the_prompt_and_echo_out_of_the_block`.
+`nexus-session` is green at 78 tests.
+
 ### 17.2 E27/E28: compact composer selectors and hover
 
 `render_overlay` gained a `compact` mode that covers `History`, `WorkspaceSearch` and
@@ -1130,9 +1143,23 @@ reached the composer.
 Evidence: `/tmp/nexus-visual-tab-before` (old loaded card), `/tmp/nexus-visual-tab-after3`
 (compact mono selector), `/tmp/nexus-visual-quickopen-after2` (quick open unchanged).
 
-### 17.3 Remaining after checkpoint 4
+### 17.3 macOS verification after checkpoint 4
 
-1. Re-run the Windows integration suite and clippy after the two fixes above.
+| Command | Result |
+|---|---|
+| `scripts/cargo-nexus.sh test --workspace` | 80 suites, 0 failed |
+| `scripts/cargo-nexus.sh test -p nexus-session --lib` | 78 passed, 0 failed |
+| `scripts/cargo-nexus.sh test -p nexus-ui --lib` | 274 passed, 0 failed |
+| `scripts/cargo-nexus.sh fmt --all -- --check` | passed |
+| `python3 scripts/static-validate.py` | passed |
+| `python3 scripts/i18n_catalog.py --check --report` | 28/68 translated (41.2 %), no dead keys |
+| Visual: `/tmp/nexus-visual-tab-before` → `-tab-after3` | old loaded card → compact mono single-line selector |
+| Visual: `/tmp/nexus-visual-quickopen-after2` | Cmd+T keeps the same compact geometry and mono size |
+
+### 17.4 Remaining after checkpoint 4
+
+1. Re-run the Windows integration suite and clippy after the two ConPTY fixes above.
 2. Ghostty run of the one-line matrix on a host with `libghostty-vt`.
-3. Full workspace gates and the remaining visual screenshots listed in 16.4.
-4. Report, CHANGELOG, roadmap.
+3. WSL Linux build/test of the same commit.
+4. Remaining visual screenshots listed in 16.4 and the frame-budget hover measurement.
+5. Report, CHANGELOG, roadmap.

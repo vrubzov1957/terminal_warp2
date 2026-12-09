@@ -262,7 +262,7 @@ fn windows_powershell_block_carries_the_command_output() {
 /// One-line output must not swallow the next prompt.
 ///
 /// The five-line test above covers multi-line bodies with an obvious cursor mismatch. A single
-/// `Write-Output` line is the reported regression: ConPTY delivers the OSC 133 markers ahead of
+/// `Write-Output` line is the reported regression: `ConPTY` delivers the OSC 133 markers ahead of
 /// the screen rows, and the old clamp could keep the prompt row when the cursor column happened
 /// to match the marker cell count. Repeating the command in the same pane proves the anchor stays
 /// correct after the first completion.
@@ -319,7 +319,8 @@ fn windows_powershell_one_line_output_never_leaks_the_next_prompt() {
 }
 
 /// Integration off stays a working terminal: the classic fallback is still the designed path for
-/// `cmd.exe` and for an explicitly configured shell.#[test]
+/// `cmd.exe` and for an explicitly configured shell.
+#[test]
 fn windows_powershell_without_integration_stays_classic_and_still_executes() {
     let config = AppConfig {
         shell: ShellConfig {
