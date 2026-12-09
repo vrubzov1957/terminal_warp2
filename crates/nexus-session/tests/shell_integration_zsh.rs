@@ -18,8 +18,7 @@ fn zsh_osc7_escape_keeps_a_leading_slash_and_escapes_a_literal_hash() {
         .join("../../assets/shell-integration/nexus-zsh-integration.zsh");
     assert!(asset.is_file(), "missing {}", asset.display());
     let script = format!(
-        "source {:?}; __nexus_uri_escape '/tmp/a b#c'; printf '\\n'; __nexus_emit_cwd",
-        asset
+        "source {asset:?}; __nexus_uri_escape '/tmp/a b#c'; printf '\\n'; __nexus_emit_cwd"
     );
     let output = Command::new("zsh")
         .args(["-f", "-i", "-c", &script])

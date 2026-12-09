@@ -137,6 +137,8 @@ impl ZeroStatePredictionContext {
         let matching = self.ranked.iter().filter(|candidate| {
             candidate.command.starts_with(prefix)
                 && candidate.command.as_ref() != prefix
+                && nexus_domain::collapsed_repeated_command(&candidate.command).is_none()
+                && !command_reintroduces_draft(prefix, &candidate.command)
                 && contextual_command_fits(&candidate.command, max_suggestion_bytes)
         });
         let total = if prefix.is_empty() {
@@ -317,6 +319,31 @@ fn contextual_command_fits(command: &str, max_suggestion_bytes: usize) -> bool {
         && !command.chars().any(char::is_control)
 }
 
+/// True when `command` continues `prefix` by repeating the whole draft instead of extending it.
+///
+/// Two corrupted shapes have been observed in history: the glued `sleep 20sleep 20` and the
+/// whitespace-separated `sleep 20 sleep 20`. Both come from an earlier acceptance path applying a
+/// full-line candidate on top of an unchanged draft. A legitimate continuation that merely repeats
+/// a word (`brew upgrade --formula` after `brew upgrade`) is not rejected: the suffix must equal
+/// the whole trimmed draft, or the glued suffix must start with it.
+#[must_use]
+pub fn command_reintroduces_draft(prefix: &str, command: &str) -> bool {
+    let Some(suffix) = command.strip_prefix(prefix) else {
+        return true;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    let draft = prefix.trim();
+    if draft.is_empty() {
+        return false;
+    }
+    if suffix.trim() == draft {
+        return true;
+    }
+    !suffix.starts_with(char::is_whitespace) && suffix.trim_start().starts_with(draft)
+}
+
 #[must_use]
 pub fn contextual_command_is_safe(command: &str, max_suggestion_bytes: usize) -> bool {
     let command = command.trim();
@@ -366,6 +393,62 @@ mod tests {
             context_score: score,
             observation_weight: weight,
         }
+    }
+
+    #[test]
+    fn duplicated_draft_is_never_a_continuation() {
+        assert!(command_reintroduces_draft("sleep 20", "sleep 20sleep 20"));
+        assert!(command_reintroduces_draft("sleep 20", "sleep 20 sleep 20"));
+        assert!(command_reintroduces_draft(
+            "brew upgrade",
+            "brew upgradebrew upgrade"
+        ));
+        assert!(command_reintroduces_draft(
+            "brew upgrade",
+            "brew upgrade brew upgrade"
+        ));
+        // The exact draft adds nothing and must not be painted as a ghost.
+        assert!(command_reintroduces_draft("sleep 20", "sleep 20"));
+        // Real continuations are still accepted, including repeated words with new arguments.
+        assert!(!command_reintroduces_draft(
+            "brew upgrade",
+            "brew upgrade --formula"
+        ));
+        assert!(!command_reintroduces_draft("sleep", "sleep 20"));
+        assert!(!command_reintroduces_draft("git", "git status"));
+    }
+
+    #[test]
+    fn contextual_prefix_skips_a_repeated_draft() {
+        let result = HistoryTransitionResult {
+            request_generation: 11,
+            transitions: vec![
+                transition("sleep 20sleep 20", 100, 5, 1),
+                transition("sleep 20 && echo done", 90, 1, 2),
+            ],
+            exact_invocation_examples: 2,
+            persistent_cache_examples: 0,
+        };
+        let context = ZeroStatePredictionContext::from_history_result(BlockId::new(), result);
+        let candidate = context
+            .candidate_for_prefix("sleep 20", 32 * 1024)
+            .expect("a clean continuation remains");
+        assert_eq!(candidate.command.as_ref(), "sleep 20 && echo done");
+    }
+
+    #[test]
+    fn contextual_prefix_rejects_an_internally_repeated_row() {
+        let result = HistoryTransitionResult {
+            request_generation: 12,
+            transitions: vec![transition("sleep 20sleep 20", 100, 5, 1)],
+            exact_invocation_examples: 1,
+            persistent_cache_examples: 0,
+        };
+        let context = ZeroStatePredictionContext::from_history_result(BlockId::new(), result);
+        assert!(
+            context.candidate_for_prefix("sleep", 32 * 1024).is_none(),
+            "a corrupted row must not be offered even when the draft is only its first word"
+        );
     }
 
     #[test]

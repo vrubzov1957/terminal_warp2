@@ -30,6 +30,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -260,6 +261,37 @@ def seed_ssh_host(home: Path, spec: str) -> None:
         f"updated_at = [\n    {stamp_text},\n]\n",
         encoding="utf-8",
     )
+
+
+def seed_ssh_host_folder(home: Path, spec: str) -> None:
+    """Assign a folder to a previously seeded host (`LABEL=FOLDER`).
+
+    The imported-config badge is driven by the folder name, so a visual run needs a way to
+    reproduce it without touching the developer's real host inventory.
+    """
+    label, _, folder = spec.partition("=")
+    if not label or not folder:
+        raise SystemExit(
+            f"invalid --seed-ssh-host-folder {spec!r}; expected label=folder"
+        )
+    hosts = app_data_dir(home) / "infrastructure" / "default" / "hosts"
+    for path in hosts.rglob("*.host.toml"):
+        text = path.read_text(encoding="utf-8")
+        if f'label = "{label}"' not in text:
+            continue
+        escaped = folder.replace("\\", "\\\\").replace('"', '\\"')
+        if "folder =" in text:
+            text = re.sub(r'folder = "[^"]*"', f'folder = "{escaped}"', text, count=1)
+        else:
+            text = text.replace("favorite = false", f'folder = "{escaped}"\nfavorite = false', 1)
+        path.write_text(text, encoding="utf-8")
+        # The loader derives the folder from the on-disk directory, not only from the TOML
+        # field, so move the host into the folder that the inventory displays.
+        destination_dir = hosts / folder
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        path.replace(destination_dir / path.name)
+        return
+    raise SystemExit(f"--seed-ssh-host-folder {spec!r}: no host labelled {label!r}")
 
 
 def math_seconds(milliseconds: int) -> float:
@@ -1019,6 +1051,16 @@ def main() -> int:
         help="write one managed SSH host into the isolated HOME (repeatable)",
     )
     parser.add_argument(
+        "--seed-ssh-host-folder",
+        action="append",
+        default=[],
+        metavar="LABEL=FOLDER",
+        help=(
+            "assign a folder (for example imported-ssh-config) to a seeded SSH host; "
+            "the host must already be created with --seed-ssh-host (repeatable)"
+        ),
+    )
+    parser.add_argument(
         "--side-panel",
         action="store_true",
         help=(
@@ -1201,6 +1243,16 @@ def main() -> int:
     if home.exists():
         shutil.rmtree(home)
     home.mkdir(parents=True)
+    # Git reads the developer's global ignore from `~/.config/git/ignore` (or XDG). Without a copy
+    # in the isolated HOME, a file that the real shell ignores (for example
+    # `.claude/settings.local.json`) appears untracked and every clean-repository screenshot shows
+    # a false one-file changes badge. The copy is read-only input; the run still cannot modify the
+    # developer's Git state.
+    real_git_ignore = Path.home() / ".config" / "git" / "ignore"
+    if real_git_ignore.is_file():
+        isolated_git_ignore = home / ".config" / "git" / "ignore"
+        isolated_git_ignore.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(real_git_ignore, isolated_git_ignore)
     shim_dir = out / "bin"
     if shim_dir.exists():
         shutil.rmtree(shim_dir)
@@ -1217,6 +1269,8 @@ def main() -> int:
         seed_ssh_keys(home, Path(args.seed_ssh).expanduser())
     for spec in args.seed_ssh_host:
         seed_ssh_host(home, spec)
+    for spec in args.seed_ssh_host_folder:
+        seed_ssh_host_folder(home, spec)
     for spec in args.seed_remote_host:
         seed_remote_host(home, spec)
     seeded_project_workspaces = [

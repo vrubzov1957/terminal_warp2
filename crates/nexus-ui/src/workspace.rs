@@ -2470,7 +2470,7 @@ impl WorkspaceView {
         });
         let hosts_manager_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search by name, address, user or tag")
+                .placeholder("Filter hosts")
                 .clean_on_escape()
         });
         let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
@@ -14010,6 +14010,7 @@ impl WorkspaceView {
             connection_id,
             restored_context,
             private,
+            bootstrap_ready,
         ) = {
             let pane = pane.read(cx);
             (
@@ -14036,6 +14037,7 @@ impl WorkspaceView {
                 },
                 pane.restored_session().cloned(),
                 pane.is_private(),
+                pane.bootstrap_ready(),
             )
         };
         let leaf_status = connection_id
@@ -14069,7 +14071,9 @@ impl WorkspaceView {
         let show_duplicate = fit.duplicate;
         let show_maximize = fit.maximize;
         let show_splits = fit.splits;
-        let git_badge = if show_git { git_badge } else { None };
+        // A Git context requested during shell bootstrap can describe the launch directory; hide
+        // the chip until the first prompt reports the directory the shell actually uses.
+        let git_badge = git_badge.filter(|_| bootstrap_ready).filter(|_| show_git);
         let running = running && show_status;
         let maximized = self
             .tabs
@@ -15883,6 +15887,10 @@ impl WorkspaceView {
         let editor = self
             .ssh_form_open
             .then(|| self.render_ssh_host_editor_drawer(cx).into_any_element());
+        // The host inventory is a terminal-adjacent surface: one mono family and one body size
+        // keep the search field, addresses, status and buttons visually consistent. Only the
+        // small metadata badge is allowed to use a different size.
+        let mono_family = self.config.terminal.resolved_font_family().to_owned();
         div()
             .relative()
             .flex()
@@ -15891,6 +15899,7 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .font_family(mono_family)
             .bg(Palette::background())
             .child(
                 div()
@@ -15989,7 +15998,7 @@ impl WorkspaceView {
                             .child(
                                 Input::new(&self.hosts_manager_filter)
                                     .appearance(false)
-                                    .text_size(px(11.5)),
+                                    .text_size(px(10.5)),
                             ),
                     )
                     .child(
@@ -16047,12 +16056,16 @@ impl WorkspaceView {
                             .gap_1()
                             .h(px(34.0))
                             .rounded_md()
-                            .bg(Palette::accent())
+                            .border_1()
+                            .border_color(Palette::border())
                             .px_3()
                             .cursor_pointer()
                             .text_size(px(10.5))
-                            .text_color(Palette::background())
-                            .hover(|this| this.opacity(0.9))
+                            .text_color(Palette::accent())
+                            .hover(|this| {
+                                this.bg(Palette::surface_raised())
+                                    .border_color(rgba_opacity(Palette::accent(), 0.45))
+                            })
                             .child("+")
                             .child("New host")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -16075,14 +16088,14 @@ impl WorkspaceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::foreground())
                                     .child("Hosts"),
                             )
                             .child(
                                 div()
                                     .pb(px(1.0))
-                                    .text_size(px(10.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::faint())
                                     .child(if query.trim().is_empty() {
                                         format!("{total_count} saved")
@@ -16095,7 +16108,7 @@ impl WorkspaceView {
                         this.child(
                             div()
                                 .max_w(px(520.0))
-                                .text_size(px(9.5))
+                                .text_size(px(10.5))
                                 .text_color(Palette::muted())
                                 .child(ellipsize_middle(&notice, 76)),
                         )
@@ -16124,7 +16137,7 @@ impl WorkspaceView {
                                 .text_color(Palette::muted())
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(10.5))
                                         .text_color(Palette::foreground())
                                         .child(if total_count == 0 {
                                             "No saved hosts yet"
@@ -16237,7 +16250,7 @@ impl WorkspaceView {
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::foreground())
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
@@ -16247,7 +16260,7 @@ impl WorkspaceView {
                                                 .child(
                                                     div()
                                                         .mt(px(2.0))
-                                                        .text_size(px(10.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
@@ -16261,7 +16274,7 @@ impl WorkspaceView {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(9.5))
+                                                .text_size(px(10.5))
                                                 .text_color(platform_color)
                                                 .child(ssh_host_platform_card_label(platform)),
                                         )
@@ -16279,7 +16292,7 @@ impl WorkspaceView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.5))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .child(status_label),
                                                 ),
@@ -16288,7 +16301,7 @@ impl WorkspaceView {
                                             this.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(9.0))
+                                                    .text_size(px(10.5))
                                                     .text_color(Palette::faint())
                                                     .child(summary),
                                             )
@@ -16308,7 +16321,7 @@ impl WorkspaceView {
                                                         .size(px(26.0))
                                                         .rounded_md()
                                                         .cursor_pointer()
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(if favorite {
                                                             Palette::warning()
                                                         } else {
@@ -16330,7 +16343,7 @@ impl WorkspaceView {
                                                         .size(px(26.0))
                                                         .rounded_md()
                                                         .cursor_pointer()
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(Palette::muted())
                                                         .hover(|this| {
                                                             this.bg(Palette::surface())
@@ -16367,9 +16380,9 @@ impl WorkspaceView {
             .top_0()
             .right_0()
             .bottom_0()
-            .w(px(404.0))
-            .min_w(px(404.0))
-            .max_w(px(404.0))
+            .w(px(372.0))
+            .min_w(px(372.0))
+            .max_w(px(372.0))
             .flex()
             .flex_col()
             .border_l_1()
@@ -16382,8 +16395,8 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(Palette::border())
                     .child(
@@ -16392,17 +16405,10 @@ impl WorkspaceView {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::foreground())
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .text_size(px(8.5))
-                                    .text_color(Palette::faint())
-                                    .child("Saved locally in the infrastructure workspace"),
-                            ),
                     )
                     .child(
                         div()
@@ -16432,10 +16438,10 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_4()
-                    .gap_3()
-                    .child(form_input("Label", &self.ssh_label))
-                    .child(form_input("Hostname", &self.ssh_hostname))
+                    .p_3()
+                    .gap_2()
+                    .child(hosts_form_input("Label", &self.ssh_label))
+                    .child(hosts_form_input("Hostname", &self.ssh_hostname))
                     .child(
                         div()
                             .flex()
@@ -16444,17 +16450,17 @@ impl WorkspaceView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(form_input("Port", &self.ssh_port)),
+                                    .child(hosts_form_input("Port", &self.ssh_port)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(form_input("Username", &self.ssh_username)),
+                                    .child(hosts_form_input("Username", &self.ssh_username)),
                             ),
                     )
-                    .child(form_input("Folder", &self.ssh_folder))
-                    .child(form_input("Tags (comma separated)", &self.ssh_tags))
+                    .child(hosts_form_input("Folder", &self.ssh_folder))
+                    .child(hosts_form_input("Tags (comma separated)", &self.ssh_tags))
                     .child(
                         div()
                             .flex()
@@ -16462,7 +16468,7 @@ impl WorkspaceView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(9.0))
+                                    .text_size(px(10.5))
                                     .text_color(Palette::faint())
                                     .child("Operating system"),
                             )
@@ -16500,7 +16506,7 @@ impl WorkspaceView {
                                                     .px_2()
                                                     .py_1()
                                                     .cursor_pointer()
-                                                    .text_size(px(8.5))
+                                                    .text_size(px(10.5))
                                                     .text_color(if selected {
                                                         Palette::foreground()
                                                     } else {
@@ -16535,21 +16541,9 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(Palette::foreground())
-                                            .child("Favorite host"),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_1()
-                                            .text_size(px(8.0))
-                                            .text_color(Palette::faint())
-                                            .child("Favorites stay at the top of the host inventory."),
-                                    ),
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::foreground())
+                                    .child("Favorite host"),
                             )
                             .child(
                                 div()
@@ -16603,17 +16597,17 @@ impl WorkspaceView {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(10.5))
                                             .text_color(Palette::foreground())
                                             .child("Enhanced Bash blocks"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(8.0))
-                                            .line_height(px(13.0))
+                                            .text_size(px(10.5))
+                                            .line_height(px(15.0))
                                             .text_color(Palette::muted())
                                             .child(
-                                                "Use the ephemeral remote integration for native composer and semantic blocks; unsupported hosts fall back to classic SSH.",
+                                                "Native blocks when the host supports Bash; otherwise classic SSH.",
                                             ),
                                     ),
                             )
@@ -16641,7 +16635,7 @@ impl WorkspaceView {
                                 .px_3()
                                 .py_2()
                                 .cursor_pointer()
-                                .text_size(px(9.0))
+                                .text_size(px(10.5))
                                 .text_color(if confirming_delete {
                                     Palette::background()
                                 } else {
@@ -16664,8 +16658,8 @@ impl WorkspaceView {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_2()
                     .border_t_1()
                     .border_color(Palette::border())
                     .child(
@@ -16677,7 +16671,7 @@ impl WorkspaceView {
                             .px_3()
                             .py_2()
                             .cursor_pointer()
-                            .text_size(px(9.0))
+                            .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| this.bg(Palette::surface_raised()))
                             .child("Cancel")
@@ -16693,7 +16687,7 @@ impl WorkspaceView {
                             .px_4()
                             .py_2()
                             .cursor_pointer()
-                            .text_size(px(9.0))
+                            .text_size(px(10.5))
                             .text_color(Palette::background())
                             .hover(|this| this.opacity(0.9))
                             .child(if editing_host.is_some() {
@@ -21302,7 +21296,7 @@ pub fn focus_notification_target(tag: &str, cx: &mut gpui::App) -> bool {
             let workspace = workspace.clone();
             let tag = tag.clone();
             window.defer(cx, move |window, cx| {
-                let _ = workspace.update(cx, |workspace, cx| {
+                workspace.update(cx, |workspace, cx| {
                     workspace.focus_notification_tag(&tag, window, cx);
                 });
             });
@@ -22707,6 +22701,30 @@ fn form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoEleme
     form_field(label, Input::new(input).appearance(false))
 }
 
+/// Compact host-editor field: the inventory uses one small mono size for labels and values.
+fn hosts_form_input(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(Palette::faint())
+                .child(label),
+        )
+        .child(
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(Palette::border())
+                .bg(Palette::background())
+                .px_2()
+                .py(px(1.0))
+                .child(Input::new(input).appearance(false).text_size(px(10.5))),
+        )
+}
+
 /// The multi-line sibling of [`form_input`]: the composer/assistant fields are `TextareaState`, and
 /// gpui-base renders a different element for that kind.
 fn form_textarea(label: &'static str, input: &Entity<TextareaState>) -> impl IntoElement {
@@ -22737,16 +22755,31 @@ fn form_field(label: &'static str, input: impl IntoElement) -> impl IntoElement 
 }
 
 fn host_meta_chip(label: String) -> impl IntoElement {
+    // The imported-config/folder badge is deliberately the only smaller text on the hosts screen.
+    let imported = label.contains("imported-ssh-config");
     div()
+        .flex()
+        .items_center()
+        .gap_1()
         .rounded_md()
         .border_1()
         .border_color(Palette::border())
         .bg(Palette::background())
         .px_2()
         .py(px(2.0))
-        .text_size(px(8.0))
+        .text_size(px(7.5))
         .text_color(Palette::faint())
-        .child(label)
+        .when(imported, |this| {
+            this.child(
+                gpui::svg()
+                    .data(include_bytes!("../assets/icons/import.svg"))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .text_color(Palette::faint()),
+            )
+            .child("imported")
+        })
+        .when(!imported, |this| this.child(label))
 }
 
 fn ssh_host_draft_from_existing(host: &SshHost) -> SshHostDraft {

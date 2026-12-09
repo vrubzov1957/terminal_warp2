@@ -1,0 +1,239 @@
+# Working document: iteration 156G — Windows client/server and daemon lifecycle
+
+> **Document status: PLANNED — no product code in this revision.**
+> Started: 2026-12-09 · Last updated: 2026-12-09
+> Parent plan: `docs/working/nexus-terminal-iteration-156F-working.md` (cross-platform parity).
+> This document narrows 156F to the Windows transport and lifecycle slice that iteration 159
+> could not verify.
+
+## 1. Why this iteration exists
+
+Iteration 159 verified the client/server path on macOS: a command keeps running after the window
+is closed, a relaunch reattaches the same PTY, and the CLI talks to the same daemon. The same
+acceptance scenario was attempted on the Windows bench and cannot pass today:
+
+| Check | macOS (159) | Windows (measured 2026-12-09) |
+|---|---|---|
+| GUI session backend | `daemon` | `InProc` |
+| Close the last window while a command runs | command keeps running | the app quits and the child process tree is killed |
+| Relaunch | reattaches the same pane and output | starts a new shell; the old command is gone |
+| `nexus status` / `nexus ls` | works | no daemon endpoint to connect to |
+| Layout owner | `nexus-daemon` | the GUI process |
+| Named-pipe transport | n/a | `nexus-ipc::platform::windows` returns `Unsupported` |
+
+This is not a regression introduced by 159. It is the deliberate 156E/156F boundary: 156E shipped
+the Windows package, including `nexus-daemon.exe` and `nexus.exe`, but the Windows transport was
+left as a stub under ADR-0048. 159 must not claim Windows daemon parity until this iteration lands.
+
+## 2. Goal
+
+Make the Windows local client/server model behave like the macOS reference:
+
+- one `nexus-daemon` owns PTYs, layout and output for one user/data directory;
+- the GUI and the CLI are clients of the same daemon;
+- closing the last GUI window does not stop the daemon or its PTYs;
+- relaunching the GUI reattaches the same panes, scrollback and layout;
+- `nexus new|run|split|ls|capture|send|wait|status|stop|restart` work from a normal shell;
+- several clients can attach concurrently and observe layout changes.
+
+## 3. Non-goals
+
+- Windows as a remote daemon/server. A Windows client connecting to a Linux daemon over SSH is a
+  separate transport question (156F stage 0 spike); it is not required here.
+- TCP listeners, TLS, or a public service.
+- Replacing the macOS launchd/`Nexus Server.app` lifecycle.
+- Reworking the portable package layout from 156E. This iteration extends it with daemon
+  verification, not a new installer.
+- Changing the protocol or layout schema. Transport-only work should keep `PROTOCOL_VERSION`.
+
+## 4. Baseline facts (measured)
+
+1. `crates/nexus-ipc/src/platform.rs`, `#[cfg(windows)] mod windows`: `bind`, `connect` and
+   `accept` return `io::ErrorKind::Unsupported`; `shutdown_stream` and timeouts are no-ops.
+2. `crates/nexus-app/src/main.rs` selects `SessionBackend::InProc` when the daemon is unavailable
+   (`session backend selected backend=InProc daemon=false`).
+3. `keeps_running_without_windows()` is `true` only for a macOS `.app` bundle. On Windows the last
+   window close runs `client.close()` and `cx.quit()`, which ends in-process PTYs.
+4. `crates/nexus-daemon/tests/daemon_client.rs` and `crates/nexus-cli/tests/cli_daemon.rs` are
+   `#![cfg(unix)]`.
+5. The visual harness supports `--daemon`, but on Windows it records `requested_backend=daemon`,
+   `daemon_active=false`, prints the fallback warning, and exits 0. The relaunch then proves a new
+   shell, not a reattached PTY. Measured at `113202b` in `tmp/win-daemon-g`: the first run owned
+   PID `35272` / session `c251d198-90d4-4d75-b325-ea611fb17f31`, the relaunch spawned PID `39696`
+   / session `7099a1fa-61e0-4aad-b40f-35054849a218`, and the restored block was
+   `running · interrupted` with two stale replies.
+6. Windows builds must go through `scripts/cargo-nexus.sh` from Git Bash. A plain `cargo build`
+   misses the Windows-only patched `portable-pty` and fails on `set_managed_job_handle`
+   (`crates/nexus-session/src/session.rs`).
+
+## 5. Target architecture
+
+```text
+GUI (nexus-terminal.exe) ─┐
+CLI (nexus.exe)           ─┼── named pipe ──► nexus-daemon.exe ── ConPTY / layout / output
+other clients             ─┘
+```
+
+Endpoint:
+
+```text
+\\.\pipe\nexus-daemon-<account-sid-or-name>-<data-dir-hash>
+```
+
+- The pipe is created with the creating account's default ACL, so another local account cannot
+  connect by default.
+- The endpoint name is derived from the resolved Nexus data directory, not from the process
+  working directory, so a shortcut launched from Explorer and a shell-launched CLI meet at the
+  same daemon.
+- A stale name is harmless: named pipes are kernel objects and disappear with the last handle.
+  No endpoint file has to be deleted.
+- The daemon writes its PID/version to the same status file the Unix daemon uses, so `nexus status`
+  is transport-agnostic.
+
+Client/daemon lifecycle:
+
+1. GUI/CLI asks the client layer for the local daemon.
+2. If the pipe connects, attach.
+3. If it does not, the client spawns `nexus-daemon.exe` detached from the caller's console and
+   waits for the pipe with a bounded timeout.
+4. The daemon exits after the configured idle timeout with no clients and no running panes, or on
+   explicit `nexus server stop`.
+5. The GUI window is only a view. Closing it detaches the client; the daemon and PTYs stay.
+
+## 6. Work breakdown
+
+### Stage 0 — Reproduce and freeze the baseline (0.5 day)
+
+- Keep the 159 evidence in `tmp/win-daemon-g` (manifest, both application logs, both screenshots).
+- Add a Windows-only integration test that asserts the current fallback, so the future change has
+  a red-to-green target instead of a deleted assertion.
+- Record the exact Windows bench state (git tip, toolchain, session id, PowerShell version).
+
+Exit: the failing scenario is reproducible with one scheduled-task command.
+
+### Stage 1 — Named-pipe transport (1.5–2 days)
+
+Implement in `crates/nexus-ipc/src/platform.rs` behind the existing API:
+
+- `LocalStream` as an owned `File`/`OwnedHandle` over `CreateFileW`.
+- `LocalListener` with `CreateNamedPipeW` (`PIPE_ACCESS_DUPLEX`, `PIPE_TYPE_BYTE`, `PIPE_WAIT`,
+  `PIPE_REJECT_REMOTE_CLIENTS`) and the default security descriptor.
+- `accept`: blocking `ConnectNamedPipe` on a worker or overlapped I/O with an event, returning
+  `WouldBlock` when the daemon's poll loop asks for nonblocking accept. The daemon currently polls
+  `accept` and must not stall.
+- `set_read_timeout` / `set_write_timeout` using `SetCommTimeouts`-equivalent pipe timeouts or
+  overlapped reads; `shutdown_stream` via `DisconnectNamedPipe`/`CancelIoEx` semantics.
+- `try_clone` via `DuplicateHandle`.
+- Tests: bind/connect round-trip, second client, peer disconnect, read timeout, write timeout,
+  oversized frame, stale listener recreation, wrong-account ACL (manual).
+
+Exit: a transport unit test passes on Windows and the Unix tests are untouched.
+
+### Stage 2 — Daemon spawn and lifecycle (1–1.5 days)
+
+- Spawn the daemon detached (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no inherited console),
+  with `NEXUS_DATA_DIR`/config env and a log file under the data directory.
+- Keep the existing idle-timeout and explicit stop/restart semantics.
+- Make `nexus server status` report the pipe endpoint and PID.
+- Handle an elevated GUI: an elevated process must not silently attach to a non-elevated daemon
+  with a different integrity level. Prefer an explicit error and a per-integrity endpoint, as the
+  launch channel already does.
+- Remove the InProc fallback for normal launches only after the daemon path is proven. Keep it
+  behind an explicit debug flag (`NEXUS_SESSION_BACKEND=inproc`) for development and tests.
+
+Exit: `nexus status` works from a normal PowerShell/cmd window; stopping the daemon ends panes;
+starting the GUI starts the daemon once.
+
+### Stage 3 — GUI close/reopen and layout ownership (1 day)
+
+- Closing the last window detaches the client and leaves the process/daemon alive as on macOS.
+  Do not quit on Windows once the daemon path is active.
+- Relaunch attaches to the same panes and restores the daemon layout; do not create replacement
+  shells for tabs that the daemon still owns.
+- A second GUI launch forwards activation through the existing launch channel; if no window
+  exists, open one.
+- Re-check the "restored" badge: a reattached pane is not a new shell, so it must not claim
+  "previous process not restored".
+
+Exit: the acceptance scenario passes without a CLI workaround.
+
+### Stage 4 — Tests and CI (1 day)
+
+- Remove `#![cfg(unix)]` from `crates/nexus-daemon/tests/daemon_client.rs` and
+  `crates/nexus-cli/tests/cli_daemon.rs`; fix the Windows-specific assumptions.
+- Add a Windows-only lifecycle test:
+  1. start the daemon;
+  2. `nexus run --json -- ping -n 30 127.0.0.1`;
+  3. close the GUI window;
+  4. assert the daemon PID is unchanged and the pane is alive;
+  5. relaunch the GUI and assert the pane key and the ping sequence continue.
+- Add the scenario to `scripts/visual_test.py` as a named profile so the evidence is one command.
+- Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `fmt` and
+  the package verifier on Windows.
+
+Exit: the new tests fail on the old stub and pass on the implementation.
+
+### Stage 5 — Packaging, docs and report (0.5 day)
+
+- Verify `nexus-daemon.exe` and `nexus.exe` in the portable package and in the installed layout.
+- Update the Windows README: daemon is supported, how to stop it, where the log lives.
+- Update the roadmap: 156F remains the parent; mark the Windows transport slice delivered by 156G.
+- Write `docs/iteration_reports/nexus-terminal-iteration-156G-report.md` with the measured
+  before/after evidence and the exact commands.
+
+## 7. Acceptance scenario (the user's test)
+
+On the real Windows bench, in an interactive session:
+
+1. Launch the packaged GUI.
+2. Run `ping -n 60 127.0.0.1` in a tab.
+3. Note the current `icmp_seq`.
+4. Close the window with the normal close button.
+5. Confirm in Task Manager / `nexus status` that `nexus-daemon.exe` is still running and the pane
+   is alive.
+6. Reopen the GUI.
+7. The same tab is selected and `icmp_seq` continues from the previous value, not from 0.
+
+Evidence to keep:
+
+- `manifest.json` with `daemon_active=true`;
+- `application.log` and `application-restored.log` with the same daemon PID and pane key;
+- `run1.png` and `restored.png` showing consecutive `icmp_seq`;
+- `nexus status` output before and after the window close.
+
+## 8. Risks and decisions
+
+| Risk | Mitigation |
+|---|---|
+| Named-pipe accept cannot be polled without blocking the daemon loop | Use overlapped `ConnectNamedPipe` + event, or a dedicated accept thread per listener; prove with a 100-connect loop test |
+| ACLs differ between elevated and normal launches | Per-integrity endpoint or an explicit refusal; never silently attach across integrity levels |
+| Antivirus flags a detached daemon | Sign the package when signing is available; document the log/PID; keep the daemon name stable |
+| InProc removal breaks debug workflows | Keep an explicit opt-in InProc backend for debug/test only |
+| Old layout files claim a live pane that the daemon lost | Keep the existing stale-pane normalization; reattach only when the daemon reports the pane alive |
+| Windows CI is not interactive | Run transport/CLI tests in CI; run the GUI scenario on the self-hosted interactive bench |
+
+## 9. Definition of done
+
+- The acceptance scenario passes on the real Windows host with screenshots and logs.
+- `nexus status`, `nexus ls`, `nexus run`, `nexus capture`, `nexus wait`, `nexus stop` work from
+  cmd and PowerShell.
+- The daemon survives GUI close and idle clients; explicit stop/restart still work.
+- Windows workspace tests, clippy, fmt and package verifier are green.
+- macOS daemon behavior is unchanged (regression run).
+- 159's worklog and report point to this document instead of claiming Windows daemon parity.
+
+## 10. Ordered schedule
+
+| Checkpoint | Work | Exit evidence | Estimate |
+|---|---|---|---|
+| G0 | Freeze the 159 fallback evidence, add the red integration test | `tmp/win-daemon-g` manifest and both logs archived; the new test fails against the stub | 0.5 day |
+| G1 | Named-pipe transport | transport round-trip, timeout and disconnect tests pass on Windows | 1.5–2 days |
+| G2 | Daemon spawn, status, stop/restart | `nexus status` and `nexus ls` work from cmd/PowerShell | 1–1.5 days |
+| G3 | GUI detach/reattach and layout ownership | the acceptance scenario passes manually with screenshots | 1 day |
+| G4 | Remove the Unix test gates, add the lifecycle test, run the full Windows suite | `cargo test --workspace`, clippy, fmt, package verifier green | 1 day |
+| G5 | Docs, roadmap, report | `docs/iteration_reports/nexus-terminal-iteration-156G-report.md` passes `check_report.py` | 0.5 day |
+
+Total: roughly five to six working days on the existing bench, assuming no named-pipe API surprise.
+The critical path is G1; G2–G4 can overlap once a single client can connect and run one command.
+The interactive Windows session is required for G3 and the final visual evidence; the transport and
+CLI tests run over the existing SSH bench.

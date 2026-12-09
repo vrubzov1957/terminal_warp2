@@ -1251,13 +1251,13 @@ prompt in a Classic pane, with no injected-command error.
 
 ### 18.6 Enhanced Linux exit codes and signals
 
-Against a local Ubuntu 24.04 sshd container and the real host `95.182.114.99`:
+Against a local Ubuntu 24.04 sshd container and a real Linux host:
 
 | Case | Result |
 |---|---|
 | `false` | red dot, `exit 1`, faint red block fill (`/tmp/nexus-visual-159-enhanced2/failed.png`) |
 | `sleep 30` + Ctrl+C | orange dot, `3.00 s`, `interrupted` (`/tmp/nexus-visual-159-enhanced/running.png`) |
-| real host `95.182.114.99` | Enhanced connection + `false` → `exit 1` (`/tmp/nexus-visual-159-95/failed.png`) |
+| real Linux host | Enhanced connection + `false` → `exit 1` (`/tmp/nexus-visual-159-95/failed.png`) |
 
 ### 18.7 Icon candidates expanded
 
@@ -1298,3 +1298,156 @@ The SSH bench is headless (session 0), so the Windows-local GUI checks still nee
 session: the scroll-to-current-block click and block separators. The duplicated prompt row is
 covered by `windows_powershell_one_line_output_never_leaks_the_next_prompt`; the GUI click itself
 is not observable from SSH.
+
+## 19. Edge-case round after checkpoint 5 (2026-12-09)
+
+The user confirmed on the installed release that a notification click now opens Nexus Terminal,
+selects the tab where the command finished, and leaves the composer ready for typing. The
+`pane_key` lookup plus the deferred focus fixed the last notification defect.
+
+### 19.1 Windows client/server is not implemented yet — 156G
+
+The requested Windows scenario (open a window, run `ping`, close the window, reopen, the ping must
+continue) was measured on the Windows bench at `113202b` with the visual harness:
+
+| Observation | Evidence |
+|---|---|
+| `--daemon` requests the daemon | `requested_backend=daemon` in `tmp/win-daemon-g/manifest.json` |
+| the client falls back to in-process sessions | `nexus-daemon unavailable; falling back to in-process sessions error=daemon I/O: the Windows named-pipe client is not enabled in this build`; `daemon_active=false` |
+| the first run owns the PTY in the GUI process | PID `35272`, session `c251d198-90d4-4d75-b325-ea611fb17f31` |
+| the relaunch starts a new shell instead of reattaching | PID `39696`, session `7099a1fa-61e0-4aad-b40f-35054849a218`; the restored block is `running · interrupted` with two old replies |
+| the harness reports the limitation without failing the run | `WARNING: daemon backend unavailable on Windows; the run used in-process sessions`, exit 0 |
+
+This is the known 156E/156F boundary, not a 159 regression: the Windows named-pipe transport in
+`nexus-ipc::platform` is still an `Unsupported` stub (ADR-0048). The focused implementation and
+verification plan is now `docs/working/nexus-terminal-iteration-156G-working.md`; 159 must not
+claim Windows daemon parity.
+
+### 19.2 Windows block separators and duplicated prompt row
+
+Five consecutive Windows GUI runs executed `echo one`, `echo two`, a two-line `Write-Output`, a
+five-row loop and `Get-ChildItem | Select-Object -First 5`. Every run shows one header per block,
+the output inside the block, and no extra `PS C:\…>` row after the output. Evidence:
+`tmp/win-sep159-1..5/result.png` on the bench (copied locally as `/tmp/win-sep-local/result-*.png`).
+This closes the GUI half of 18.10; the ConPTY unit matrix remains the fast regression guard.
+
+### 19.3 Git badge flashed a one-file change on launch
+
+The header asked for a Git context while the shell was still bootstrapping. That context can
+describe the launch directory rather than the directory the restored shell settles in, so a clean
+repository briefly showed `1 • +0 -0`. `PaneView::bootstrap_ready()` now gates the chip until the
+first prompt (or the classic fallback) is ready. The visual harness also copies the developer's
+`~/.config/git/ignore` into its isolated HOME; without it `.claude/settings.local.json` is
+untracked and every clean-repository screenshot shows a false one-file badge.
+
+### 19.4 Autocomplete could suggest the draft twice
+
+A history row produced by an old full-line acceptance (`sleep 20sleep 20`) was still offered when
+the draft was `sleep 20`: the contextual path only required `starts_with`, and the overlay history
+candidate replaced `0..cursor` with the whole row. The shared
+`nexus_ergonomics::next_command::command_reintroduces_draft` now rejects both the glued and the
+whitespace-separated repeat, and it is applied to the contextual candidate selection, the
+contextual install path, the completion overlay history candidates and the fallback ghost.
+`nexus_domain::collapsed_repeated_command` additionally identifies a row that is internally a
+whole-command duplicate, so a corrupted `sleep 20sleep 20` is refused even when the draft is only
+`sleep` (the prefix-relative check cannot see that case). The same helper is applied by
+`nexus-history` when recording and when warming the hot cache, so existing corrupted rows cannot
+propagate to any surface. Regression tests cover the helper, the contextual prefix selection with
+both a full and a short prefix, the overlay history candidate and the history store.
+
+### 19.5 Ctrl+C while a command runs
+
+The composer placeholder says “Press Ctrl+C to stop”, but the prompt-scoped `Ctrl+C` binding only
+cleared the draft. `prompt_copy_or_clear` now interrupts the running command when no overlay or
+selection owns the keystroke; copying a selection still wins. This was observed on the real Linux
+SSH pane, where a synthetic `Ctrl+C` left `sleep 30` running.
+
+### 19.6 macOS → Linux SSH, repeated checks
+
+Against `root@<remote-host>` with the enhanced Bash integration:
+
+| Case | Result |
+|---|---|
+| `false` | red dot, `exit 1`, faint red block fill (`/tmp/nexus-visual-159g-linux-false2/result.png`) |
+| `echo alpha; echo beta` then `ls /tmp | head -5` | separate blocks, correct output, `exit 0`, no prompt leak (`/tmp/nexus-visual-159g-linux-flow/result.png`) |
+| `sleep 30` + synthetic `Ctrl+C` before 19.5 | stayed running; fixed and re-checked after the build |
+
+The Windows SSH bench is reachable from macOS only as a classic pane (no Bash integration), which
+matches the 18.5 fallback and remains covered by the classic-badge evidence.
+
+### 19.7 Hosts screen typography and the imported badge
+
+The hosts inventory now sets the terminal mono family once on its root. Search, host names,
+addresses, platform labels, status, saved counts, toolbar buttons and the empty state all use the
+same 10.5 pt body size; hierarchy comes from color and weight only. The search placeholder is
+“Filter hosts”. The host editor drawer is narrower (372 pt), uses the same mono 10.5 pt fields
+through `hosts_form_input`, drops the redundant subtitle and favorite paragraph, and compacts the
+header/footer padding. The “+ New host” action now uses the same bordered surface as the other
+toolbar buttons with accent-colored text instead of a filled accent background.
+
+The only smaller text is the imported-config badge at 7.5 pt. Its `⌂` character was replaced by a
+small `import.svg` tray-and-arrow glyph and the label is now `imported`, so the card says what the
+badge means without a folder-name implementation detail. The SVG needs an explicit
+`.text_color(...)`: the GPUI SVG element paints nothing when `style.text.color` is `None`.
+
+Visual evidence: `/tmp/nexus-visual-159g-hostsui3/hosts.png` (imported badge + new-host button) and
+`/tmp/nexus-visual-159g-hostsui3/editor.png` (compact mono drawer with the
+`imported-ssh-config` folder). The harness gained `--seed-ssh-host-folder LABEL=FOLDER`, which
+moves the host TOML into that directory because the store derives the displayed folder from the
+path.
+
+### 19.8 Build note
+
+A plain `cargo build` on Windows fails at `set_managed_job_handle` because the Windows-only
+patched `portable-pty` is materialized by `scripts/cargo-nexus.sh`. All Windows runs in this
+checkpoint used `bash scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture`.
+
+## 20. Handoff state after the hosts/autocomplete round (2026-12-09)
+
+This section is the resume point if the context is handed to another session.
+
+### 20.1 Code changes not yet committed
+
+| File | Change |
+|---|---|
+| `crates/nexus-domain/src/history_repair.rs` | `collapsed_repeated_command` detects a whole-command repeat (glued or one space) and is shared by history and completion; unit tests added |
+| `crates/nexus-ergonomics/src/next_command.rs` | `command_reintroduces_draft` rejects both repeat shapes; contextual candidates skip internally repeated rows; tests added |
+| `crates/nexus-ergonomics/src/lib.rs` | Completion-overlay history candidates and contextual install/compute paths reject repeated drafts; tests added |
+| `crates/nexus-history/src/lib.rs` | Recording and hot-cache warm collapse repeated commands; tests updated |
+| `crates/nexus-ui/src/pane.rs` | Git chip gated on `bootstrap_ready`; prompt-scoped Ctrl+C interrupts a running command; fallback ghost rejects repeated rows |
+| `crates/nexus-ui/src/workspace.rs` | Hosts inventory mono 10.5 pt, “Filter hosts”, compact 372 pt editor, smaller imported badge with `import.svg`, bordered accent-text “+ New host” |
+| `crates/nexus-ui/assets/icons/import.svg` | New tray-and-arrow glyph; the SVG needs `.text_color(...)` or GPUI paints nothing |
+| `scripts/visual_test.py` | Copies the real Git ignore into the isolated HOME; `--seed-ssh-host-folder LABEL=FOLDER` moves a seeded host into that folder |
+| `docs/working/nexus-terminal-iteration-156G-working.md` | New focused Windows client/server plan with the measured fallback evidence |
+
+### 20.2 Verified in this round
+
+- Notification click on the installed release: user confirmed the correct tab and composer focus.
+- Windows client/server: `--daemon` still falls back to InProc; relaunch creates a new shell, ping does
+  not continue. Evidence `tmp/win-daemon-g` on the bench and section 19.1.
+- Windows block separators / duplicate `PS` row: five consecutive GUI runs clean, section 19.2.
+- macOS → Linux enhanced `false` → red `exit 1`; multi-line and `ls` blocks separated cleanly.
+- Autocomplete: a seeded `sleep 20sleep 20` / `sleep 20 sleep 20` row is not offered for `sleep 20`
+  or `sleep`; the clean `sleep 20` row still suggests ` 20`. Evidence
+  `/tmp/nexus-visual-159g-suggest*`.
+- Git chip no longer shows the false one-file badge; the dirty badge reflects the actual worktree.
+- Hosts inventory and editor screenshots: `/tmp/nexus-visual-159g-hostsui3/{hosts,editor}.png`.
+- macOS → Windows classic SSH: banner, `C:\Users\User>` prompt and static grey `Classic` badge;
+  `/tmp/nexus-visual-159g-winssh/result.png`. The typed command was sent before the pane was ready,
+  so it did not execute; this is a harness timing limitation, not a connection failure.
+
+### 20.3 Still open
+
+1. Clippy is running after fixing `manual_is_multiple_of` in `history_repair.rs`; confirm EXIT=0.
+2. Re-run the macOS gates (`nexus-ui` tests, fmt, i18n audit, static validation) after the final
+   code tip.
+3. Commit and push the changes, then pull `packaging/windows-linux` on the bench and rebuild with
+   `bash scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture`.
+4. Re-run the Windows hosts screen (mono 10.5, imported badge, new-host button) and the five-run
+   separator matrix on the new tip. The Windows UI has not seen the hosts changes yet.
+5. Re-run macOS → Linux enhanced after the hosts changes only if the binary changed; SSH itself is
+   unchanged. The synthetic Ctrl+C on the SSH pane still needs a late screenshot or the header
+   Interrupt action as the reliable evidence; the action path is verified.
+6. Update the 159 report with the new sections, rebuild the macOS package if the UI changes should
+   ship, and reinstall `/Applications/Nexus Terminal.app` for a final manual pass.
+7. `156G` is a plan only; do not claim Windows daemon parity in the 159 report.

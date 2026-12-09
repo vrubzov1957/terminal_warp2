@@ -160,8 +160,8 @@ bottom-right alert rather than a centered yellow modal.
 
 The Windows SSH fallback was fixed at the root: the Bash probe is now POSIX-guarded with
 `unset NEXUS_WINDOWS &&`, so cmd/PowerShell short-circuits before `bash` and the pane opens the
-default remote shell. This was confirmed live from macOS against `192.168.3.60`. Enhanced Linux
-exit codes and Ctrl+C were confirmed on a local Ubuntu container and on `95.182.114.99` (`false`
+default remote shell. This was confirmed live from macOS against the Windows bench machine. Enhanced Linux
+exit codes and Ctrl+C were confirmed on a local Ubuntu container and on a real Linux host (`false`
 → red `exit 1`; `sleep 30` + Ctrl+C → orange `interrupted`). The zsh OSC 7 `#` escaping bug has a
 contract test. The icon generator now produces thirteen candidates and a new review sheet; the mascots are
 smooth and use a top-opaque/bottom-translucent glyph gradient.

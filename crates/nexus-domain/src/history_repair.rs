@@ -17,6 +17,41 @@ const MIN_UNOBSERVED_REPEAT_BYTES: usize = 4;
 ///
 /// No fuzzy edit-distance cleanup is attempted: deleting a legitimate shell command is more
 /// damaging than leaving an ambiguous artifact for a future pass.
+/// Collapse a command that is the same text twice, glued or separated by one space.
+///
+/// `sleep 20sleep 20` and `sleep 20 sleep 20` are residue from an old full-line acceptance path
+/// that applied a history candidate on top of an unchanged draft. Callers use this both to repair
+/// stored rows and to refuse to offer them again. A single token is never rewritten (`aaaaaaaa`),
+/// and a real command that repeats a word with new arguments (`brew upgrade --formula`) is not a
+/// whole-command duplicate, so it is preserved.
+#[must_use]
+pub fn collapsed_repeated_command(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.len() < 5 {
+        return None;
+    }
+    if trimmed.len().is_multiple_of(2) {
+        let half = trimmed.len() / 2;
+        if trimmed.is_char_boundary(half) {
+            let (left, right) = trimmed.split_at(half);
+            if left == right && left.contains(' ') {
+                return Some(left.to_owned());
+            }
+        }
+    }
+    for (index, character) in trimmed.char_indices() {
+        if character != ' ' {
+            continue;
+        }
+        let left = &trimmed[..index];
+        let right = &trimmed[index + 1..];
+        if !left.is_empty() && left == right && left.contains(' ') {
+            return Some(left.to_owned());
+        }
+    }
+    None
+}
+
 #[must_use]
 pub fn likely_concatenated_history_commands<I, S>(commands: I) -> BTreeSet<String>
 where
@@ -121,5 +156,26 @@ mod tests {
         let suspicious = likely_concatenated_history_commands(["abcabc", "just devjust dev"]);
         assert!(!suspicious.contains("abcabc"));
         assert!(suspicious.contains("just devjust dev"));
+    }
+
+    #[test]
+    fn collapses_glued_and_space_separated_repeats() {
+        assert_eq!(
+            collapsed_repeated_command("sleep 20sleep 20").as_deref(),
+            Some("sleep 20")
+        );
+        assert_eq!(
+            collapsed_repeated_command("sleep 20 sleep 20").as_deref(),
+            Some("sleep 20")
+        );
+        assert_eq!(
+            collapsed_repeated_command("just devjust dev").as_deref(),
+            Some("just dev")
+        );
+        // Non-command tokens and real continuations stay intact.
+        assert_eq!(collapsed_repeated_command("abcabc"), None);
+        assert_eq!(collapsed_repeated_command("aaaaaaaa"), None);
+        assert_eq!(collapsed_repeated_command("brew upgrade --formula"), None);
+        assert_eq!(collapsed_repeated_command("echo echo"), None);
     }
 }

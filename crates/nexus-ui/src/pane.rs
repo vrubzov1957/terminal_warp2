@@ -7828,6 +7828,20 @@ impl PaneView {
         self.history_incognito
     }
 
+    /// Whether the shell has reported a trustworthy prompt and working directory.
+    ///
+    /// The pane requests its first Git context while the shell is still spawning. Until the first
+    /// prompt arrives that context can describe the launch directory rather than the directory the
+    /// restored shell settles in, which made a clean repository flash a one-file changes badge on
+    /// launch. The header hides Git state until this is true.
+    #[must_use]
+    pub fn bootstrap_ready(&self) -> bool {
+        matches!(
+            self.session_bootstrap_phase,
+            SessionBootstrapPhase::Ready | SessionBootstrapPhase::ClassicFallbackReady
+        )
+    }
+
     /// Project the pane's lifecycle into the single value a tab pill renders.
     #[must_use]
     pub fn tab_activity(&self) -> TabActivity {
@@ -13106,6 +13120,14 @@ impl PaneView {
             return;
         }
         if self.clear_prompt_selection(window, cx) {
+            return;
+        }
+        // While a command owns the foreground, Ctrl+C is the documented stop gesture (the
+        // composer placeholder says so). The prompt-scoped binding used to clear the empty draft
+        // and leave the command running, so the keystroke looked ignored. Copying a selection
+        // above still wins, matching normal terminal semantics.
+        if self.has_running_job() {
+            self.interrupt_running(window, cx);
             return;
         }
         self.composer
@@ -18406,6 +18428,7 @@ impl PaneView {
             .find(|command| {
                 command.len() > prefix.len()
                     && command.starts_with(prefix)
+                    && nexus_domain::collapsed_repeated_command(command).is_none()
                     && !command_reintroduces_draft(prefix, command)
                     && !command.chars().any(char::is_control)
             })?;
@@ -29179,17 +29202,7 @@ fn suggestion_full_command_is_duplicated(buffer: &str, suffix: &str) -> bool {
 /// if that suffix happens to start with the draft the user sees the whole command twice. Reject
 /// the candidate instead of painting it; the next history row can still provide a clean match.
 fn command_reintroduces_draft(prefix: &str, command: &str) -> bool {
-    let Some(suffix) = command.strip_prefix(prefix) else {
-        return true;
-    };
-    if suffix.is_empty() {
-        return true;
-    }
-    if suffix.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let draft = prefix.trim();
-    !draft.is_empty() && suffix.trim_start().starts_with(draft)
+    nexus_ergonomics::next_command::command_reintroduces_draft(prefix, command)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
