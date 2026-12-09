@@ -326,16 +326,37 @@ impl From<RemoteError> for DaemonError {
 /// input message uses the ordinary `nexus-ipc` protocol. The returned client owns the tunnel; the
 /// ssh child is killed when the client is closed or dropped.
 pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient, DaemonError> {
-    let tunnel = SshTunnel::open(endpoint)?;
-    let local = tunnel.local_socket.clone();
-    match DaemonClient::connect_to_as_with_tunnel(&local, client_name, Some(Arc::new(tunnel))) {
-        Ok(client) => Ok(client),
-        Err(DaemonError::Protocol(message)) => Err(DaemonError::Unavailable(format!(
-            "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: {message}. \
-             Check `systemctl --user status nexus-daemon` on that host"
-        ))),
-        Err(error) => Err(error),
-    }
+    let tunnel = Arc::new(SshTunnel::open(endpoint)?);
+    let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
+    let last = loop {
+        let stream = match tunnel.connect_local() {
+            Ok(stream) => stream,
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    break DaemonError::Unavailable(error.to_string());
+                }
+                std::thread::sleep(TUNNEL_POLL);
+                continue;
+            }
+        };
+        match DaemonClient::from_stream(stream, client_name, Some(Arc::clone(&tunnel))) {
+            Ok(client) => return Ok(client),
+            Err(error @ DaemonError::Incompatible { .. }) => return Err(error),
+            Err(DaemonError::Protocol(message)) => {
+                return Err(DaemonError::Unavailable(format!(
+                    "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: \
+                     {message}. Check `systemctl --user status nexus-daemon` on that host"
+                )));
+            }
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    break error;
+                }
+                std::thread::sleep(TUNNEL_POLL);
+            }
+        }
+    };
+    Err(last)
 }
 
 /// Resolve an endpoint string that may be a local path, `unix://`, `ssh://` or an SSH host.
@@ -357,7 +378,10 @@ fn looks_like_bare_ssh(value: &str) -> bool {
 }
 
 pub(crate) struct SshTunnel {
-    local_socket: String,
+    /// Local path (Unix) or `127.0.0.1:port` (Windows TCP forward).
+    local_address: String,
+    /// True when `local_address` is a loopback TCP port instead of a Unix socket.
+    local_is_tcp: bool,
     remote_socket: String,
     child: Mutex<Option<Child>>,
     killed: AtomicBool,
@@ -366,7 +390,8 @@ pub(crate) struct SshTunnel {
 impl std::fmt::Debug for SshTunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SshTunnel")
-            .field("local_socket", &self.local_socket)
+            .field("local_address", &self.local_address)
+            .field("local_is_tcp", &self.local_is_tcp)
             .field("remote_socket", &self.remote_socket)
             .finish_non_exhaustive()
     }
@@ -379,15 +404,17 @@ impl SshTunnel {
         if remote_socket.is_empty() {
             return Err(RemoteError::HelperMissing(ssh.destination.clone()));
         }
-        let local_socket = local_forward_path(endpoint)?;
+        let (local_address, local_is_tcp) = local_forward_target(endpoint)?;
         // A stale socket from a crashed process would make `-L` fail when bind is attempted.
-        let _ = fs::remove_file(&local_socket);
-        if let Some(parent) = Path::new(&local_socket).parent() {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        if !local_is_tcp {
+            let _ = fs::remove_file(&local_address);
+            if let Some(parent) = Path::new(&local_address).parent() {
+                fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                }
             }
         }
 
@@ -418,19 +445,26 @@ impl SshTunnel {
         }
         command
             .arg("-L")
-            .arg(format!("{local_socket}:{remote_socket}"))
+            .arg(format!("{local_address}:{remote_socket}"))
             .arg("--")
             .arg(&ssh.destination)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        debug!(?local_socket, ?remote_socket, destination = %ssh.destination, "starting ssh tunnel");
+        debug!(
+            ?local_address,
+            local_is_tcp,
+            ?remote_socket,
+            destination = %ssh.destination,
+            "starting ssh tunnel"
+        );
         let child = command.spawn().map_err(|error| RemoteError::Ssh {
             target: ssh.destination.clone(),
             detail: error.to_string(),
         })?;
         let tunnel = Self {
-            local_socket: local_socket.clone(),
+            local_address: local_address.clone(),
+            local_is_tcp,
             remote_socket,
             child: Mutex::new(Some(child)),
             killed: AtomicBool::new(false),
@@ -438,12 +472,12 @@ impl SshTunnel {
 
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
         while Instant::now() < deadline {
-            if platform::connect(&local_socket).is_ok() {
+            if tunnel.connect_local().is_ok() {
                 return Ok(tunnel);
             }
             if tunnel.child_exited() {
                 let detail = tunnel.take_exit_detail();
-                let _ = fs::remove_file(&local_socket);
+                tunnel.remove_local_endpoint();
                 return Err(RemoteError::Ssh {
                     target: ssh.destination,
                     detail,
@@ -451,10 +485,24 @@ impl SshTunnel {
             }
             std::thread::sleep(TUNNEL_POLL);
         }
-        let _ = fs::remove_file(&local_socket);
+        tunnel.remove_local_endpoint();
         Err(RemoteError::TunnelTimeout {
             target: ssh.destination,
         })
+    }
+
+    fn connect_local(&self) -> io::Result<platform::LocalStream> {
+        if self.local_is_tcp {
+            platform::connect_tcp(&self.local_address)
+        } else {
+            platform::connect(&self.local_address)
+        }
+    }
+
+    fn remove_local_endpoint(&self) {
+        if !self.local_is_tcp {
+            let _ = fs::remove_file(&self.local_address);
+        }
     }
 
     fn child_exited(&self) -> bool {
@@ -492,7 +540,7 @@ impl SshTunnel {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = fs::remove_file(&self.local_socket);
+        self.remove_local_endpoint();
     }
 }
 
@@ -552,20 +600,15 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
     Ok(line.lines().next().unwrap_or_default().trim().to_owned())
 }
 
-/// A stable, per-process owner token for the short forward-socket directory. Unix uses the real
-/// uid; Windows has no uid, so the process id keeps concurrent isolated tunnels distinct.
-#[cfg(unix)]
+/// A stable, per-process owner token for the short forward-socket directory.
+#[cfg(not(windows))]
 fn local_forward_owner() -> u32 {
     nexus_process::current_uid().unwrap_or(0)
 }
 
-#[cfg(not(unix))]
-fn local_forward_owner() -> u32 {
-    std::process::id()
-}
-
 /// macOS `sockaddr_un` is about 104 bytes, so the forward socket gets the same hash + `/tmp`
 /// treatment as the local daemon endpoint.
+#[cfg(not(windows))]
 fn local_forward_path(endpoint: &str) -> io::Result<String> {
     let uid = local_forward_owner();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -576,6 +619,27 @@ fn local_forward_path(endpoint: &str) -> io::Result<String> {
     let directory = std::env::temp_dir().join(format!("nexus-r-{uid}-{hash:016x}"));
     fs::create_dir_all(&directory)?;
     Ok(directory.join("d.sock").display().to_string())
+}
+
+/// Pick the local side of the `ssh -L` forward.
+///
+/// Unix hosts forward to a private Unix socket. Windows OpenSSH cannot bind a local Unix socket
+/// (`w32_bind` returns `ENOTSUP`), so it forwards the remote Unix socket to a loopback TCP port
+/// instead; the client then speaks the same protocol over TCP. The port is reserved with a
+/// short-lived listener and released immediately before ssh binds it.
+fn local_forward_target(endpoint: &str) -> io::Result<(String, bool)> {
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok((format!("127.0.0.1:{port}"), true))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint;
+        Ok((local_forward_path(endpoint)?, false))
+    }
 }
 
 /// Verify every stored host once and return a human-readable result per host.
@@ -982,11 +1046,9 @@ fn restart_remote_service(ssh: &SshEndpoint) -> Result<(), RemoteError> {
 fn remote_daemon_inspection(
     ssh: &SshEndpoint,
 ) -> Result<Option<crate::DaemonInspection>, RemoteError> {
-    let tunnel = SshTunnel::open(&ssh.display())?;
-    let local = tunnel.local_socket.clone();
-    let result = crate::inspect_daemon(&local);
-    drop(tunnel);
-    result.map_err(|error| RemoteError::Ssh {
+    // `inspect_daemon` accepts `ssh://` and owns the tunnel, so this works for both the Unix
+    // socket forward and the Windows loopback TCP forward.
+    crate::inspect_daemon(&ssh.display()).map_err(|error| RemoteError::Ssh {
         target: ssh.destination.clone(),
         detail: error.to_string(),
     })
@@ -1167,6 +1229,24 @@ mod tests {
             find_remote_helper("mips"),
             Err(RemoteError::HelperForArch(_))
         ));
+    }
+
+    #[test]
+    fn local_forward_target_matches_the_host_transport() {
+        let (address, is_tcp) = local_forward_target("ssh://me@build").unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                is_tcp,
+                "Windows OpenSSH must forward to a loopback TCP port"
+            );
+            assert!(address.starts_with("127.0.0.1:"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_tcp, "Unix hosts keep the private Unix-socket forward");
+            assert!(address.ends_with("d.sock"));
+        }
     }
 
     #[test]

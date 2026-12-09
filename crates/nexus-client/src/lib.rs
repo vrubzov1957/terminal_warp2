@@ -936,7 +936,17 @@ impl DaemonClient {
         client_name: &str,
         tunnel: Option<Arc<remote::SshTunnel>>,
     ) -> Result<Self, DaemonError> {
-        let mut stream = platform::connect(endpoint)?;
+        let stream = platform::connect(endpoint)?;
+        Self::from_stream(stream, client_name, tunnel)
+    }
+
+    /// Build a client over an already-connected stream. Remote tunnels use this so a Windows
+    /// loopback TCP forward and a Unix local socket share one handshake and one client.
+    pub(crate) fn from_stream(
+        mut stream: platform::LocalStream,
+        client_name: &str,
+        tunnel: Option<Arc<remote::SshTunnel>>,
+    ) -> Result<Self, DaemonError> {
         platform::set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         platform::set_write_timeout(&stream, Some(HANDSHAKE_TIMEOUT))?;
         let client = ClientInfo {
@@ -1990,6 +2000,7 @@ fn exe_name(stem: &str) -> String {
 
 /// Unix can replace a running executable in place, so the package binary is the daemon binary.
 #[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // Same fallible signature as the Windows staging path.
 fn prepare_daemon_binary(_paths: &DaemonPaths, binary: &Path) -> io::Result<PathBuf> {
     Ok(binary.to_path_buf())
 }
