@@ -233,6 +233,9 @@ pub fn looks_like_endpoint(value: &str) -> bool {
         || value.starts_with("./")
         || value.starts_with("../")
         || value.starts_with('~')
+        // Windows AF_UNIX endpoints are absolute drive or UNC paths (`C:\...\d.sock`,
+        // `\\server\share\...`). `Path::is_absolute` also covers `/...` on Unix.
+        || std::path::Path::new(value).is_absolute()
         // The add dialog also accepts a bare `user@host`, matching Rex's `--server` wording.
         || (value.contains('@') && !value.contains('/') && !value.contains(char::is_whitespace))
 }
@@ -1079,6 +1082,20 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_detection_accepts_absolute_windows_and_unix_paths() {
+        assert!(looks_like_endpoint("/tmp/nexus/d.sock"));
+        #[cfg(windows)]
+        {
+            assert!(looks_like_endpoint(
+                r"C:\Users\User\AppData\Local\Temp\nexus\d.sock"
+            ));
+            assert!(looks_like_endpoint(r"\\server\share\nexus\d.sock"));
+        }
+        assert!(!looks_like_endpoint("production"));
+        assert!(!looks_like_endpoint("user@build.example"));
+    }
 
     #[test]
     fn reconnect_policy_retries_three_times_with_a_short_backoff() {
