@@ -471,6 +471,17 @@ fn control_request(endpoint: &str, action: ControlAction) -> Result<ControlReply
 /// the process predates this build. Never signals a pid from a record: a reused pid would belong
 /// to another process. A daemon that is already gone is success (`Ok(false)`).
 pub fn stop_daemon(endpoint: &str) -> Result<bool, DaemonError> {
+    let stopped = stop_daemon_inner(endpoint)?;
+    if stopped {
+        // A clean stop is also the end of the local launchd job. Without this the job stays
+        // loaded (with no process) and the plist stays on disk until the next start, which looks
+        // like a leftover daemon to the user. Explicit and remote endpoints own no local job.
+        forget_local_daemon_job(endpoint);
+    }
+    Ok(stopped)
+}
+
+fn stop_daemon_inner(endpoint: &str) -> Result<bool, DaemonError> {
     if endpoint.starts_with("ssh://") {
         let client = connect_endpoint(endpoint, "nexus-stop")?;
         let result = client.kill_all();
@@ -510,6 +521,19 @@ pub fn stop_daemon(endpoint: &str) -> Result<bool, DaemonError> {
         Err(DaemonError::Io(error)) if is_not_running(&error) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Remove the launchd job and record that belong to the resolved local endpoint. A caller-supplied
+/// endpoint has no job, and the default endpoint is the only one `remove_daemon_job` can address.
+fn forget_local_daemon_job(endpoint: &str) {
+    let Ok(paths) = DaemonPaths::resolve() else {
+        return;
+    };
+    if normalize_local_endpoint(endpoint) != normalize_local_endpoint(&paths.endpoint) {
+        return;
+    }
+    remove_daemon_job(&paths);
+    paths.remove_record();
 }
 
 fn retire_outdated_daemon(

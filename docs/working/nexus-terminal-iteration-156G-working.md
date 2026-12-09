@@ -337,3 +337,27 @@ private `%TEMP%`, and the daemon already has no peer-uid check on Windows. The o
   disk, not a source defect.
 - `tmp/win-daemon-156g.bat` closes the window at 20 s, relaunches on the same isolated HOME and
   keeps the counter visible, so `restored.png` must show a higher `icmp_seq=` than `run1.png`.
+
+### 11.10 macOS launchd job: verified, and a CLI stop leak fixed
+
+Nexus already uses the Rex-style lifetime on macOS: `nexus-client` writes a transient LaunchAgent
+plist and asks the embedded `Nexus Server.app` to `launchctl bootstrap` it, so the job belongs to
+the helper bundle rather than to the GUI. The job is:
+
+- `RunAtLoad`, `KeepAlive` with `SuccessfulExit=false` (a crash restarts, a clean exit does not),
+  `ThrottleInterval=10`, `ProcessType=Interactive`, `AbandonProcessGroup`;
+- labelled `dev.nexus.NexusTerminal.daemon.<fnv1a(endpoint)>` and stored under the daemon data
+  directory, not in `~/Library/LaunchAgents`, so it is not a login item.
+
+Measured on the bench with an isolated data directory:
+
+- `nexus new` → launchd job running, daemon pid visible in `nexus status`;
+- `kill -9 <pid>` → launchd restarted the daemon after the throttle window (`runs = 2`, new pid);
+  the PTYs are gone, which is expected for a crash, and the GUI restores the archive;
+- `nexus server stop` → before this iteration the daemon exited but the job stayed **loaded** and
+  the plist stayed on disk. `stop_daemon` now calls the same `remove_daemon_job` cleanup as
+  `Stop`/`Restart`/`Quit & Kill`; a re-run shows the job gone, the plist gone and the record gone.
+
+The installed daemon (two live panes, no GUI) is alive by design, not by a restart loop: its job
+reports `runs = 1`, `last exit code = (never exited)`, and the idle timer only fires when no pane
+is alive.

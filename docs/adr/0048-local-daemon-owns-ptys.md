@@ -146,7 +146,10 @@ helper fall back to `nexus_process::spawn_detached_disclaimed` (a disclaimed `se
 is sufficient when the developer app has not been denied background activity.
 
 `Stop`/`Restart`/`Quit & Kill` boot the job out (`launchctl bootout`) and delete the plist, so the
-daemon and its PTYs end intentionally.
+daemon and its PTYs end intentionally. The CLI's `nexus server stop` goes through the same
+`nexus_client::stop_daemon` cleanup, so a scripted stop cannot leave a loaded job or a stale plist
+behind. A daemon that exits on its own idle timer leaves the job loaded but stopped (launchd does
+not restart it because the exit was clean); the next start bootstraps the job again.
 
 On Linux the `setsid` direct spawn is already outside the GUI's lifetime; on Windows the existing
 `DETACHED_PROCESS` flag does the same. Both platforms share the same `spawn_direct` path and the
