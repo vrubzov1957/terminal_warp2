@@ -150,3 +150,35 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 3. Rebuild/verify the macOS app with `just package-macos`.
 4. Write the 156E report and CHANGELOG entries; run `check_report.py`.
 5. Merge to `main` only after Windows and macOS verification is green.
+
+## 11. Handoff: Windows named pipe (ADR-0048)
+
+**What is missing.** On Unix the GUI and CLI talk to `nexus-daemon` over a Unix domain
+socket. On Windows the transport in `crates/nexus-ipc/src/platform.rs`
+(`#[cfg(windows)] mod windows`) is a stub: `bind`, `connect` and `accept` return
+`Unsupported`. The GUI therefore selects `backend=InProc` and keeps panes inside the GUI
+process. `nexus-daemon.exe` and `nexus.exe` are in the portable package, but the daemon
+cannot accept a client, and CLI commands that need the daemon (layout) do not work on
+Windows. Closing the GUI ends its in-process sessions; there is no background reattach.
+
+**What does work.** The Windows GUI, local terminals in in-process mode, the portable
+package and verifier, and daemon-free CLI commands such as `nexus version` and
+`nexus whoami`.
+
+**To close it.**
+1. Implement the Windows named pipe behind the existing `nexus_ipc::platform` API
+   (`bind`, `connect`, `accept`, `try_clone`, timeouts, `shutdown_stream`,
+   `remove_endpoint`).
+2. Use `\\.\pipe\nexus-daemon-<account>` with the creating account's default ACL;
+   handle EOF and peer disconnect cleanly.
+3. Let the client spawn and talk to the daemon on Windows, then remove the in-process
+   fallback path for normal launches.
+4. Remove `#![cfg(unix)]` from `crates/nexus-daemon/tests/daemon_client.rs` and run the
+   real daemon/client e2e on Windows.
+5. Update the Windows package README (it currently states the in-process limitation).
+6. Re-run on the real Windows host: `cargo test --workspace`, `package-windows.sh`, and the
+   visual harness in the interactive session (PsExec `-i 1`).
+
+**Why it was deferred.** ADR-0048 requires the Windows pipe to be implemented and
+host-tested before the platform claims daemon-backed sessions. Iteration 156E was scoped
+to packaging; the package ships the daemon and CLI for layout parity.
