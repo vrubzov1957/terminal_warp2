@@ -49,7 +49,7 @@ ensure_zig() {
   echo "[linux-helper] zig is missing; staging it in target/zig-tool (one-time)" >&2
   local python=""
   local candidate
-  for candidate in python3 python; do
+  for candidate in python python3; do
     if command -v "$candidate" >/dev/null 2>&1 \
       && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
       python="$candidate"
@@ -62,12 +62,21 @@ ensure_zig() {
   fi
   local venv="$ROOT/target/zig-tool"
   if "$python" -m venv "$venv" >/dev/null 2>&1; then
+    local venv_python=""
     if [[ -x "$venv/bin/python" ]]; then
-      "$venv/bin/python" -m pip install --quiet --disable-pip-version-check ziglang || true
-      export PATH="$venv/bin:$PATH"
+      venv_python="$venv/bin/python"
     elif [[ -x "$venv/Scripts/python.exe" ]]; then
-      "$venv/Scripts/python.exe" -m pip install --quiet --disable-pip-version-check ziglang || true
-      export PATH="$venv/Scripts:$PATH"
+      venv_python="$venv/Scripts/python.exe"
+    fi
+    if [[ -n "$venv_python" ]]; then
+      "$venv_python" -m pip install --quiet --disable-pip-version-check ziglang || true
+      # The wheel ships the compiler as `site-packages/ziglang/zig[.exe]`, not as a script
+      # in `Scripts/`, so put that directory on PATH instead of guessing the entry point.
+      local zig_dir
+      zig_dir="$("$venv_python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))' 2>/dev/null || true)"
+      if [[ -n "$zig_dir" ]]; then
+        export PATH="$zig_dir:$PATH"
+      fi
     fi
   fi
   hash -r
