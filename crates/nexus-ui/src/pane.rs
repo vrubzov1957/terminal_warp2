@@ -787,6 +787,14 @@ fn capture_timeline_scroll_anchor(
     list: &ListState,
     model: &TimelineVirtualModel,
 ) -> Option<TimelineScrollAnchor> {
+    // A list that is following the tail has no reading position to preserve: `reset` keeps the
+    // Tail follow state and the next layout pins the viewport to the end. This matters on the
+    // first frame of a hot reattach, where the list still reports item 0 while the model already
+    // contains the daemon's block; capturing item 0 there pinned the restored pane to the top
+    // and left the empty space below the last output row.
+    if list.item_count() == 0 || list.is_following_tail() {
+        return None;
+    }
     let saved = list.logical_scroll_top();
     if saved.item_ix < model.prefix_item_count() || saved.item_ix >= model.item_count {
         return None;
@@ -29792,8 +29800,8 @@ mod tests {
     use crate::theme::Palette;
     use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
     use gpui::{
-        Bounds, Keystroke, ListAlignment, ListOffset, ListState, Modifiers, MouseButton, bounds,
-        point, px, size,
+        Bounds, FollowMode, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
+        MouseButton, bounds, point, px, size,
     };
     use gpui_component::input::Position;
     use nexus_domain::{
@@ -30494,6 +30502,19 @@ mod tests {
                 .item,
             TimelineAnchorItem::BlockFooter
         );
+    }
+
+    #[test]
+    fn timeline_scroll_anchor_ignores_a_tail_following_list_before_its_first_layout() {
+        // A hot reattach creates the list before the daemon's block is in the model. The list is
+        // following the tail but still reports item 0; capturing that as a reading position
+        // pinned the restored pane to the block header and left the space below the last output
+        // row empty.
+        let list = ListState::new(0, ListAlignment::Bottom, px(0.));
+        list.set_follow_mode(FollowMode::Tail);
+        let model = anchor_model(vec![anchor_test_block(49), anchor_test_block(10)]);
+        list.splice(0..0, model.item_count);
+        assert_eq!(capture_timeline_scroll_anchor(&list, &model), None);
     }
 
     #[test]
