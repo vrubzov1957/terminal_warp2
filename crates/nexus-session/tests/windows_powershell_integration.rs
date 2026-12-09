@@ -128,7 +128,7 @@ fn windows_powershell_verifies_shell_integration_and_reports_the_cwd() {
         matches!(
             snapshot.shell_integration.trust,
             IntegrationTrust::NexusVerified
-        )
+        ) && snapshot.interaction_mode == InteractionMode::NativePrompt
     });
 
     assert_eq!(snapshot.status, SessionStatus::Ready);
@@ -154,6 +154,7 @@ fn windows_powershell_verifies_shell_integration_and_reports_the_cwd() {
         .expect("submit Set-Location");
     let moved = wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
         snapshot.cwd.as_deref() == Some(directory.as_path())
+            && snapshot.interaction_mode == InteractionMode::NativePrompt
     });
     assert_eq!(moved.interaction_mode, InteractionMode::NativePrompt);
     let _ = std::fs::remove_dir_all(&directory);
@@ -167,7 +168,7 @@ fn windows_powershell_completes_a_block_submitted_through_the_composer() {
         matches!(
             snapshot.shell_integration.trust,
             IntegrationTrust::NexusVerified
-        )
+        ) && snapshot.interaction_mode == InteractionMode::NativePrompt
     });
 
     io.handle
@@ -216,7 +217,7 @@ fn windows_powershell_block_carries_the_command_output() {
         matches!(
             snapshot.shell_integration.trust,
             IntegrationTrust::NexusVerified
-        )
+        ) && snapshot.interaction_mode == InteractionMode::NativePrompt
     });
 
     io.handle
