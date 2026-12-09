@@ -5192,6 +5192,10 @@ pub struct PaneView {
     online_cactus_control: Option<AiTurnControl>,
     online_cactus_task: Option<Task<()>>,
     session_bootstrap_phase: SessionBootstrapPhase,
+    /// True when this view attached to a pane the daemon already owned. The shell's bootstrap
+    /// prompt marker belongs to the previous client, so the new client must not wait for another
+    /// one before leaving the "Starting shell…" gate.
+    reattached: bool,
     session_bootstrap_started_at: Instant,
     /// When the current bootstrap phase began, so a stall can name the phase that stalled
     /// rather than only how long the session has been starting.
@@ -5367,6 +5371,8 @@ struct PaneSpawnOutcome {
     io: SessionIo,
     /// False means the daemon attach failed and this pane runs in-process.
     daemon: bool,
+    /// True when the daemon already owned the pane (a hot reattach, not a fresh spawn).
+    reused: bool,
 }
 
 fn spawn_pane_io(
@@ -5416,6 +5422,7 @@ fn spawn_pane_io(
                 return Ok(PaneSpawnOutcome {
                     io: attachment.io,
                     daemon: true,
+                    reused: attachment.reused,
                 });
             }
             Err(error) if backend.is_remote() => {
@@ -5441,7 +5448,11 @@ fn spawn_pane_io(
         Some(command) => SessionManager::spawn_command(config, command),
         None => SessionManager::spawn(config),
     }
-    .map(|io| PaneSpawnOutcome { io, daemon: false })
+    .map(|io| PaneSpawnOutcome {
+        io,
+        daemon: false,
+        reused: false,
+    })
     .map_err(|error| error.to_string())
 }
 
@@ -6013,6 +6024,7 @@ impl PaneView {
             } else {
                 SessionBootstrapPhase::Dormant
             },
+            reattached: false,
             session_bootstrap_started_at,
             session_bootstrap_phase_since,
             slow_bootstrap_notice: None,
@@ -6092,7 +6104,7 @@ impl PaneView {
                         if daemon_requested && !outcome.daemon && !backend.is_remote() {
                             spawn_services.set_session_backend(SessionBackend::InProc);
                         }
-                        outcome.io
+                        outcome
                     });
                     tracing::info!(
                         elapsed_ms = worker_started_at.elapsed().as_millis(),
@@ -6107,7 +6119,9 @@ impl PaneView {
                         let result = spawn_rx.recv_async().await;
                         let _ = this.update_in(cx, |this, window, cx| {
                             match result {
-                                Ok(Ok(io)) => this.attach_session_io(io, window, cx),
+                                Ok(Ok(outcome)) => {
+                                    this.attach_session_io(outcome.io, outcome.reused, window, cx)
+                                }
                                 Ok(Err(error)) => {
                                     this.status_message = Some(error);
                                     this.snapshot.status = SessionStatus::Failed;
@@ -6628,7 +6642,13 @@ impl PaneView {
         cx.notify();
     }
 
-    fn attach_session_io(&mut self, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+    fn attach_session_io(
+        &mut self,
+        io: SessionIo,
+        reused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Any task still holding the previous session's receivers becomes stale. Bumping the
         // epoch also covers reattach after a dropped remote tunnel, where an old `ReaderClosed`
         // or snapshot may already be queued.
@@ -6809,11 +6829,19 @@ impl PaneView {
                             "received first terminal snapshot"
                         );
                     }
-                    let next_bootstrap_phase = bootstrap_phase_for_snapshot(
-                        &this.snapshot.pane_kind,
-                        this.snapshot.status,
-                        this.snapshot.interaction_mode,
-                    );
+                    let next_bootstrap_phase =
+                        if this.reattached && this.snapshot.status == SessionStatus::Ready {
+                            // A hot reattach can land while a command is already running
+                            // (`InlinePassthrough`). The pane is past bootstrap even though no new
+                            // prompt marker will arrive until the command finishes.
+                            SessionBootstrapPhase::Ready
+                        } else {
+                            bootstrap_phase_for_snapshot(
+                                &this.snapshot.pane_kind,
+                                this.snapshot.status,
+                                this.snapshot.interaction_mode,
+                            )
+                        };
                     tracing::debug!(
                         target: "nexus::bootstrap",
                         status = ?this.snapshot.status,
@@ -7091,8 +7119,20 @@ impl PaneView {
             }
         });
         self.tasks.push(event_task);
-        self.session_bootstrap_phase = SessionBootstrapPhase::WaitingForPrompt;
-        self.status_message = Some("PTY connected · starting shell…".to_owned());
+        self.session_bootstrap_phase = if reused {
+            // The daemon already owns this pane. Its prompt marker was consumed by the previous
+            // client, so waiting for another one would keep the composer in "Starting shell…"
+            // until the running command ends.
+            SessionBootstrapPhase::Ready
+        } else {
+            SessionBootstrapPhase::WaitingForPrompt
+        };
+        self.reattached = reused;
+        self.status_message = Some(if reused {
+            "Reattached to the running session".to_owned()
+        } else {
+            "PTY connected · starting shell…".to_owned()
+        });
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
         handle.request_snapshot();
@@ -11085,7 +11125,7 @@ impl PaneView {
                             if let Some(host_id) = host_id {
                                 this.services.emit_toast(AppToast::Restored { host_id });
                             }
-                            this.attach_session_io(io, window, cx);
+                            this.attach_session_io(io, true, window, cx);
                             true
                         }
                         RemoteReconnectEvent::Failed { detail } => {
