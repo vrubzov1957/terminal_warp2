@@ -34,3 +34,9 @@ _agent
 
 tmp/
 .agent-memory/
+
+# Local intent-model training cache (tools/intent-training): cloned public datasets and staging.
+# The committed release artifacts live under assets/intent/; these multi-hundred-MB caches do not.
+/.intent-data/sources/
+/.intent-build-*/
+/tools/intent-training/.venv/
