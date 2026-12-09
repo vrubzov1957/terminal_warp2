@@ -83,6 +83,23 @@ impl Context {
         }
     }
 
+    /// True when this command targets a daemon reached through a tunnel rather than the local
+    /// socket. Layout commands use the remote daemon's own shell and home instead of the client's.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.endpoint.starts_with("ssh://") || self.endpoint.starts_with("tcp://")
+    }
+
+    /// Stable host id for `SessionEndpoint::RemoteDaemon`; falls back to the endpoint when the
+    /// host was passed directly instead of through the inventory.
+    #[must_use]
+    pub fn remote_host_id(&self) -> String {
+        RemoteHostStore::open_default()
+            .ok()
+            .and_then(|store| store.find(&self.endpoint))
+            .map_or_else(|| self.endpoint.clone(), |host| host.id)
+    }
+
     /// Raw connection used by lifecycle commands that need to distinguish a protocol mismatch
     /// from a missing daemon.
     pub fn connect_daemon(&self) -> std::result::Result<DaemonClient, nexus_client::DaemonError> {

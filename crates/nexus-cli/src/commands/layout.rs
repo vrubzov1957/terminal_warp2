@@ -79,12 +79,22 @@ pub struct SplitOptions {
 }
 
 pub fn new(context: &Context, options: NewOptions) -> Result<i32> {
-    ensure_local(context)?;
+    let remote = context.is_remote();
     let client = context.connect_or_start()?;
-    let config = load_config();
+    let config = if remote {
+        AppConfig::default()
+    } else {
+        load_config()
+    };
     let label = options.label.unwrap_or_else(|| "session".to_owned());
     let tab_title = options.window.unwrap_or_else(|| label.clone());
-    let cwd = options.cwd.unwrap_or_else(current_directory);
+    let cwd = options.cwd.unwrap_or_else(|| {
+        if remote {
+            PathBuf::new()
+        } else {
+            current_directory()
+        }
+    });
     let session_id = SessionId::new();
     let tab_id = TabId::new();
     let pane_key = new_pane_key();
@@ -99,6 +109,7 @@ pub fn new(context: &Context, options: NewOptions) -> Result<i32> {
         &options.command,
         options.keep_open,
         meta,
+        remote,
     )?;
 
     let result = match client.mutate_layout_batch(
@@ -108,8 +119,14 @@ pub fn new(context: &Context, options: NewOptions) -> Result<i32> {
             LayoutCommand::CreateSession {
                 id: Some(session_id),
                 label,
-                endpoint: SessionEndpoint::Local,
-                root_cwd: Some(cwd.display().to_string()),
+                endpoint: if remote {
+                    SessionEndpoint::RemoteDaemon {
+                        host_id: context.remote_host_id(),
+                    }
+                } else {
+                    SessionEndpoint::Local
+                },
+                root_cwd: (!cwd.as_os_str().is_empty()).then(|| cwd.display().to_string()),
                 project_workspace_id: None,
                 // A CLI-created session must not yank the GUI's app-wide focus. The new tab is
                 // still selected inside its own session, so `nexus new` is ready to use.
@@ -141,18 +158,28 @@ pub fn new(context: &Context, options: NewOptions) -> Result<i32> {
 }
 
 pub fn run(context: &Context, options: RunOptions) -> Result<i32> {
-    ensure_local(context)?;
+    let remote = context.is_remote();
     if options.wait && options.command.is_empty() {
         return Err(CliError::Usage(
             "`nexus run --wait` needs a command".to_owned(),
         ));
     }
     let client = context.connect_or_start()?;
-    let config = load_config();
+    let config = if remote {
+        AppConfig::default()
+    } else {
+        load_config()
+    };
     let layout_result = client.layout()?;
     let layout = &layout_result.layout;
     let target = resolve_one(layout, &options.selection, None)?;
-    let cwd = options.cwd.unwrap_or_else(current_directory);
+    let cwd = options.cwd.unwrap_or_else(|| {
+        if remote {
+            PathBuf::new()
+        } else {
+            current_directory()
+        }
+    });
     let pane_key = new_pane_key();
 
     let result = if let Some(direction) = options.split {
@@ -173,6 +200,7 @@ pub fn run(context: &Context, options: RunOptions) -> Result<i32> {
             &options.command,
             options.keep_open,
             meta,
+            remote,
         )?;
         apply_layout_commands(
             &client,
@@ -206,6 +234,7 @@ pub fn run(context: &Context, options: RunOptions) -> Result<i32> {
             &options.command,
             options.keep_open,
             meta,
+            remote,
         )?;
         apply_layout_commands(
             &client,
@@ -244,18 +273,28 @@ pub fn run(context: &Context, options: RunOptions) -> Result<i32> {
 }
 
 pub fn split(context: &Context, options: SplitOptions) -> Result<i32> {
-    ensure_local(context)?;
+    let remote = context.is_remote();
     if options.wait && options.command.is_empty() {
         return Err(CliError::Usage(
             "`nexus split --wait` needs a command".to_owned(),
         ));
     }
     let client = context.connect_or_start()?;
-    let config = load_config();
+    let config = if remote {
+        AppConfig::default()
+    } else {
+        load_config()
+    };
     let layout_result = client.layout()?;
     let layout = &layout_result.layout;
     let target = resolve_one(layout, &options.selection, options.target.as_deref())?;
-    let cwd = options.cwd.unwrap_or_else(current_directory);
+    let cwd = options.cwd.unwrap_or_else(|| {
+        if remote {
+            PathBuf::new()
+        } else {
+            current_directory()
+        }
+    });
     let pane_key = new_pane_key();
     let meta = pane_meta(
         target.session_id,
@@ -274,6 +313,7 @@ pub fn split(context: &Context, options: SplitOptions) -> Result<i32> {
         &options.command,
         options.keep_open,
         meta,
+        remote,
     )?;
     let result = match apply_layout_commands(
         &client,
@@ -679,23 +719,42 @@ fn spawn_pane(
     command: &[String],
     keep_open: bool,
     meta: PaneMeta,
+    remote: bool,
 ) -> Result<()> {
     let (environment, remove) = parse_environment(environment)?;
-    let mut shell = config.shell.clone();
+    let mut shell = if remote {
+        nexus_domain::ShellConfig::default()
+    } else {
+        config.shell.clone()
+    };
     if let Some(shell_override) = shell_override {
         shell.executable = Some(PathBuf::from(shell_override));
         shell.args.clear();
         shell.login = false;
     }
     if !command.is_empty() {
-        let executable = shell
-            .executable
-            .clone()
-            .or_else(|| env::var_os("SHELL").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(default_shell()));
-        shell.executable = Some(executable.clone());
-        shell.login = false;
-        shell.args = command_args(&executable, &command.join(" "), keep_open);
+        if remote {
+            // The remote daemon resolves its own shell; only the command line is client data.
+            let line = command.join(" ");
+            shell.args = vec![
+                "-lc".to_owned(),
+                if keep_open {
+                    format!("{line}; exec \"${{SHELL:-/bin/sh}}\"")
+                } else {
+                    line
+                },
+            ];
+            shell.login = false;
+        } else {
+            let executable = shell
+                .executable
+                .clone()
+                .or_else(|| env::var_os("SHELL").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(default_shell()));
+            shell.executable = Some(executable.clone());
+            shell.login = false;
+            shell.args = command_args(&executable, &command.join(" "), keep_open);
+        }
     }
     let spec = PaneSpawnSpec::LocalShell {
         shell,
@@ -790,16 +849,6 @@ fn new_pane_key() -> String {
 
 fn idempotency_key(kind: &str) -> String {
     format!("{kind}-{}", SessionId::new())
-}
-
-fn ensure_local(context: &Context) -> Result<()> {
-    if context.endpoint.starts_with("ssh://") {
-        return Err(CliError::Usage(
-            "`nexus new|run|split` currently manage the local daemon only; remote layout is 157"
-                .to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 fn rollback_pane(client: &DaemonClient, pane_key: &str) {
