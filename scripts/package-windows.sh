@@ -166,6 +166,11 @@ Double-click nexus-terminal.exe, or launch it from PowerShell:
 
     .\nexus-terminal.exe
 
+This build currently runs in-process sessions on Windows. The daemon-backed transport needs
+the Windows named-pipe transport, which is not enabled yet (ADR-0048), so the application
+does not hand its panes to nexus-daemon.exe. The daemon and CLI are included so the portable
+layout matches macOS/Linux and so daemon mode can be enabled without repackaging.
+
 Requirements: Windows 11 x64. The documented product baseline is Windows 11 25H2
 (build 26200) or newer; this build was validated on Windows 11 22H2, build 22621, and
 local shells run there too. The terminal backend needs ConPTY, which exists since
@@ -205,13 +210,13 @@ Layout
 
 CLI
 ---
-The daemon prepends this folder to PATH inside every pane, so `nexus` works immediately:
+`nexus.exe` is included for parity and for commands that do not need the daemon, for example:
 
     .\nexus.exe version
-    .\nexus.exe new work
-    .\nexus.exe split
+    .\nexus.exe whoami
 
-From a normal PowerShell window, use the full path or add this folder to PATH.
+Layout commands need the daemon-backed transport, which is deferred on Windows. From a normal
+PowerShell window, use the full path or add this folder to PATH.
 
 This is an unsigned build, so Windows SmartScreen may warn on first launch.
 TXT

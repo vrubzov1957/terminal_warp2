@@ -3,6 +3,11 @@
 //! Spawns a real `nexus-daemon` against an isolated `HOME`, attaches a pane through
 //! `nexus-client`, proves that output and input cross the socket, closes the client (the GUI
 //! quitting) and reattaches the same `pane_key` to prove the PTY outlived it.
+//!
+//! Unix only: the Windows named-pipe transport is still `Unsupported` (see
+//! `nexus-ipc::platform` and ADR-0048), so the daemon cannot accept clients there yet. The
+//! portable protocol and client unit tests still run on Windows.
+#![cfg(unix)]
 
 use nexus_client::{DaemonClient, control_daemon, inspect_daemon};
 use nexus_domain::{
