@@ -10,10 +10,7 @@ BUILD_NOTE = (ROOT / "BUILD_AND_VALIDATION_NOTE.md").read_text()
 CHECK_SH = (ROOT / "scripts/check.sh").read_text()
 SPEC = ROOT / "docs/superpowers/specs/2026-08-05-terminal-scene-renderer-v2-design.md"
 PLAN = ROOT / "docs/superpowers/plans/2026-08-05-iteration-58-terminal-scene-renderer-v2.md"
-ITERATION_DOC = (
-    ROOT
-    / "docs/iteration_reports/legacy_reports/ITERATION_58_TERMINAL_SCENE_RENDERER_V2_2026-08-05.md"
-)
+ITERATION_DOC = ROOT / "docs/ITERATION_58_TERMINAL_SCENE_RENDERER_V2_2026-08-05.md"
 
 checks = {
     "terminal scene supports visual row wrapping": all(marker in PANE for marker in (
