@@ -83,6 +83,8 @@ which is deliberately deferred and is not claimed here.
 | `docs/adr/0048-local-daemon-owns-ptys.md` | modified | Points at the Windows transport decision. |
 | `docs/working/nexus-terminal-iteration-156G-working.md` | modified | Implementation log, acceptance evidence, restore fixes. |
 | `docs/working/nexus-terminal-iteration-156F-working.md` | modified | Parent plan status. |
+| `CHANGELOG.md` | modified | 156FG release entry. |
+| `docs/iteration_reports/nexus-terminal-156FG-report.md` | new | This report. |
 
 ## Key decisions
 

@@ -1,3 +1,20 @@
+# Iteration 156FG — Multiplatform local daemon
+
+- **Windows runs the daemon-backed model.** The GUI and CLI attach to one `nexus-daemon.exe` over
+  AF_UNIX (`uds_windows`, ADR-0064); closing the last window leaves the PTYs running and a relaunch
+  reattaches the same pane and scrollback. Named pipes were rejected because the protocol needs
+  cloned handles and read/write timeouts.
+- **Portable updates no longer fight a running daemon.** Release daemons are staged per build under
+  the data directory's `daemon/bin/<version>-<build-hash>/` with their DLLs, and old builds are
+  pruned (ADR-0065).
+- **Linux and Windows run the same e2e suites.** The daemon and CLI tests are no longer Unix-gated;
+  they isolate their data/config/cache directories and use cmd.exe or PowerShell where needed.
+  Ubuntu 22.04, Windows and macOS all pass.
+- **Restore is visually clean.** A hot-reattached pane is treated as past bootstrap and follows the
+  tail, so a running command no longer leaves a large empty area or a permanent "Starting shell…".
+- **New profiles default to dark.** The selector still offers system/light/dark and does not
+  overwrite an existing choice.
+
 # Iteration 159 — Interface polish, localization and interaction parity
 
 - **Composer selectors are compact.** Tab completion now shares the Cmd+T/Cmd+R single-line
