@@ -71,6 +71,7 @@ use nexus_update::{InstallMode, detect_install_mode};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
+    fmt::Write as _,
     hash::{Hash, Hasher},
     path::PathBuf,
     rc::Rc,
@@ -16624,7 +16625,7 @@ impl WorkspaceView {
                     return;
                 };
                 cx.stop_propagation();
-                this.commit_shortcut(id, chord, cx);
+                this.commit_shortcut(id, &chord, cx);
             }))
             .child(
                 div()
@@ -17350,7 +17351,7 @@ impl WorkspaceView {
             }
             let chord = effective_shortcut(&self.config.shortcuts, spec).to_owned();
             let custom = self.config.shortcuts.contains_key(spec.id);
-            rows.push(self.render_shortcut_row(spec, &chord, custom, scale, cx));
+            rows.push(Self::render_shortcut_row(spec, &chord, custom, scale, cx));
         }
         let has_overrides = !self.config.shortcuts.is_empty();
         if rows.is_empty() {
@@ -17457,13 +17458,12 @@ impl WorkspaceView {
                 )
             });
         this = this.when_some(self.shortcut_recording, |this, id| {
-            this.child(self.render_shortcut_capture(id, scale, cx))
+            this.child(Self::render_shortcut_capture(id, scale, cx))
         });
         this.into_any_element()
     }
 
     fn render_shortcut_row(
-        &mut self,
         spec: &'static crate::actions::ShortcutSpec,
         chord: &str,
         custom: bool,
@@ -17583,7 +17583,6 @@ impl WorkspaceView {
     }
 
     fn render_shortcut_capture(
-        &mut self,
         id: &'static str,
         scale: TextScale,
         cx: &mut Context<Self>,
@@ -17629,15 +17628,16 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn commit_shortcut(&mut self, id: &'static str, chord: String, cx: &mut Context<Self>) {
-        match validate_shortcut(&self.config.shortcuts, id, &chord) {
+    fn commit_shortcut(&mut self, id: &'static str, chord: &str, cx: &mut Context<Self>) {
+        match validate_shortcut(&self.config.shortcuts, id, chord) {
             Ok(()) => {
-                self.config.shortcuts.insert(id.to_owned(), chord.clone());
+                self.config
+                    .shortcuts
+                    .insert(id.to_owned(), chord.to_owned());
                 apply_shortcut_overrides(cx, &self.config.shortcuts);
                 self.shortcut_recording = None;
                 let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
-                self.shortcut_notice =
-                    Some(format!("{label} is now {}.", shortcut_display(&chord)));
+                self.shortcut_notice = Some(format!("{label} is now {}.", shortcut_display(chord)));
                 self.save_config_async(cx);
             }
             Err(message) => {
@@ -17670,7 +17670,7 @@ impl WorkspaceView {
         let mut script = String::from("-- Nexus shortcuts. Paste into a future init.lua.\n");
         for spec in SHORTCUTS {
             let chord = effective_shortcut(&self.config.shortcuts, spec);
-            script.push_str(&format!("nexus.bind(\"{chord}\", \"{}\")\n", spec.id));
+            let _ = writeln!(script, "nexus.bind(\"{chord}\", \"{}\")", spec.id);
         }
         cx.write_to_clipboard(ClipboardItem::new_string(script));
         self.shortcut_notice = Some("Shortcut bindings copied as a Lua script.".to_owned());

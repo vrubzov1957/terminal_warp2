@@ -809,8 +809,7 @@ pub fn chord_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String> {
 #[must_use]
 pub fn shortcut_display(chord: &str) -> String {
     gpui::Keystroke::parse(chord)
-        .map(|keystroke| keystroke.to_string())
-        .unwrap_or_else(|_| chord.to_owned())
+        .map_or_else(|_| chord.to_owned(), |keystroke| keystroke.to_string())
 }
 
 /// Dispatch one of the workspace/prompt actions by a stable harness name.
@@ -1143,8 +1142,7 @@ pub fn init(cx: &mut App) {
     // (before the first window exists) so a recorded chord is active from the first frame; the
     // Settings screen later calls the same function to apply a change live.
     let overrides = nexus_domain::config::AppConfig::load_or_default()
-        .map(|config| config.shortcuts)
-        .unwrap_or_default();
+        .map_or_default(|config| config.shortcuts);
     apply_shortcut_overrides(cx, &overrides);
 }
 
