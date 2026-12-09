@@ -1094,7 +1094,8 @@ mod tests {
             assert!(looks_like_endpoint(r"\\server\share\nexus\d.sock"));
         }
         assert!(!looks_like_endpoint("production"));
-        assert!(!looks_like_endpoint("user@build.example"));
+        // A bare `user@host` is accepted by the add dialog and by `--server`.
+        assert!(looks_like_endpoint("user@build.example"));
     }
 
     #[test]

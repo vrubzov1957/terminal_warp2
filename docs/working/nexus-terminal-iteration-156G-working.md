@@ -298,3 +298,32 @@ python scripts/visual_test.py --out tmp/win-daemon-156g \
 
 The manifest must show `daemon_active=true`, `daemon_pid`, and
 `restored.daemon_pid_reused=true`; the restored capture must show a later `icmp_seq`.
+
+### 11.6 Windows verification (2026-12-10)
+
+- `nexus-ipc` on Windows: 8/8, including the new AF_UNIX round-trip, two-client, timeout and
+  shutdown tests.
+- `nexus-daemon --test daemon_client` on Windows: 7/7. The echo pane uses `cmd.exe /Q /K` and the
+  test submits `\r\n`; the reattach test proves the same `pane_key` and scrollback survive a client
+  close.
+- `nexus-cli --test cli_daemon` on Windows: 5/5 after `looks_like_endpoint` learned absolute
+  Windows paths. `status`, `ls`, `new`, `run`, `split`, `send`, `capture`, `wait`, `events`,
+  `whoami` and `server stop` all ran against the real daemon.
+- The daemon and CLI are no longer Unix-gated; the same tests pass on macOS (7/7 and 5/5).
+
+### 11.7 Update model
+
+The protocol/version handshake and `StalePolicy::ReplaceOutdated` were already sound. The missing
+Windows piece was the file lock on a running `.exe`: extracting a portable update over the old
+folder fails while the daemon is alive. The daemon is now staged per build under
+`<data>/daemon/bin/<version>-<build-hash>/` with its runtime DLLs, and the old daemon keeps its own
+file. This mirrors Rex's `RexServer/Versions/<build>` layout. ADR-0065 records the decision.
+
+### 11.8 Transport review
+
+Rex uses a named pipe on Windows. Nexus keeps AF_UNIX (ADR-0064) because the protocol relies on
+cloned reader/control/writer handles and read/write timeouts; `uds_windows` preserves the std
+contract, while a named-pipe crate such as `interprocess` exposes split halves but no clone or
+timeouts. AF_UNIX is an official Windows 10 1803+ feature, the socket lives in the account's
+private `%TEMP%`, and the daemon already has no peer-uid check on Windows. The observable behavior
+(close window, command continues, reopen attaches) is identical to the Rex model.
