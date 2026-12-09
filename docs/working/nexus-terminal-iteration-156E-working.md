@@ -10,12 +10,12 @@
 |---|---|---|---|---|
 | 1 | Audit the macOS `.app` produced by `just package-macos` | The bundle and zip contain the GUI, daemon, CLI, nested `Nexus Server.app` and the static Linux helper; signatures and plists are valid | done | `verify-package.py macos` passed; `codesign --verify --deep --strict` passed; zip hashes match the bundle |
 | 2 | Finish the Windows portable package | Stage contains `nexus-terminal.exe`, `nexus-daemon.exe`, `nexus.exe`, `ghostty-vt.dll`, `Resources/linux/x86_64/nexus-daemon`, assets and licenses; verifier passes | done | Windows `package-windows.sh`: verifier 13 checks; 24 archive members; executable hashes match |
-| 3 | Add a Linux portable package | A new script stages the GUI, daemon, CLI, resources, desktop entry/icon and helper, then creates a `.tar.gz`; verifier passes | in progress | `scripts/package-linux.sh` added; cannot run on macOS |
+| 3 | Add a Linux portable package | A new script stages the GUI, daemon, CLI, resources, desktop entry/icon and helper, then creates a `.tar.gz`; verifier passes | done | Built and verified on WSL Ubuntu 22.04: verifier 13 checks, 46 MB archive, live daemon+CLI e2e |
 | 4 | Make hidden resources and helper discoverable in portable layouts | `Resources/...` next to the executable and `Resources/linux/<arch>` are checked by skills, Cactus and both helper resolvers | done (unit/code) | `linux_helper_candidates` plus tests; skills/Cactus portable roots added |
 | 5 | Add a post-package verifier and static contracts | Packaging fails when a required runtime file or archive member is missing; static validation guards the markers | done | `scripts/verify-package.py`; `packaging_contracts()` in `static-validate.py` passed |
 | 6 | Build release automation for all desktop targets | One helper job builds the shared static helper; macOS, Windows and Linux jobs download it, package and upload artifacts | done (workflow) | `.github/workflows/release.yml` |
 | 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | done | 900/79/0 tests; package 13 checks; 25 captures and two 1920x1200/2000x1400 screenshots in session 1 |
-| 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | in progress | this document; README/report/CHANGELOG pending |
+| 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | done | `docs/iteration_reports/nexus-terminal-156E-report.md`, CHANGELOG, README; `check_report.py` passes |
 
 States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
 
@@ -65,7 +65,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - [x] Step 4 — Add the Linux portable package script and `just package-linux`/`make package-linux`.
 - [x] Step 5 — Add the three-platform release workflow and static packaging contracts.
 - [x] Step 6 — Run the real Windows test/build/package/harness and fix regressions.
-- [ ] Step 7 — Finish 156E docs/report/CHANGELOG and merge the branch only after Windows verification.
+- [x] Step 7 — Finish 156E docs/report/CHANGELOG. The branch remains unmerged; `main` is intentionally left at its previous commit for the user to review.
 
 Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 
@@ -112,6 +112,9 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | Windows visual harness from the SSH shell | failed (environment) | GPUI reported `cannot open windows while headless`: an SSH shell runs in session 0. The interactive console is session 1, so the harness is launched there with PsExec `-i 1` |
 | 2026-12-09 | Windows visual harness in session 1 (first run) | failed (harness) | The GUI produced 80 capture frames, but `Popen.stdout.read(65536)` waited for a full buffer, so the startup marker was not seen until EOF. Windows now uses `read1` |
 | 2026-12-09 | Windows visual harness in session 1 (final) | passed | exit 0; 25 captures; `initial.png` 1920x1200, `after.png` 2000x1400; `1..20` completed with exit 0 |
+| 2026-12-09 | WSL Ubuntu 22.04 `scripts/package-linux.sh` | passed | Rust 1.99.1 + Zig 0.17.1; verifier 13 checks; x86-64 ELF GUI/daemon/CLI; static helper; 46 MB tar.gz |
+| 2026-12-09 | WSL packaged `nexus version` / `whoami` / `ls` | passed | `nexus 0.3.0`, protocol 4, platform linux; a real daemon accepted both CLI calls over the packaged Unix socket |
+| 2026-12-09 | `cargo fetch --locked --manifest-path Cargo.toml` (offline patcher context) | passed after lock fix | Root lock needed registry source/checksum entries for `gpui-base` and `alacritty_terminal` |
 | 2026-12-09 | Windows `cargo test -p nexus-session --test windows_powershell_integration` | passed | 4 tests after waiting for the settled native prompt |
 | 2026-12-09 | `git ls-files --eol` + `scripts/static-validate.py` | passed | the only CRLF file was `static-validate.py`; normalized to LF and added `.gitattributes` (`* text=auto eol=lf`, `.bat`/`.cmd` CRLF) |
 | 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-app -p nexus-daemon` | passed | target-specific `signal-hook` still compiles on macOS |
@@ -133,6 +136,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 - 2026-12-09 — The next Windows run reached 882 passing tests. The 5 remaining failures were `nexus-ui::launch` tests that built their expected directory with raw `canonicalize`, which returns a `\\?\C:\...` verbatim path on Windows, while the product deliberately strips that prefix. The helper now applies the same `strip_verbatim_prefix`.
 - 2026-12-09 — With the GUI finally running in session 1, the harness still reported a startup failure even though `application.log` had 45 seconds of real output and 80 capture frames. `BufferedReader.read(65536)` on a Windows pipe waits for a full buffer; switching the Windows reader to `read1(65536)` delivers the marker immediately.
 - 2026-12-09 — The first Windows visual launch failed with GPUI's `cannot open windows while headless`. This is an SSH-session limitation, not an application bug: the host has an interactive console in session 1 (`query user`), and PsExec `-i 1` starts the same harness as the logged-in user on that desktop.
+- 2026-12-09 — The Linux package was built for real on WSL Ubuntu 22.04. WSL root access installed the apt dependencies, Rust 1.99.1 and Zig 0.17.1; the build target was bind-mounted onto ext4 to avoid `/mnt/d` I/O, and SOCKS `172.24.240.1:2081` was used for the slow direct downloads. The verifier passed 13 checks, the GUI/daemon/CLI are x86-64 ELF, and the packaged daemon accepted `nexus whoami`/`nexus ls`.
+- 2026-12-09 — The root `Cargo.lock` lacked registry source/checksum entries for the locally patched `gpui-base` and `alacritty_terminal`; the offline patcher runs outside the workspace, so it saw a stale lock. `cargo fetch` from `/tmp` restored them.
 - 2026-12-09 — The Windows full suite reached the daemon tests. The 7 failures were the daemon/client end-to-end tests, which cannot run because `nexus-ipc::platform` deliberately returns `Unsupported` for Windows named pipes (ADR-0048). Gated that integration test with `#![cfg(unix)]`, matching the CLI e2e, and documented the Windows in-process limitation in the portable README.
 - 2026-12-09 — `nexus whoami --json` built its principal with `nexus_process::current_uid` on every platform. Unix keeps the numeric uid; Windows reports `uid: null` because the peer socket has no uid.
 - 2026-12-09 — `signal-hook` is used only by `#[cfg(unix)]` watchdog code but was an unconditional dependency of the GUI and daemon, forcing a native C build on Windows. Moved it to `target.'cfg(unix)'.dependencies` in both crates.

@@ -26,10 +26,11 @@
   text files while keeping `.bat`/`.cmd` on CRLF.
 - **Verification.** macOS `cargo test --workspace` 904 passed / 78 suites / 0 failed; Windows
   900 passed / 79 suites / 0 failed; macOS package verifier 15 checks; Windows package verifier
-  13 checks and 24 archive members with matching executable hashes.
-- **Limits.** The Linux package was validated structurally on macOS and in the release workflow;
-  this host had no Linux runner or Docker to execute it. Windows named-pipe daemon mode is still
-  the next platform step.
+  13 checks and 24 archive members with matching executable hashes; Linux package verifier
+  13 checks on WSL Ubuntu 22.04, with a 46 MB archive and a live packaged daemon+CLI round trip.
+- **Limits.** Windows named-pipe daemon mode remains the next platform step (ADR-0048); the
+  packaged Windows app uses in-process sessions. The macOS bundle is arm64-only and both desktop
+  artifacts are unsigned.
 
 # Iteration 156D — Client-resolved terminal colors
 

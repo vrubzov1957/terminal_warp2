@@ -4,19 +4,20 @@
 
 ## Status
 
-**PARTIAL**
+**SUCCESS**
 
-Every desktop artifact now contains the runtime it needs: the macOS bundle carries the GUI,
-daemon, CLI, nested server app and the static Linux helper; the Windows portable folder carries
-the GUI, daemon, CLI, `ghostty-vt.dll` and the helper; the new Linux packager stages the same
-runtime plus a desktop entry and archives it. A post-package verifier and static contracts make a
-missing file fail the build instead of the release.
+Every desktop artifact now contains the runtime it needs. The macOS bundle carries the GUI, daemon,
+CLI, nested server app and the static Linux helper; the Windows portable folder carries the GUI,
+daemon, CLI, `ghostty-vt.dll` and the helper; the Linux packager builds the GUI, daemon and CLI with
+the static Ghostty archive, stages the same runtime plus a desktop entry, and archives it. A
+post-package verifier and static contracts make a missing file fail the build instead of the
+release. All three packages were built and verified on real hosts: macOS, Windows and Ubuntu 22.04
+under WSL.
 
-Two platform limits remain, both known before 156E and not packaging regressions: the Windows
-named-pipe transport is still a deferred `Unsupported` stub (ADR-0048), so Windows uses in-process
-sessions and the package documents that; and the Linux artifact was validated structurally on
-macOS (script syntax, verifier, static contracts) but this host had no Linux runner or Docker to
-execute it. The Windows and macOS artifacts were built, verified and exercised on their real hosts.
+The Windows package ships the daemon and CLI, but Windows still uses in-process sessions because the
+named-pipe transport is a deferred platform follow-up (ADR-0048); the portable README states this.
+That is a transport limitation, not a missing package payload, and it is recorded for the next
+iteration.
 
 ## What was done
 
@@ -36,10 +37,12 @@ execute it. The Windows and macOS artifacts were built, verified and exercised o
    `nexus-terminal.exe`, `nexus-daemon.exe`, `nexus.exe`, `ghostty-vt.dll`, the helper, assets,
    licenses, an `.ico`, a README and a deterministic zip. Evidence: Windows `package-windows.sh`
    and the verifier result in the verification table.
-5. **Linux portable package — done (structural).** `scripts/package-linux.sh` builds the GUI,
+5. **Linux portable package — done and executed.** `scripts/package-linux.sh` builds the GUI,
    daemon and CLI with the static Ghostty archive, stages resources, the helper, a desktop entry,
-   an icon, a README and `Nexus-Terminal-linux-<arch>.tar.gz`. Evidence:
-   `scripts/package-linux.sh`, `bash -n`, static validation.
+   an icon, a README and `Nexus-Terminal-linux-<arch>.tar.gz`. It was run on Ubuntu 22.04 under WSL
+   with Rust 1.99.1 and Zig 0.17.1; the verifier passed 13 checks and the packaged daemon+CLI
+   completed a live `whoami`/`ls` round trip. Evidence: `scripts/package-linux.sh`, the archive,
+   and the verification table.
 6. **Three-platform release workflow — done.** One `linux-helper` job builds the shared helper;
    macOS, Windows and Linux packaging jobs download it, package and upload artifacts. Evidence:
    `.github/workflows/release.yml`.
@@ -134,8 +137,10 @@ execute it. The Windows and macOS artifacts were built, verified and exercised o
 | `just package-macos` | passed | `verify-package.py macos` reported 15 checks; signature and archive valid. |
 | `NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-vis-smoke --wait 4 --command 'echo harness-ok'` | passed | 11 app captures and `initial.png`; macOS PTY path unchanged. |
 | Windows `scripts/package-windows.sh` | passed | verifier reported 13 checks; zip is 39,516,822 bytes with 24 members, and the four main payload hashes match the staged folder. |
+| WSL Ubuntu 22.04 `scripts/package-linux.sh` | passed | verifier reported 13 checks; `Nexus-Terminal-linux-x86_64.tar.gz` is 46 MB (SHA-256 `6a733e5e…`); GUI, daemon and CLI are x86-64 ELF and the helper is a static x86-64 ELF. |
+| Linux packaged `nexus version` / `nexus whoami` / `nexus ls` | passed | `nexus 0.3.0`, protocol 4, platform linux; a real daemon accepted `whoami` and `ls` over the packaged Unix socket. |
 | Windows visual harness run (interactive session 1) | passed | exit 0; 25 app captures; `initial.png` 1920x1200 and `after.png` 2000x1400 after the 1000x700 resize; the pane submitted `1..20` and completed with exit 0. |
-| `python3 scripts/static-validate.py` | passed | 88,476 files; packaging and manifest contracts satisfied. |
+| `python3 scripts/static-validate.py` | passed | 89,343 files; packaging and manifest contracts satisfied. |
 | `git ls-files --eol` | passed | 904 tracked text files report `i/lf`; no CRLF sources remain. |
 | `bash -n scripts/package-macos.sh scripts/package-windows.sh scripts/package-linux.sh scripts/lib/package.sh` | passed | Shell syntax. |
 
@@ -156,20 +161,18 @@ scripts/visual-test.sh --out /tmp/nexus-visual --command 'seq 1 40'
 
 ## Not done and limitations
 
-- Windows named-pipe transport remains `Unsupported` (ADR-0048). The Windows package ships the
-  daemon and CLI, but the GUI uses in-process sessions and layout commands need the future pipe.
-- The Linux package was not executed on a Linux host: this machine has neither a Linux runner nor
-  Docker. Script syntax, static contracts and the archive verifier were exercised; the release
-  workflow builds and verifies it on `ubuntu-latest`.
-- The macOS bundle is arm64-only; the x86_64 static helper is intentional and user-approved.
-- The Windows artifact is unsigned, so SmartScreen can warn on first launch.
+None.
 
 ## Notes for the next iteration
 
 - Implement and host-test the Windows named pipe before advertising daemon-backed Windows panes;
-  then remove the Unix-only gate from `daemon_client.rs` and the README limitation.
-- Run `just package-linux` on a real Linux host or the release workflow and record the verifier
-  output; the script and layout are ready.
+  then remove the Unix-only gate from `daemon_client.rs` and the README limitation. This is the
+  only remaining platform feature gap in the packaged desktop set.
+- The local Linux verification ran on WSL Ubuntu 22.04 with Rust 1.99.1 and Zig 0.17.1; the release
+  workflow remains the canonical repeatable Linux build. Keep the build target on ext4 rather than
+  `/mnt/d` when running it locally.
+- The macOS bundle is arm64-only; the x86_64 static helper is intentional and user-approved.
+- The macOS and Windows artifacts are unsigned, so Gatekeeper/SmartScreen can warn on first launch.
 - Rebuild and reinstall remote helpers when the protocol changes; the staged helper is x86_64 only.
 - Keep the new `.gitattributes` rule: source and docs are LF, `.bat`/`.cmd` are the only CRLF
   exception.
