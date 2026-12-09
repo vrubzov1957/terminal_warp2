@@ -50,7 +50,8 @@ ensure_zig() {
   local python=""
   local candidate
   for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
+    if command -v "$candidate" >/dev/null 2>&1 \
+      && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
       python="$candidate"
       break
     fi
@@ -92,7 +93,11 @@ mkdir -p dist/linux-helper
 for target in $TARGETS; do
   arch="${target%%-*}"
   if command -v rustup >/dev/null 2>&1; then
-    rustup target add "$target" >/dev/null 2>&1 || true
+    if [[ -n "$CHANNEL" ]]; then
+      rustup target add --toolchain "$CHANNEL" "$target" >/dev/null 2>&1 || true
+    else
+      rustup target add "$target" >/dev/null 2>&1 || true
+    fi
   fi
   echo "[linux-helper] building $target ($arch)"
   cargo zigbuild --release -p nexus-daemon --target "$target"
