@@ -787,6 +787,14 @@ fn capture_timeline_scroll_anchor(
     list: &ListState,
     model: &TimelineVirtualModel,
 ) -> Option<TimelineScrollAnchor> {
+    tracing::debug!(
+        target: "nexus::scroll",
+        list_items = list.item_count(),
+        following_tail = list.is_following_tail(),
+        top = ?list.logical_scroll_top(),
+        model_items = model.item_count,
+        "capture timeline scroll anchor"
+    );
     // A list that is following the tail has no reading position to preserve: `reset` keeps the
     // Tail follow state and the next layout pins the viewport to the end. This matters on the
     // first frame of a hot reattach, where the list still reports item 0 while the model already
