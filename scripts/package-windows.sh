@@ -166,24 +166,30 @@ Double-click nexus-terminal.exe, or launch it from PowerShell:
 
     .\nexus-terminal.exe
 
-This build currently runs in-process sessions on Windows. The daemon-backed transport needs
-the Windows named-pipe transport, which is not enabled yet (ADR-0048), so the application
-does not hand its panes to nexus-daemon.exe. The daemon and CLI are included so the portable
-layout matches macOS/Linux and so daemon mode can be enabled without repackaging.
+This build runs daemon-backed sessions on Windows. nexus-terminal.exe starts nexus-daemon.exe
+automatically; the daemon owns the PTYs, layout and scrollback, and the window is only a client.
+Closing the window leaves running commands alive, and launching the application again reattaches
+to them. The daemon stops itself 15 seconds after the last client leaves when no pane is still
+running.
+
+The local transport is an AF_UNIX socket in the per-user %TEMP% directory (ADR-0064), not a named
+pipe. That keeps the same nonblocking accept, read/write timeout, handle cloning and shutdown
+semantics as the Unix socket, so the daemon protocol has one implementation instead of two.
 
 Requirements: Windows 11 x64. The documented product baseline is Windows 11 25H2
 (build 26200) or newer; this build was validated on Windows 11 22H2, build 22621, and
 local shells run there too. The terminal backend needs ConPTY, which exists since
-Windows 10 1809, so Classic local shells also work on Windows 10 1809+ even though that
-release is not a supported target. No Visual C++ runtime is required: the release build
-links the static MSVC runtime.
+Windows 10 1809, and the daemon transport needs AF_UNIX, which exists since Windows 10
+1803, so both work there even though that release is not a supported target. No Visual
+C++ runtime is required: the release build links the static MSVC runtime.
 
 Local shells: Nexus launches an installed PowerShell 7 (pwsh.exe), then Windows
-PowerShell 5.1, then cmd.exe, each in a Windows Job Object so closing a tab or the
-application takes the whole process tree with it. PowerShell 7.6 LTS with PSReadLine
-2.4.5 is only needed for the enhanced composer, which this build does not ship yet.
-conpty.dll and OpenConsole.exe are deliberately not bundled: the ConPTY API is resolved
-from the system kernel32.dll only.
+PowerShell 5.1, then cmd.exe, each in a Windows Job Object so closing a pane takes its
+whole process tree with it. Closing the application window only detaches the client; the
+daemon and its live panes keep running. PowerShell 7.6 LTS with PSReadLine 2.4.5 is only
+needed for the enhanced composer, which this build does not ship yet. conpty.dll and
+OpenConsole.exe are deliberately not bundled: the ConPTY API is resolved from the system
+kernel32.dll only.
 
 Where things live
 -----------------
@@ -210,13 +216,19 @@ Layout
 
 CLI
 ---
-`nexus.exe` is included for parity and for commands that do not need the daemon, for example:
+`nexus.exe` is a thin client of the same daemon, so it can drive sessions while the GUI is
+closed and starts the daemon on demand. From a normal cmd or PowerShell window, use the full
+path or add this folder to PATH:
 
-    .\nexus.exe version
-    .\nexus.exe whoami
+    .\nexus.exe status
+    .\nexus.exe ls
+    .\nexus.exe new work
+    .\nexus.exe split
+    .\nexus.exe capture <pane>
+    .\nexus.exe send <pane> "make test"
+    .\nexus.exe server stop
 
-Layout commands need the daemon-backed transport, which is deferred on Windows. From a normal
-PowerShell window, use the full path or add this folder to PATH.
+The daemon adds this folder to the PATH of every pane, so `nexus` works inside a terminal too.
 
 This is an unsigned build, so Windows SmartScreen may warn on first launch.
 TXT
