@@ -604,7 +604,7 @@ class Session:
             ),
             RUST_LOG=(
                 "nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info,"
-                "nexus_client=debug,nexus_daemon=info"
+                "nexus_client=debug,nexus_daemon=info,nexus::scroll=debug"
             ),
         )
         if sys.platform == "win32":
