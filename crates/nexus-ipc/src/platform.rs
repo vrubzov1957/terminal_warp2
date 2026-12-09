@@ -177,6 +177,7 @@ mod windows {
     }
 
     impl LocalListener {
+        #[must_use]
         pub fn endpoint(&self) -> &Path {
             Path::new(&self.endpoint)
         }
