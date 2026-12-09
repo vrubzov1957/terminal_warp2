@@ -361,3 +361,38 @@ Measured on the bench with an isolated data directory:
 The installed daemon (two live panes, no GUI) is alive by design, not by a restart loop: its job
 reports `runs = 1`, `last exit code = (never exited)`, and the idle timer only fires when no pane
 is alive.
+
+### 11.11 Windows GUI acceptance and the two visual restore fixes
+
+The Task Scheduler run closes the window at 20 s, relaunches on the same isolated HOME and
+screenshots both runs. Final evidence (`tmp/win-daemon-156g/manifest.json`):
+
+- `daemon_active=true`, `daemon_pid=23388`, `restored.daemon_pid_reused=true`,
+  `restored.matches_run1=true`;
+- `run1.png` shows `icmp_seq=15`, `restored.png` shows `icmp_seq=58`: the PTY kept running while
+  the window was closed and the relaunch attached to the same daemon;
+- the log names the staged binary
+  `<data>/daemon/bin/0.3.0-<build-hash>/nexus-daemon.exe`; a planted `0.0.0-deadbeef` directory is
+  pruned on the next start while the current one remains;
+- the first Windows attempt exposed `WSAENETDOWN` on a missing AF_UNIX path; the client treated it
+  as a hard I/O error and silently stayed in-process. `platform::connect` now normalizes 10050 to
+  `ConnectionRefused`, with tests for both a missing and a stale socket;
+- the GUI launched by Task Scheduler and the CLI launched over SSH saw `USERNAME` as `User` and
+  `user`, which produced two different endpoints. The account token is now lowercased.
+
+Two restore defects were fixed after looking at the screenshots:
+
+1. **Large empty area below the output.** On the first frame of a hot reattach the timeline list
+   reported item 0 while the model already held the daemon block, so the scroll anchor was
+   captured as "the user is reading the block header" and the view pinned to the top. A list that
+   is following the tail (or is empty) no longer yields an anchor.
+2. **Pane stuck in "Starting shell…".** A reattached pane's snapshot is `Ready +
+   InlinePassthrough` while its command runs. The new client waited for a prompt marker the
+   previous client had already consumed, kept the full composer height and the empty area.
+   `PaneAttachment.reused` now travels into the view, and a reused Ready pane is treated as past
+   bootstrap. `restored.png` is bottom-aligned, fills the pane and shows the running-command
+   composer chrome.
+
+New profiles now default to the dark theme; the selector still offers system/light/dark and an
+existing saved choice is not overwritten. The visual harness enables `nexus::scroll` and
+`nexus::bootstrap` debug targets so a future restore regression is diagnosable from the log.
