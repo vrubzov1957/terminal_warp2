@@ -1611,11 +1611,6 @@ fn current_uid() -> Option<u32> {
     nexus_process::current_uid()
 }
 
-#[cfg(not(unix))]
-fn current_uid() -> Option<u32> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
