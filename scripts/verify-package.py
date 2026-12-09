@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import plistlib
+import re
 import platform
 import struct
 import sys
@@ -35,6 +36,20 @@ MACHO_MAGICS = {
 }
 ELF_X86_64 = 62
 ELF_AARCH64 = 183
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def workspace_version() -> str:
+    text = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(
+        r"^\[workspace\.package\][^\[]*?^version\s*=\s*\"([^\"]+)\"",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        raise SystemExit("Cargo.toml: [workspace.package].version is missing")
+    return match.group(1)
 PE_X86_64 = 0x8664
 PE_ARM64 = 0xAA64
 
@@ -106,8 +121,17 @@ class Verifier:
             )
         if not payload.get("CFBundleIdentifier"):
             self.fail(f"{relative}: CFBundleIdentifier is missing")
-        if not payload.get("CFBundleShortVersionString"):
+        version = payload.get("CFBundleShortVersionString")
+        if not version:
             self.fail(f"{relative}: CFBundleShortVersionString is missing")
+        elif version != workspace_version():
+            self.fail(
+                f"{relative}: CFBundleShortVersionString is {version!r}, "
+                f"expected {workspace_version()!r} from Cargo.toml"
+            )
+        build = payload.get("CFBundleVersion")
+        if not build or not str(build).isdigit():
+            self.fail(f"{relative}: CFBundleVersion must be a build number")
 
     def verify_macos(self) -> None:
         self.file("Contents/MacOS/nexus-terminal", kind="macho", executable=True)

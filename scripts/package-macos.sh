@@ -76,6 +76,8 @@ cp target/release/nexus-daemon "$SERVER_APP/Contents/MacOS/nexus-daemon"
 cp target/release/nexus "$SERVER_APP/Contents/MacOS/nexus"
 cp packaging/macos/NexusServer-Info.plist "$SERVER_APP/Contents/Info.plist"
 cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
+python3 "$ROOT/scripts/stamp-bundle-version.py" \
+  "$SERVER_APP/Contents/Info.plist" "$CONTENTS/Info.plist"
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"

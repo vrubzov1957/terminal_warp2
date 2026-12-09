@@ -263,7 +263,7 @@ const LEGACY_MIN_PROTOCOL: u32 = 1;
 const LEGACY_MAX_PROTOCOL: u32 = 4;
 
 /// Compare dotted numeric versions. A missing component and a trailing zero are equal
-/// (`0.3` == `0.3.0`); a non-numeric suffix is ignored (`1.2.0-beta` == `1.2.0`).
+/// (`1.2` == `1.2.0`); a non-numeric suffix is ignored (`1.2.0-beta` == `1.2.0`).
 fn version_is_older(candidate: &str, reference: &str) -> bool {
     fn parts(value: &str) -> Vec<u64> {
         let mut parts: Vec<u64> = value
@@ -2129,11 +2129,11 @@ mod tests {
 
     #[test]
     fn semver_comparison_ignores_missing_or_trailing_zero_parts() {
-        assert!(version_is_older("0.2.9", "0.3.0"));
-        assert!(version_is_older("0.2", "0.2.1"));
-        assert!(!version_is_older("0.3", "0.3.0"));
-        assert!(!version_is_older("0.3.0", "0.3"));
-        assert!(!version_is_older("not a version", "0.3.0"));
+        assert!(version_is_older("1.2.2", "1.2.3"));
+        assert!(version_is_older("1.2", "1.2.1"));
+        assert!(!version_is_older("1.2.3", "1.2.3"));
+        assert!(!version_is_older("1.2.3", "1.2"));
+        assert!(!version_is_older("not a version", "1.2.3"));
     }
 
     #[test]
@@ -2142,7 +2142,7 @@ mod tests {
             endpoint: "/tmp/x".to_owned(),
             protocol: 3,
             required_protocol: 4,
-            product_version: "0.3.0".to_owned(),
+            product_version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: 1,
             panes: 1,
             alive_panes: 1,
@@ -2155,7 +2155,7 @@ mod tests {
         assert!(!info.is_outdated());
         assert!(info.is_newer());
         info.protocol = 4;
-        info.product_version = "0.2.1".to_owned();
+        info.product_version = "0.0.1".to_owned();
         assert!(info.is_outdated());
     }
 
