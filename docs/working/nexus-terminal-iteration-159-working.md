@@ -1447,23 +1447,25 @@ Done:
 3. Changes committed and pushed as `ee2fbb5`.
 4. The Windows bench and the WSL Ubuntu clone pulled `ee2fbb5`.
 5. WSL at `ee2fbb5`: `check -p nexus-session -p nexus-i18n -p nexus-output-store` passed;
-   `test -p nexus-session --lib` 78 passed; `check -p nexus-ui -p nexus-app` passed in 39.4 s.
-
-6. Windows `.exe` rebuilt from `ee2fbb5` with
+   `test -p nexus-session --lib` 78 passed; `check -p nexus-ui -p nexus-app` passed in 39.4 s;
+   `test -p nexus-ui --lib` 277 passed.
+6. Windows at `ee2fbb5`: `test -p nexus-session --test windows_powershell_integration` 5/5
+   passed.
+7. Windows `.exe` rebuilt from `ee2fbb5` with
    `"C:\Program Files\Git\bin\bash.exe" -lc "… cargo-nexus.sh build -p nexus-app --features
    visual-test-capture"` (1 m 51 s, EXIT=0). Plain `bash` in a remote cmd resolves to WSL and
    produces a Linux ELF at `target/debug/nexus-terminal`; that pitfall is documented above.
-7. Windows hosts screen at `ee2fbb5`: `/tmp/nexus-win-hosts159/hosts.png` shows “Filter hosts”,
+8. Windows hosts screen at `ee2fbb5`: `/tmp/nexus-win-hosts159/hosts.png` shows “Filter hosts”,
    the mono 10.5 pt inventory, the visible `import.svg` + `imported` badge and the bordered
    accent-text “New host”; `editor.png` shows the compact 372 pt drawer with the
    `imported-ssh-config` folder.
-8. Windows five-run separator matrix at `ee2fbb5`: all five runs captured `result.png`; the
+9. Windows five-run separator matrix at `ee2fbb5`: all five runs captured `result.png`; the
    montage `/tmp/nexus-win-sep159/montage.png` shows clean separators and no duplicated
    `PS C:\…>` row.
-9. Windows scroll-to-current-block: after scrolling up, the button is visible at
+10. Windows scroll-to-current-block: after scrolling up, the button is visible at
    `(920,525)` (`/tmp/nexus-win-scroll159/montage.png`); the click jump was verified earlier at
    `113202b`, this round only re-confirmed the button is rendered in the scrolled state.
-10. macOS release package: `scripts/package-macos.sh` finished with 15 checks; the bundle was
+11. macOS release package: `scripts/package-macos.sh` finished with 15 checks; the bundle was
     installed to `/Applications/Nexus Terminal.app`, `codesign --verify --deep --strict` passed
     and the app launches. The notification click was already confirmed manually.
 

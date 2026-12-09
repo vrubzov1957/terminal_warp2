@@ -157,14 +157,15 @@ Lua layer is planned in the 160 worklog and has no ADR until it is implemented.
 
 | Command | Result |
 |---|---|
-| `windows_powershell_integration` | 5/5 passed, including one-line ×5 and five-line |
+| `windows_powershell_integration` at `ee2fbb5` | 5/5 passed, including one-line ×5 and five-line |
+| `.exe` build at `ee2fbb5` via Git Bash | finished in 1 m 51 s, EXIT=0 |
 | Full workspace `clippy --all-targets -- -D warnings` at `ce07c2c` | passed |
 | `fmt --all -- --check` | passed |
-| Five GUI runs (`echo one`, `echo two`, two-line `Write-Output`, five-row loop, `Get-ChildItem`) | clean separators, no duplicate `PS C:\…>` row |
-| Scroll-to-current-block after scrolling up | line 36 → 120 |
-| Floating-pane restore across relaunch | card restored with `R` badge |
+| Five GUI runs at `ee2fbb5` (`echo one`, `echo two`, two-line `Write-Output`, five-row loop, `Get-ChildItem`) | clean separators, no duplicate `PS C:\…>` row |
+| Scroll-to-current-block after scrolling up | button rendered at `ee2fbb5`; click jump verified at `113202b` (line 36 → 120) |
+| Floating-pane restore across relaunch | card restored with `R` badge (verified at `113202b`) |
 | Tab activity dots | blue running, green success-unread, red failure-unread, none on the active tab |
-| Hosts screen after the typography change | mono 10.5 pt, imported badge, bordered “New host” |
+| Hosts screen at `ee2fbb5` | mono 10.5 pt, visible imported badge, bordered “New host”, compact drawer |
 | `--daemon` client/server probe | expected fallback: `daemon_active=false`, relaunch starts a new shell (156G) |
 
 ### WSL Linux
@@ -176,6 +177,7 @@ Same commit (`ee2fbb5`), Ubuntu WSL2, shallow clone on ext4, Rust 1.99.1:
 | `check -p nexus-session -p nexus-i18n -p nexus-output-store` | passed |
 | `test -p nexus-session --lib` | 78 passed, 0 failed |
 | `check -p nexus-ui -p nexus-app` | passed (39.4 s) |
+| `test -p nexus-ui --lib` | 277 passed (one macOS-only test is not compiled) |
 
 ## Not done and limitations
 
@@ -216,11 +218,11 @@ exit codes and Ctrl+C were confirmed on a local Ubuntu container and on a real L
 contract test. The icon generator now produces thirteen candidates and a new review sheet; the mascots are
 smooth and use a top-opaque/bottom-translucent glyph gradient.
 
-macOS after the follow-up: fmt, clippy and i18n audits pass; `nexus-ui` 277 tests and `nexus-ssh`
-tests pass; the icon check reports 53 files. On Windows at `ce07c2c`, full workspace clippy
-`--all-targets -- -D warnings` passed and the five ConPTY integration tests passed 5/5, including
-the one-line matrix that guards the duplicated prompt row. The only remaining GUI checks need an
-interactive Windows session; SSH lands in session 0.
+macOS after that follow-up: fmt, clippy and i18n audits pass; `nexus-ui` had 277 tests and
+`nexus-ssh` tests pass; the icon check reported 53 files. On Windows at `ce07c2c`, full workspace
+clippy `--all-targets -- -D warnings` passed and the five ConPTY integration tests passed 5/5,
+including the one-line matrix that guards the duplicated prompt row. The numbers below supersede
+these checkpoint values.
 
 ## Final verification round
 
@@ -246,7 +248,8 @@ After the hosts/autocomplete changes were committed at `ee2fbb5`:
   when scrolled up; its click jump was verified earlier at `113202b`. Floating-pane restore and
   tab activity dots were also verified earlier and are unaffected by this round.
 - WSL Ubuntu at `ee2fbb5`: `check -p nexus-session -p nexus-i18n -p nexus-output-store` passed;
-  `test -p nexus-session --lib` 78 passed; `check -p nexus-ui -p nexus-app` passed.
+  `test -p nexus-session --lib` 78 passed; `check -p nexus-ui -p nexus-app` passed;
+  `test -p nexus-ui --lib` 277 passed.
 - Windows client/server: `--daemon` still records the InProc fallback (`daemon_active=false`); a
   relaunch starts a new shell. This is the 156G scope, not a 159 regression.
 - macOS package: `scripts/package-macos.sh` built `dist/Nexus Terminal.app` and the archive with
