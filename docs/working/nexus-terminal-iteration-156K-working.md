@@ -124,3 +124,22 @@ To be filled with the exact commands and outputs.
    login. Document this trade-off.
 3. The historical validators need a policy: update, retire, or keep in an archive directory. The
    decision belongs in the 156K report and an ADR if it changes the gate.
+
+## 8. Windows SSH pipe hang (found during the first remote run)
+
+The first Windows-to-Linux attempts looked like a hang. A step-by-step trace narrowed it down:
+
+1. `ssh wsl-nexus "echo ok"` from a normal command line works.
+2. The same command in a batch file with `< nul > file 2> file` works.
+3. The same command piped to `findstr` hangs after printing the endpoint.
+4. `nexus.exe -S ssh://wsl-nexus status` stops after `endpoint parsed`, before it knows the
+   remote socket.
+
+Windows OpenSSH leaves the stdout pipe open after the remote command exits when the client is
+spawned from a non-interactive session, so `Command::output()` waits for EOF that never arrives.
+The upload had the same symptom at 100 KiB. The fix is `capture_command`: stdout/stderr go to temp
+files, the child is polled with a deadline, and the files are read only after it exits. Endpoint
+discovery, helper upload, the systemd unit writer and generic remote commands all use it.
+
+This is a Windows client workaround, not a protocol change. On macOS/Linux the same helper is used
+for deterministic timeouts.
