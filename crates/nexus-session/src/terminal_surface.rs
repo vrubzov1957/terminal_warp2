@@ -1604,31 +1604,38 @@ fn frame_for_block_locked(
     // prompt signal left is that the row under the cursor is the shell's own prompt row.
     let clamps_prompt_row = prompt_under_cursor
         || prompt_cells.is_some_and(|cells| state.term.grid().cursor.point.column.0 == cells);
+    let cursor_absolute =
+        scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
     let anchor = match anchor {
         Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
             let mut anchor = anchor;
-            if let Some(prompt_absolute) = anchor.prompt_absolute_line {
-                // The trusted A boundary is exact: the row it names is the next prompt, never
-                // output. Clamp unconditionally, including below the extent floor; an
-                // empty-output one-line command (`true`, a silent builtin) anchors C and A on
-                // the same row, and the block must freeze with no body rather than keep the
-                // prompt row because the floor was not reached. The floor still protects
-                // unterminated output when no trusted A exists, which is the fallback branch.
-                let clamped_max = prompt_absolute.saturating_sub(1);
-                anchor.max_absolute_line = anchor.max_absolute_line.min(clamped_max);
-            } else if clamps_prompt_row {
-                let cursor_absolute =
-                    scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
-                let clamped_max = cursor_absolute.saturating_sub(1);
-                if clamped_max >= anchor.min_absolute_line {
-                    anchor.max_absolute_line = anchor.max_absolute_line.min(clamped_max);
-                }
+            // `prompt_under_cursor` is the deferred-completion settle path. Windows ConPTY
+            // delivers the markers before the output rows, so the A row recorded earlier is
+            // stale; by settle time the row under the cursor is the prompt the shell drew after
+            // the rows landed, and it must win over the stored anchor. Without this override the
+            // unconditional clamp below would drop the whole output body. Otherwise the trusted
+            // A row is exact, and the cell-count fallback names the cursor row.
+            let prompt_absolute = if prompt_under_cursor {
+                Some(cursor_absolute)
+            } else {
+                anchor
+                    .prompt_absolute_line
+                    .or_else(|| clamps_prompt_row.then_some(cursor_absolute))
+            };
+            if let Some(prompt_absolute) = prompt_absolute {
+                anchor.prompt_absolute_line = Some(prompt_absolute);
+                // Clamp unconditionally, including below the extent floor: an empty-output
+                // one-line command (`true`, a silent builtin) anchors C and A on the same row,
+                // and the block must freeze with no body rather than keep the prompt row because
+                // the floor was not reached. The floor still protects unterminated output only
+                // when there is no prompt signal at all.
+                anchor.max_absolute_line = anchor
+                    .max_absolute_line
+                    .min(prompt_absolute.saturating_sub(1));
             }
             Some(anchor)
         }
         Some(anchor) if clamps_prompt_row => {
-            let cursor_absolute =
-                scroll_total.saturating_add(i64::from(state.term.grid().cursor.point.line.0));
             let clamped_max = cursor_absolute.saturating_sub(1);
             let mut anchor = anchor;
             if clamped_max >= anchor.min_absolute_line {
@@ -2863,6 +2870,44 @@ mod tests {
                 "{engine:?} leaked the prompt row: {plain:?}"
             );
         }
+    }
+
+    #[test]
+    fn deferred_settle_prefers_the_prompt_under_the_cursor_over_a_stale_anchor() {
+        // Windows ConPTY delivers the OSC 133 markers ahead of the screen rows: the trusted A is
+        // recorded while the cursor is still on the command echo row, so its absolute row is
+        // stale by the time the output arrives. The deferred settle path passes
+        // `prompt_under_cursor = true`; the current cursor row (the freshly drawn prompt) must win
+        // or the unconditional clamp freezes an empty body.
+        let surface = AlacrittySurface::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.advance(b"$ ");
+        let _ = surface.begin_block(block);
+        surface.advance(b"cmd\r\n");
+        // Trusted C confirms the output boundary at the echo row.
+        let _ = surface.confirm_active_block_output_boundary_at_cursor();
+        // Stale trusted A: still on the echo row because the rows have not arrived yet.
+        surface.note_prompt_row_at_cursor();
+        // Now the marker-preceded rows land, then the shell draws its prompt under the cursor.
+        surface.advance(b"line1\r\nline2\r\n$ ");
+        let frame = surface.frame_for_completed_block(100, Some(2), true);
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plain,
+            vec!["line1".to_owned(), "line2".to_owned()],
+            "the settle path must keep the rows that arrived after the markers"
+        );
     }
 
     #[test]

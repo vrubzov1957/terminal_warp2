@@ -20429,11 +20429,26 @@ impl PaneView {
         // something to show. It must stay mounted: `Esc`, arrows and `Enter` are bound here.
         let minimal = picker_is_composer_inverted(overlay.picker.kind);
         let empty_minimal = minimal && overlay.picker.ranked.is_empty();
+        // Tab completion shares the compact single-line geometry of the composer-attached
+        // selectors (Cmd+T quick open, command history): one row per candidate, no header,
+        // footer or two-sided badges. It keeps its own filter input because the completion
+        // candidate text is not the shell draft, so the composer cannot serve as the query.
+        let compact = minimal || overlay.picker.kind == OverlayKind::Completion;
+        // The selectors above the composer (Tab completion, Cmd+T quick open, Cmd+R history)
+        // read as part of the input surface: same terminal mono family and the same text size
+        // as the composer line. Non-compact managers (commands, skills, files) keep the UI size.
+        let terminal_font_size = self.config.effective_terminal_font_size();
+        let row_text_size = if compact { terminal_font_size } else { 11.5 };
+        let row_secondary_text_size = if compact {
+            (terminal_font_size - 1.5).max(9.0)
+        } else {
+            10.0
+        };
         // Rows have kind-specific heights. The materialized window and the rendered viewport
         // must use the same geometry; a second, smaller max-height clips the tail while keyboard
         // navigation still advances into it.
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
-        let (visible_row_limit, row_height) = if minimal {
+        let (visible_row_limit, row_height) = if compact {
             (configured_row_limit.clamp(1, 8), 28.0)
         } else {
             match overlay.picker.kind {
@@ -20459,7 +20474,11 @@ impl PaneView {
             // above it. Completion/files keep their standalone top-down picker geometry.
             rows.reverse();
         }
-        let viewport_height = row_height * rows.len().max(1) as f32;
+        let viewport_height = if rows.is_empty() {
+            0.0
+        } else {
+            row_height * rows.len() as f32
+        };
         let selected = overlay.picker.selected_id.clone();
         // Position remains a relevance/rank index even when history rows are visually
         // inverted. The best/newest result is therefore still reported as `1 / total`.
@@ -20515,11 +20534,11 @@ impl PaneView {
         div()
             .id("native-picker-overlay")
             .absolute()
-            .when(minimal, |this| this.left(px(0.0)).right(px(0.0)))
-            .when(!minimal, |this| this.left(px(12.0)).right(px(12.0)))
+            .when(compact, |this| this.left(px(0.0)).right(px(0.0)))
+            .when(!compact, |this| this.left(px(12.0)).right(px(12.0)))
             .bottom(px(self.composer_overlay_bottom(window, cx)))
-            .when(minimal && !empty_minimal, gpui::Styled::shadow_md)
-            .when(!minimal, |this| this.max_h(px(360.0)))
+            .when(compact && !empty_minimal, gpui::Styled::shadow_md)
+            .when(!compact, |this| this.max_h(px(360.0)))
             .when(empty_minimal, |this| this.h(px(0.0)).overflow_hidden())
             .key_context(if overlay.picker.kind == OverlayKind::WorkspaceSearch {
                 "NexusWorkspaceSearchOverlay NexusOverlay"
@@ -20556,15 +20575,15 @@ impl PaneView {
             .when(!empty_minimal, |this| {
                 this.border_1()
                     .border_color(Palette::border())
-                    .bg(if minimal {
+                    .bg(if compact {
                         Palette::background()
                     } else {
                         Palette::surface_raised()
                     })
-                    .when(minimal, gpui::Styled::p_1)
-                    .when(!minimal, gpui::Styled::p_2)
+                    .when(compact, gpui::Styled::p_1)
+                    .when(!compact, gpui::Styled::p_2)
             })
-            .when(!minimal, |this| {
+            .when(!compact, |this| {
                 this.child(
                     div()
                         .flex()
@@ -20616,23 +20635,36 @@ impl PaneView {
                         | OverlayKind::Skills
                 ),
                 |this| {
-                    this.child(
-                        div()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::background())
-                            .px_2()
-                            .py_1()
-                            .child(Input::new(&self.overlay_query).appearance(false)),
-                    )
+                    if compact {
+                        this.child(
+                            div().px_1().pb_1().child(
+                                Input::new(&self.overlay_query)
+                                    .appearance(false)
+                                    .font_family(font_family.clone())
+                                    .h(px(22.0))
+                                    .text_size(px(terminal_font_size)),
+                            ),
+                        )
+                    } else {
+                        this.child(
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .bg(Palette::background())
+                                .px_2()
+                                .py_1()
+                                .child(Input::new(&self.overlay_query).appearance(false)),
+                        )
+                    }
                 },
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .mt_2()
+                    .when(compact, |this| this.mt_1())
+                    .when(!compact, |this| this.mt_2())
                     .h(px(viewport_height))
                     .id("overlay-scroll")
                     .overflow_hidden()
@@ -20674,14 +20706,23 @@ impl PaneView {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .rounded_md()
-                            .when(minimal, |this| this.px_2().py_0())
-                            .when(!minimal, |this| this.px_3().py_1())
+                            .when(compact, |this| this.px_2().py_0())
+                            .when(!compact, |this| this.px_3().py_1())
                             .bg(if is_selected {
                                 Palette::accent_soft()
-                            } else if minimal {
+                            } else if compact {
                                 Palette::background()
                             } else {
                                 Palette::surface_raised()
+                            })
+                            .when(!is_selected, |this| {
+                                this.cursor_pointer().hover(|this| {
+                                    this.bg(if compact {
+                                        Palette::surface_raised()
+                                    } else {
+                                        Palette::surface_muted()
+                                    })
+                                })
                             })
                             .child(
                                 div()
@@ -20693,7 +20734,7 @@ impl PaneView {
                                     .child(
                                         div()
                                             .font_family(font_family.clone())
-                                            .text_size(px(11.5))
+                                            .text_size(px(row_text_size))
                                             .text_color(Palette::foreground())
                                             .when_some(
                                                 workspace_search_presentation.clone(),
@@ -20702,7 +20743,7 @@ impl PaneView {
                                                         presentation.primary,
                                                         presentation.primary_match_ranges,
                                                         font_family.clone(),
-                                                        11.5,
+                                                        row_text_size,
                                                         Palette::foreground().into(),
                                                     ))
                                                 },
@@ -20726,19 +20767,19 @@ impl PaneView {
                                                 presentation.secondary,
                                                 presentation.secondary_match_ranges,
                                                 font_family.clone(),
-                                                10.0,
+                                                row_secondary_text_size,
                                                 Palette::muted().into(),
                                             ))
                                         },
                                     )
                                     .when(
-                                        !minimal
+                                        !compact
                                             && workspace_search_presentation.is_none()
                                             && !row.item.secondary.is_empty(),
                                         |this| {
                                             this.child(
                                                 div()
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(row_secondary_text_size))
                                                     .text_color(Palette::muted())
                                                     .child(row.item.secondary.clone()),
                                             )
@@ -20797,7 +20838,7 @@ impl PaneView {
                                             gpui::ParentElement::child,
                                         )
                                     })
-                                    .when(!minimal, |this| {
+                                    .when(!compact, |this| {
                                         this.when_some(workspace_search_variant_label, |this, label| {
                                             this.child(
                                                 div()
@@ -20846,7 +20887,7 @@ impl PaneView {
                             }))
                     })),
             )
-            .when(!minimal, |this| {
+            .when(!compact, |this| {
                 this.child(
                     div()
                         .px_2()

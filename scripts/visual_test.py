@@ -475,6 +475,7 @@ class Session:
     actions: list[str] = field(default_factory=list)
     inputs: list[str] = field(default_factory=list)
     resize_spec: str | None = None
+    input_startup_ms: int = 2500
     input_delay_ms: int = 700
     command_startup_ms: int = 2500
     command_delay_ms: int = 1500
@@ -540,7 +541,7 @@ class Session:
             NEXUS_VISUAL_TEST_ACTION_STARTUP_MS=str(self.action_startup_ms),
             NEXUS_VISUAL_TEST_ACTION_DELAY_MS=str(self.action_delay_ms),
             NEXUS_VISUAL_TEST_INPUT="\n".join(self.inputs),
-            NEXUS_VISUAL_TEST_INPUT_STARTUP_MS="2500",
+            NEXUS_VISUAL_TEST_INPUT_STARTUP_MS=str(self.input_startup_ms),
             NEXUS_VISUAL_TEST_INPUT_DELAY_MS=str(self.input_delay_ms),
             **({"NEXUS_VISUAL_TEST_RESIZE": self.resize_spec} if self.resize_spec else {}),
             **(
@@ -984,6 +985,12 @@ def main() -> int:
         help="delay between synthetic input items",
     )
     parser.add_argument(
+        "--input-startup-ms",
+        type=int,
+        default=2500,
+        help="delay before the first synthetic input item (raise it when the shell boots slowly)",
+    )
+    parser.add_argument(
         "--seed-ssh",
         nargs="?",
         const="~/.ssh",
@@ -1235,6 +1242,7 @@ def main() -> int:
         actions=list(args.action),
         inputs=list(args.input),
         resize_spec=resize_spec,
+        input_startup_ms=max(0, args.input_startup_ms),
         input_delay_ms=max(50, args.input_delay_ms),
         command_startup_ms=max(0, args.command_startup_ms),
         command_delay_ms=max(50, args.command_delay_ms),

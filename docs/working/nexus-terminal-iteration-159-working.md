@@ -71,6 +71,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | E24 | Right-click on a block opens the menu next to the pointer, clamped to the visible window | In a two-pane split, right-clicking the right pane opens the menu at the pointer (±8 px), fully inside the window; screenshot | done (code; split screenshot pending) | `render_block_menu_overlay` (~17991) uses window-relative `MouseDownEvent` coordinates inside a pane-relative absolute overlay and clamps to the window viewport |
 | E25 | Faint hover highlight on output blocks, only if it is cheap | Hovering a block raises its fill by a barely visible step; frame-time budget is unchanged (measure before/after) | done (code; frame budget pending) | `render_block` has no `.hover` background; pointer tracking already exists |
 | E26 | Clicking a macOS notification opens the terminal and the finished tab, not Script Editor | A notification click activates Nexus, brings the window forward, selects the tab/pane; works with the window closed/minimized; permission-denied falls back to the in-app toast | done (code; bundled-app click test pending) | `desktop_notifications.rs` uses `/usr/bin/osascript display notification` (~83–98), which macOS attributes to Script Editor |
+| E27 | Tab-completion selector is the old loaded two-sided card, unlike Cmd+T quick open | The selector above the composer is compact and single-line: no header/footer/two-sided badges, one row per candidate, terminal mono family and the same text size as the composer; Cmd+T/Cmd+R stay identical | done (code + screenshots `nexus-visual-tab-after3`, `nexus-visual-quickopen-after2`) | Added from the 2026-12-09 review; it was not in the original batch. `render_overlay` used the non-minimal layout for `OverlayKind::Completion` |
+| E28 | No pointer hover on selector rows above the composer | Hovering a non-selected row raises its surface in Tab completion, Cmd+T quick open and Cmd+R history; the hovered row is distinct from the accent-selected row | done (code; pointer screenshot is subtle) | `render_overlay` rows only had `on_click`; no `.hover` background |
 
 ## 3. Initial repository state
 
@@ -1083,3 +1085,54 @@ Clippy also fixed two pre-existing `nexus-i18n` lints: a redundant `as u8` cast 
 4. Full workspace tests, `scripts/static-validate.py`, `python3 scripts/i18n_catalog.py --check
    --report`, visual harness screenshots for E2/E3/E5/E6/E9/E12/E21/E23/E24/E25.
 5. Report, CHANGELOG, roadmap; commit only after review.
+
+## 17. Implementation log (checkpoint 4, 2026-12-09)
+
+> Read this after a context loss. Sections 14–16 remain accurate for their own checkpoints; this
+> section records the review fixes made after checkpoint 3.
+
+### 17.1 Windows regression found by the real ConPTY run
+
+The first Windows run showed that the unconditional trusted-A clamp from checkpoint 3 was too
+aggressive on ConPTY: the two output tests
+(`windows_powershell_block_carries_the_command_output` and the new one-line test) timed out with
+`blocks=1` because the frozen body was empty. ConPTY delivers the OSC 133 markers *before* the
+output rows, so the A row recorded in `prompt_absolute_line` is stale by settle time.
+
+Fix: `frame_for_completed_block` now treats `prompt_under_cursor = true` (the deferred settle path)
+as authoritative and replaces the stored A row with the current cursor row before clamping. A
+stale trusted anchor no longer wins over the prompt the shell actually drew under the cursor.
+Added `deferred_settle_prefers_the_prompt_under_the_cursor_over_a_stale_anchor` in
+`terminal_surface.rs`; the macOS `nexus-session` suite is green (77 tests).
+
+Also fixed the Windows-only clippy gate: `nexus-output-store`'s non-Unix `secure_directory` /
+`secure_file` keep the Unix signature and now carry
+`#[allow(clippy::unnecessary_wraps)]`. This was pre-existing, not a 159 regression.
+
+### 17.2 E27/E28: compact composer selectors and hover
+
+`render_overlay` gained a `compact` mode that covers `History`, `WorkspaceSearch` and
+`Completion`:
+
+- one 28 px row per candidate, no header, no footer, no two-sided badge column;
+- `Palette::background()` card with one border and the same `shadow_md` as quick open;
+- terminal mono family (`resolved_font_family`) and the composer's
+  `effective_terminal_font_size()` for both the primary row and the filter placeholder;
+- the filter input is borderless and uses the same mono size (completion needs its own query
+  because the candidate text is not the shell draft);
+- non-selected rows get `.hover(surface_raised)` with `cursor_pointer`, shared by Tab completion,
+  Cmd+T quick open and Cmd+R history; the accent-selected row keeps `accent_soft`.
+
+`scripts/visual_test.py` also gained `--input-startup-ms`, because the visual harness sent input at
+2.5 s while the isolated zsh prompt was ready only around 11 s; without it the scripted Tab never
+reached the composer.
+
+Evidence: `/tmp/nexus-visual-tab-before` (old loaded card), `/tmp/nexus-visual-tab-after3`
+(compact mono selector), `/tmp/nexus-visual-quickopen-after2` (quick open unchanged).
+
+### 17.3 Remaining after checkpoint 4
+
+1. Re-run the Windows integration suite and clippy after the two fixes above.
+2. Ghostty run of the one-line matrix on a host with `libghostty-vt`.
+3. Full workspace gates and the remaining visual screenshots listed in 16.4.
+4. Report, CHANGELOG, roadmap.

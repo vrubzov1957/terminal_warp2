@@ -533,11 +533,16 @@ impl GhosttySurface {
             return state.frame_from_lines(lines, 0, false, revision, block_id, damage);
         };
         let mut anchor = anchor;
-        if anchor.prompt_absolute_line.is_none()
-            && (prompt_under_cursor
-                || prompt_cells.is_some_and(|cells| {
-                    usize::from(state.vt.cursor().unwrap_or_default().column) == cells
-                }))
+        if prompt_under_cursor {
+            // Deferred-completion settle path (ConPTY): the stored A row predates the output
+            // rows, so the row under the cursor is the prompt drawn after them. It must win
+            // over the stale anchor, otherwise the unconditional clamp drops the whole body.
+            anchor.prompt_absolute_line =
+                Some(state.trimmed_total.saturating_add(state.cursor_screen_y()));
+        } else if anchor.prompt_absolute_line.is_none()
+            && prompt_cells.is_some_and(|cells| {
+                usize::from(state.vt.cursor().unwrap_or_default().column) == cells
+            })
         {
             // Fallback for classic/third-party integrations with no trusted A in this batch.
             // The row under the cursor holds the next prompt, so stop one row above it.
