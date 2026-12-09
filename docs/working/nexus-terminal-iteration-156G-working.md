@@ -327,3 +327,13 @@ contract, while a named-pipe crate such as `interprocess` exposes split halves b
 timeouts. AF_UNIX is an official Windows 10 1803+ feature, the socket lives in the account's
 private `%TEMP%`, and the daemon already has no peer-uid check on Windows. The observable behavior
 (close window, command continues, reopen attaches) is identical to the Rex model.
+
+### 11.9 Acceptance harness notes
+
+- `--close-window-after-ms` only proves the real lifecycle path if the harness waits for the GUI to
+  quit itself; `Session.stop` now does that instead of terminating the process early.
+- The Windows bench needs several gigabytes free on the build drive. `link.exe` reports
+  `LNK1318: Unexpected PDB error; FILE_SYSTEM` when the `.pdb` cannot be written; that is a full
+  disk, not a source defect.
+- `tmp/win-daemon-156g.bat` closes the window at 20 s, relaunches on the same isolated HOME and
+  keeps the counter visible, so `restored.png` must show a higher `icmp_seq=` than `run1.png`.
