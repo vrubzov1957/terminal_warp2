@@ -330,9 +330,11 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
     let tunnel = Arc::new(SshTunnel::open(endpoint)?);
     let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
     let last = loop {
+        tunnel_debug("connecting to the local forward");
         let stream = match tunnel.connect_local() {
             Ok(stream) => stream,
             Err(error) => {
+                tunnel_debug(format!("local connect failed: {error}"));
                 if Instant::now() >= deadline {
                     break DaemonError::Unavailable(error.to_string());
                 }
@@ -340,8 +342,12 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
                 continue;
             }
         };
+        tunnel_debug("local stream connected; starting handshake");
         match DaemonClient::from_stream(stream, client_name, Some(Arc::clone(&tunnel))) {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                tunnel_debug("handshake complete");
+                return Ok(client);
+            }
             Err(error @ DaemonError::Incompatible { .. }) => return Err(error),
             Err(DaemonError::Protocol(message)) => {
                 return Err(DaemonError::Unavailable(format!(
@@ -350,6 +356,7 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
                 )));
             }
             Err(error) => {
+                tunnel_debug(format!("handshake failed: {error}"));
                 if Instant::now() >= deadline {
                     break error;
                 }
@@ -382,6 +389,12 @@ fn looks_like_bare_ssh(value: &str) -> bool {
     value.contains('@') && !value.contains('/') && !value.contains(char::is_whitespace)
 }
 
+fn tunnel_debug(message: impl std::fmt::Display) {
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        eprintln!("[nexus-tunnel] {message}");
+    }
+}
+
 pub(crate) struct SshTunnel {
     /// Local path (Unix) or `127.0.0.1:port` (Windows TCP forward).
     local_address: String,
@@ -405,11 +418,14 @@ impl std::fmt::Debug for SshTunnel {
 impl SshTunnel {
     fn open(endpoint: &str) -> Result<Self, RemoteError> {
         let ssh = SshEndpoint::parse(endpoint)?;
+        tunnel_debug(format!("endpoint parsed: {endpoint}"));
         let remote_socket = remote_daemon_endpoint(&ssh)?;
+        tunnel_debug(format!("remote socket: {remote_socket}"));
         if remote_socket.is_empty() {
             return Err(RemoteError::HelperMissing(ssh.destination.clone()));
         }
         let (local_address, local_is_tcp) = local_forward_target(endpoint)?;
+        tunnel_debug(format!("local target: {local_address} tcp={local_is_tcp}"));
         // A stale socket from a crashed process would make `-L` fail when bind is attempted.
         if !local_is_tcp {
             let _ = fs::remove_file(&local_address);
@@ -463,10 +479,12 @@ impl SshTunnel {
             destination = %ssh.destination,
             "starting ssh tunnel"
         );
+        tunnel_debug(format!("spawning ssh: {command:?}"));
         let child = command.spawn().map_err(|error| RemoteError::Ssh {
             target: ssh.destination.clone(),
             detail: error.to_string(),
         })?;
+        tunnel_debug(format!("ssh spawned pid={}", child.id()));
         let tunnel = Self {
             local_address: local_address.clone(),
             local_is_tcp,
@@ -478,9 +496,11 @@ impl SshTunnel {
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
         while Instant::now() < deadline {
             if tunnel.connect_local().is_ok() {
+                tunnel_debug("local forward is accepting");
                 return Ok(tunnel);
             }
             if tunnel.child_exited() {
+                tunnel_debug("ssh child exited before the forward was ready");
                 let detail = tunnel.take_exit_detail();
                 tunnel.remove_local_endpoint();
                 return Err(RemoteError::Ssh {
