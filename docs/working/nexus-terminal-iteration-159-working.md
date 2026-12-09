@@ -1,0 +1,676 @@
+# Working document: iteration 159 — interface polish, localization and interaction parity
+
+> **Document status: PLANNED — no product code in this revision.**
+> Started: 2026-12-09 · Last updated: 2026-12-09
+> Roadmap: `docs/working/nexus-terminal-roadmap-152-158.md` (the roadmap now covers 152–159; the
+> file name is historical).
+> Predecessors: 152/153 (tabs, focus, Ghostty), 154 (Rex settings and themes), 156C (daemon-owned
+> layout), 156D (client-resolved colors), 157 (remote), 158 (cleanup and the Settings window host).
+> This document contains the reconnaissance, the architecture sketch and the stage plan. It does
+> not implement any of the items.
+
+## 1. Decision: a separate iteration 159, not an extension of 158
+
+The batch is not cleanup. It is a UI/UX correctness and parity iteration with one framework-sized
+piece (localization), one feature-sized piece (floating panes), one preference-sized piece
+(editable shortcuts) and a group of terminal block defects. Adding it to 158 would break 158's own
+rule (“do not pull new product ideas into 158”) and would hide a two-iteration body of work under
+“cleanup”.
+
+The numbering is **not** swapped:
+
+- 158 keeps its number, scope and 158-A. Historical reports and ADR-0047 already reference 158 and
+  158-A; renaming them would make those documents lie.
+- 159 is a new, separate iteration for this batch.
+- Iteration numbers are definition order, not execution order. The recommended execution order is
+  **159 first**, because 158 closes performance budgets and “cleanup” measurements; measuring them
+  before the UI churn would waste the pass. The one overlap is the Settings window:
+  - 158-A extracts `SettingsView` and opens the real OS window.
+  - 159 adds the Shortcuts page, typography scale and Language picker.
+  - To avoid a double refactor, 159 builds the settings pages behind the same module boundary
+    (`crates/nexus-ui/src/settings_view.rs`) that 158-A will adopt. If 158-A ships first, 159 adds
+    pages to the extracted view; if 159 ships first, 158-A is a mechanical move of the pages. Either
+    order is valid; the pages are written once.
+  - 158's remaining cleanup/perf work (contrast helpers, fullscreen harness, A2 conditional) runs
+    after 159.
+
+If 159 exceeds its budget, split it into **159-1** (chrome, blocks, menus, composer, correctness)
+and **159-2** (floating panes, git badge, shortcuts, localization, notifications) following the
+156C precedent. Do not create an unnumbered “later”.
+
+## 2. Task
+
+States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` ·
+`not done (reason: …)`.
+
+| # | Ask (from the request) | Acceptance criterion (verifiable) | State | Recon / code evidence |
+|---|---|---|---|---|
+| E1 | Tab signal: green dot for a background completion is good; red for a finished non-zero exit; blue for a running command; the signal must sit in the left part of the tab | A scripted background `sleep` shows a blue indicator while running and a green dot on success; a background `false` shows red; the active tab shows no completion dot; the state is unit-tested and captured in the visual harness | not started | `render_top_bar` left slot: `workspace.rs` ~12700–12820; `BackgroundCompletionAttention` (`pane.rs` ~3230) already models `Running`/`Unread{failed}`, but the tab renders only `failed()`; `pane.has_running_job`, `pane.last_exit_failed`, `pane.recent_exit_failed` |
+| E2 | Shortcut settings like Rex (reference `tmp/rex_settings/6.png`): grouped rows, “Record Shortcut”, search | Settings → Keyboard shortcuts lists grouped actions with the effective chord, records a new chord, rejects conflicts, persists to config, resets one/all, and the binding works without restart | not started | Static list only: `workspace.rs` `SettingsSection::KeyboardShortcuts` ~17808; bindings are compile-time `KeyBinding` in `actions.rs`; GPUI exposes `clear_key_bindings` + `bind_keys` (verified in `gpui-pre 0.3.9`) |
+| E3 | Text sizes like Rex (reference `tmp/rex2.png`): tooltips smaller, tab labels a little larger, settings text closer to Rex | One `TextScale` token set drives tabs, tooltips, pane header, settings; screenshots at 4 pane widths and 2 zooms show no clipping; tab title and tooltip sizes match the agreed values | not started | Tab title `text_size(px(11.0 * zoom))`; tooltips use gpui-component `.text_sm()`; `AppearanceConfig.ui_font_size` is overridden by literals in most chrome |
+| E4 | Localization mechanism like the InkVault project: English first, Russian next, a developer-generated translation file, a translator round trip, and a setting that localizes everything when a catalog exists | `tr("…")` falls back to English with no catalog; `ru.json` changes the migrated surfaces; `scripts/i18n_task.py --export/--import` round-trips; `scripts/i18n_catalog.py --check` passes; Settings shows a Language row only when a catalog is non-empty; switching applies live | not started | External reference: InkVault `crates/app/src/i18n/mod.rs`, `assets/locales/ru.json`, `scripts/i18n_catalog.py`, `scripts/i18n_task.py`; Nexus has no localization layer |
+| E5 | Placeholder text in the input panel | An empty, ready composer shows a faint hint; it disappears on the first character, never overlaps the completion ghost, and does not shift layout | not started | Only “Type while shell starts” exists: `pane.rs` ~19310; no idle placeholder |
+| E6 | Composer caret: block/console-cube option; Rex-like blue; theme color choice; setting for caret and placeholder | The composer caret uses the theme accent/terminal cursor color; a Block option is available for the terminal grid and, if viable, the composer; the choice persists and is visible in light/dark | not started | `colors.caret = accent` in `theme.rs` `apply_component_theme`; composer caret is gpui-base's 1.5 px bar; `TerminalConfig.cursor_style` exists but Settings exposes only “Blink cursor” |
+| E7 | Scroll-to-bottom button in the selected theme's background | The button uses menu/surface tokens (not a fixed color), is readable in every theme, and remains visible while the tail is off-screen | not started | `pane.rs` ~16910–16960 uses `surface_raised`/`border` already; visibility is hover-driven |
+| E8 | Windows scroll-to-bottom button does nothing in 2/3 cases and blinks out for a fraction of a second | A harness script scrolls up, clicks the button by coordinates, and the tail is reached; 20 consecutive runs pass; no frame shows the button absent while the pointer is on it | not started | Visibility depends on `hovered_timeline_block` + `hovered_scroll_to_bottom_block`; the timeline's `on_hover(false)` and absolute-child hit-testing differ on Windows |
+| E9 | “Duplicate pane” is wrong; in Rex this button enables a floating pane that leaves the timing/layout and can be dragged by the header | The pane-header button floats/docks the pane; a floating card is draggable by its header, resizable, clamped to the tab, focused by click, and restored after relaunch; layout persistence survives | not started | `PaneHeaderAction::Duplicate` → `duplicate_focused_pane` (`workspace.rs` ~14074) creates a real split; no floating concept in `Tab`, `SplitTree`, `PersistedTabState` or `LayoutTab` |
+| E10 | Context-menu backgrounds follow the theme | Every menu (tab, session, block, palette, hosts) uses one themed surface/border/radius/shadow recipe; no hardcoded near-black | not started | Menus mostly use `surface_raised`; the close modals use a hardcoded `0x0000_0099` scrim; palette uses its own alpha surface |
+| E11 | Close confirmation: themed, more rounded, one normal button with red “Close” text | One shared dialog component; `rounded_xl`; scrim from the theme; destructive action is a normal button with `danger` text; Esc/Enter and focus trap work | not started | Two duplicated modals: `render_close_confirmation` ~18683 and `render_session_close_confirmation` ~14754; `dialog_button` fills destructive with solid `danger` |
+| E12 | Git badge: dirty as now; clean repository shows only the branch name; no repository hides the badge; clean click opens Git Review (empty) | Dirty shows counts; clean shows `branch`; detached shows a short hash or is hidden; no repo hides the chip; clicking clean opens an empty-state review | not started | Header renders only `git_changes_summary()` (`pane.rs` ~8235) which is `Some` even with zero changes and prints no branch; `git_changes_badge` is test-only (`pane.rs` ~28220) |
+| E13 | Live Git updates when the branch changes from the CLI | A `git checkout` in the pane updates the badge within 1–2 s; creating/removing `.git` switches the badge; tests use a temp repo | not started | `request_git_refresh` (~9721) refreshes on cwd/completed-block change with a 1.5 s cache; no external-change poll/watch |
+| E14 | Block separators are sometimes skipped on SSH and Windows: `ls` output and the next `root@host:~#` land together | A coalesced `echo + C + output + D + A + PS1` chunk freezes only the output on both VT engines; the SSH fixture repeats 50 times with no prompt leak | not started | Existing alacritty test `coalesced_completion_chunk_does_not_freeze_prompt_rows_into_block` (`terminal_surface.rs` ~2677); the Ghostty surface ignores the prompt arguments (`ghostty_surface.rs` ~502) |
+| E15 | Windows shows an extra `PS C:\…>` line after a command's output | A one-line and a five-line command freeze without a `PS ` line; the existing Windows integration test is strengthened and repeated | not started | `windows_powershell_integration.rs` ~196 already asserts no `PS ` for five lines, so the leak is intermittent and needs a one-line/repetition test |
+| E16 | macOS one-line commands (`pwd`, `whoami`, `hostname`) show an empty body | Each of `pwd`, `whoami`, `hostname`, `true` produces the correct body (one line, or genuinely empty for `true`) on Ghostty and alacritty, 20 runs each | not started | Ghostty is the default engine; its completion path ignores `prompt_cells`/`prompt_under_cursor`; the anchor extent may start above the output. Root cause needs a deterministic repro |
+| E17 | Maximize button uses the theme accent when maximization is active; pressing split cancels maximize and returns to normal grouping; animate it | The maximize icon is accent-filled while `tab.maximized == Some(pane)`; split/duplicate/dock clears it with the same spring as unmaximize; the transition is captured | not started | `toggle_maximize_pane` ~8956; `render_pane_header` does not receive `maximized`; `split_focused_pane` ~8433 does not clear it; only unmaximize seeds springs |
+| E18 | Over SSH, verify that the command exit code can be read so failed blocks can be red | Enhanced remote Bash reports `exit_code` for `false`; unknown codes render neutral, never green; classic/third-party modes are documented | not started | Remote Bash integration emits `133;D;$status` (`nexus-ssh/src/openssh.rs` ~300–360); projection parses it (`projection.rs` ~915); `status_color` treats `None` as success today |
+| E19 | After closing a tab, the tab that becomes visible does not receive keyboard focus (may be fixed since 153) | Open two tabs, close the active one, type; the keystrokes land in the survivor and the caret is visible; harness assertion | not started | `close_tab_at` (~7893) never calls `focus_active`; it only removes the tab and activates an index |
+| E20 | `Cmd+,` and `Cmd+.` open Settings | Both chords open Settings from the terminal and from a pane; a keystroke-parse test and a dispatch test pass | not started | `KeyBinding::new("cmd-comma", OpenSettings, …)` (`actions.rs` ~596) is invalid: GPUI parses named keys, `comma` is not one; `cmd-period` is absent; no macOS “Settings…” menu item |
+| E21 | Private mode has a visible badge (gray `P` next to the restored `R`) | A private pane shows `P` with a tooltip; leaving private mode removes it; the badge respects width fit | not started | `history_incognito` is private and has only a status message; the header has an `R` badge but no `P` |
+| E22 | Remove theme switchers from the `Cmd+P` menu (legacy hardcoded commands) | `Theme: Horizon`, `Theme: Horizon Bright`, `Theme: Legacy` are gone from `COMMANDS`; the palette test no longer asserts them | not started | `actions.rs` ~219–234 defines three theme commands; the test `iteration_148_has_theme_and_vertical_tab_commands` (~803) checks them |
+| E23 | Error block background comes from the theme but is less saturated (alpha/blend, not a flat red) | A failed block uses a low-alpha `danger` fill over the block surface, a readable border, and AA text in all 44 themes; hover is one step stronger | not started | `render_block` uses `bg(Palette::danger_soft())` (~17420); Horizon's `dangerSoft` is `#4a2330` |
+| E24 | Right-click on a block opens the menu next to the pointer, clamped to the visible window | In a two-pane split, right-clicking the right pane opens the menu at the pointer (±8 px), fully inside the window; screenshot | not started | `render_block_menu_overlay` (~17991) uses window-relative `MouseDownEvent` coordinates inside a pane-relative absolute overlay and clamps to the window viewport |
+| E25 | Faint hover highlight on output blocks, only if it is cheap | Hovering a block raises its fill by a barely visible step; frame-time budget is unchanged (measure before/after) | not started | `render_block` has no `.hover` background; pointer tracking already exists |
+| E26 | Clicking a macOS notification opens the terminal and the finished tab, not Script Editor | A notification click activates Nexus, brings the window forward, selects the tab/pane; works with the window closed/minimized; permission-denied falls back to the in-app toast | not started | `desktop_notifications.rs` uses `/usr/bin/osascript display notification` (~83–98), which macOS attributes to Script Editor |
+
+## 3. Initial repository state
+
+- Branch: `packaging/windows-linux` at `aed3386` (“Plan 156F cross-platform daemon and multiplexer
+  parity”). Working tree clean.
+- `main`: `07f51f0`, untouched; 156E is not merged.
+- 156F is planned in `docs/working/nexus-terminal-iteration-156F-working.md`; 159 must branch from
+  `packaging/windows-linux` until 156E merges (same rule as 156F), then rebase on `main`.
+- `repo_recon.py`: Rust workspace, 34 crates, GPUI 0.3.9 (`gpui-pre`), gpui-component 0.7.3,
+  `nexus-ui` is the render layer, `nexus-session` owns the terminal surface.
+- No uncommitted work from another contributor was found.
+
+## 4. Baseline and invariants
+
+- macOS: `cargo test --workspace` 904 passed / 78 suites / 0 failed; 15-check package verifier;
+  signed `.app`; visual harness 25 captures.
+- Windows: 900 passed / 79 suites / 0 failed; 13-check package verifier; the daemon transport is
+  still in-process (156F owns the named pipe).
+- Linux: package and daemon/CLI verified in WSL Ubuntu 22.04; native GUI parity is not yet a gate.
+- Invariants for 159:
+  - `PROTOCOL_VERSION` stays unless a transport-only field requires a bump; floating-pane fields
+    are optional and backward-compatible.
+  - One layout writer (daemon); the GUI sends commands, never a second layout.
+  - The English source text is the message id; a missing translation is English, never a blank.
+  - No new fixed colors: chrome reads `Palette`/`Theme`; terminal ANSI colors stay client-resolved
+    (156D).
+  - macOS remains the visual regression target; Windows and Linux must not regress.
+  - Text files stay LF; only `.bat`/`.cmd` use CRLF.
+
+## 5. Code map
+
+| Area | File / symbol | Responsibility | What 159 changes |
+|---|---|---|---|
+| Tab strip | `crates/nexus-ui/src/workspace.rs` `render_top_bar` ~12103, tab slot ~12700 | Pill, icon, close, drag, tooltip | Add the left status dot; tab title size; clean up the activity state |
+| Tab state | `workspace.rs` `Tab` ~998, `sync_tab_activity` ~9099 | Per-tab panes, maximized, dormant | Add `floating`; expose tab activity |
+| Pane attention | `crates/nexus-ui/src/pane.rs` `background_completion_attention` ~3230, `last_exit_failed` ~7800, `recent_exit_failed` ~7810, `has_running_job` ~7733 | Completion/exit facts | One `Activity` accessor used by tabs and headers |
+| Pane header | `workspace.rs` `render_pane_header` ~13613, `pane_header_fit` ~19149 | Title, cwd, git, status, buttons | Private `P`, clean/dirty git badge, accent maximize, float/dock button |
+| Split tree | `crates/nexus-ui/src/split_tree.rs` `SplitNode` ~36, `SplitTree` ~148 | Leaf/axis layout and focus | Leave a floating leaf in the tree; filter it from layout |
+| Persistence | `crates/nexus-activity/src/lib.rs` `PersistedTabState` ~291, `TOPOLOGY_SCHEMA_VERSION` ~185 | On-disk tabs/splits | Optional `floating` record; schema 5 |
+| Daemon layout | `crates/nexus-domain/src/layout.rs` `LayoutTab` ~76, `LAYOUT_SCHEMA_VERSION` ~17 | Daemon-owned layout | Optional `floating` record; layout schema 3 |
+| Terminal boundary | `crates/nexus-session/src/session.rs` `advance_terminal_with_lifecycle_boundaries` ~1469, `freeze_surface_output` ~1716, `settle_deferred_completion` ~1886 | Split bytes at trusted A, freeze output | Record the prompt row at the trusted A boundary; clamp the freeze there |
+| Alacritty freeze | `crates/nexus-session/src/terminal_surface.rs` `frame_for_block_locked` ~1541, test ~2677 | Prompt/cell clamp | Keep as the reference; add prompt-row input |
+| Ghostty freeze | `crates/nexus-session/src/ghostty_surface.rs` `frame_for_completed_block` ~502, `update_extent` ~708, `reanchor` ~768 | Default macOS surface | Implement the prompt clamp and the coalesced-chunk behavior |
+| Windows shell | `crates/nexus-session/src/windows/powershell_integration.rs`; `tests/windows_powershell_integration.rs` | ConPTY integration | One-line and repetition tests for the prompt leak |
+| Projection | `crates/nexus-terminal/src/projection.rs` `handle_osc_133` ~872, `prompt_start` ~937 | Marker parsing, exit code | Keep; add prompt-row metadata if needed |
+| SSH script | `crates/nexus-ssh/src/openssh.rs` ~260–370 | Remote Bash integration | Verify `D $status`; document classic/third-party |
+| Block render | `pane.rs` `render_block` ~17305 | Card fill, border, hover, status | `danger` alpha fill; hover; neutral unknown exit |
+| Block menu | `pane.rs` `render_block_menu_overlay` ~17991 | Context menu | Convert to pane-local coordinates and clamp to pane ∩ window |
+| Scroll control | `pane.rs` ~16910–16960, fields ~5104 | Jump-to-bottom | Stable tail affordance; themed; click test |
+| Close/confirm | `workspace.rs` `render_close_confirmation` ~18683, `render_session_close_confirmation` ~14754, `dialog_button` ~21030 | Destructive dialogs | One dialog component and style |
+| Menus | `workspace.rs` `render_tab_menu_overlay` ~14940, `render_session_context_menu` ~14635, `render_command_palette` ~14851 | Menus/palette | Shared themed surface recipe |
+| Composer | `pane.rs` `render_composer` ~18984, `Textarea` ~19363 | Prompt, placeholder, caret | Idle placeholder; caret color/shape |
+| Settings | `workspace.rs` `render_settings` ~16035, `SettingsSection` ~333, shortcuts list ~17808 | Settings pages | Shortcuts page, Language row, typography |
+| Key bindings | `crates/nexus-ui/src/actions.rs` `bindings()` ~560, `COMMANDS` ~190 | Default keymap and palette | Registry, runtime overrides, remove theme commands |
+| App menu | `crates/nexus-app/src/main.rs` `install_menus` ~320 | macOS menu bar | Add “Settings…” with `Cmd+,` |
+| Theme | `crates/nexus-ui/src/theme.rs` `apply_component_theme` ~136 | Palette → gpui-component | Caret/tooltip/menu tokens |
+| Notifications | `crates/nexus-ui/src/desktop_notifications.rs` | Native delivery | macOS UNUserNotificationCenter bridge with a click action |
+| Harness | `scripts/visual_test.py` | Captures and input injection | Profiles for tabs, blocks, floating, settings, shortcuts, notifications |
+
+## 6. Recon findings
+
+| # | Finding | How checked | Confidence | Consequence |
+|---|---|---|---|---|
+| H1 | `cmd-comma` never matches; GPUI parses `comma` as a key name | Read `gpui-pre` `Keystroke::parse`: modifiers are named, the key is the remainder; no `comma` alias | confirmed | E20 is a one-line binding fix, not a focus bug |
+| H2 | `Cmd+.` is not bound at all | `grep` for `cmd-period` / `cmd-.` | confirmed | Add it explicitly |
+| H3 | The block menu mixes window and pane coordinates | `render_block_menu_overlay` uses `MouseDownEvent.position` (window) inside a `.relative()` pane-content overlay; clamping uses `window.viewport_size()` | confirmed by code; needs a screenshot | Menu appears offset by the pane origin; fix E24 |
+| H4 | Closing a tab does not restore keyboard focus | `close_tab_at` has no `window` and no `focus_active` call | confirmed | E19 fix |
+| H5 | The Ghostty freeze ignores the prompt clamp arguments | `ghostty_surface.rs` `frame_for_completed_block(_prompt_cells, _prompt_under_cursor)` | confirmed | macOS prompt rows are not excluded; E14/E16 |
+| H6 | The alacritty clamp relies on cell arithmetic and a “prompt under cursor” flag | `terminal_surface.rs` ~1581; test ~2677 | confirmed | Replace the heuristic with a prompt-row anchor recorded at the trusted A boundary |
+| H7 | Windows `PS` leaks are intermittent because the clamp depends on the cursor column matching the marker cell count | Existing five-line test passes; reports show a one-line leak | hypothesis | E15 needs a one-line/repetition test and the prompt anchor |
+| H8 | The macOS notification is attributed to `osascript`, so a click opens Script Editor | `desktop_notifications.rs` shell-out | confirmed | E26 needs a real notification bundle/delegate |
+| H9 | The pane-header “duplicate” creates a split, not a floating pane | `duplicate_focused_pane` calls `group.split_at` | confirmed | E9 replaces the action |
+| H10 | The git chip has no clean/branch state | Header uses `git_changes_summary`; `git_branch` exists separately; `git_changes_badge` is test-only | confirmed | E12 |
+| H11 | Git refresh is event-driven, not a poll | `request_git_refresh` refreshes on cwd/completed block, 1.5 s cache | confirmed | External branch changes can lag; E13 decides poll vs watch |
+| H12 | The shortcuts settings page is a static list | `SettingsSection::KeyboardShortcuts` renders `shortcut_row(...)` strings | confirmed | E2 is a real feature, not a style change |
+| H13 | The composer caret is already the theme accent | `apply_component_theme` sets `colors.caret = accent` | confirmed | E6 is mostly shape/choice, not color plumbing |
+| H14 | A true block caret cannot be done without touching gpui-base; an overlay can only draw a block behind the native bar | Caret quad uses `CURSOR_WIDTH` (1.5 px) and `editor_style.caret`; no per-input shape API; `TextareaState::cursor_bounds()` is public | confirmed | E6 needs a spike: overlay (block+bar) vs fork/patch (true block) |
+| H15 | An unknown exit code is painted as success | `status_color`: `Completed` + `exit_code.unwrap_or_default() == 0` | confirmed | E18/E23 render unknown as neutral |
+| H16 | The tab dot is only a post-completion marker; running has no blue dot | The left slot shows a spinner only for `connection_busy`, and the dot only when `!command_running` | confirmed | E1 adds the running state |
+| H17 | The close modals are duplicated and use a hardcoded scrim | Two render functions, both `bg(gpui::rgba(0x0000_0099))` | confirmed | E11 extracts one component |
+| H18 | Type sizes are literals, so `ui_font_size` does not control most chrome | `grep text_size(px(...))`; root applies `effective_ui_font_size` but children override | confirmed | E3 needs a scale, then a targeted sweep |
+| H19 | The tab dot and the “running” pill use different vocabularies | Tab: `background_completion_failed`; header: `has_running_job` + success dot | confirmed | Unify in one `Activity` type |
+| H20 | The Windows/Linux package is already shippable; 159 is not a packaging iteration | 156E evidence | confirmed | No package script changes except verification |
+
+## 7. Architecture by area
+
+### 7.1 Tab signals (E1, E19, E21)
+
+One `TabActivity` value per tab, derived from the panes, so the tab and the pane header cannot
+disagree:
+
+```rust
+enum TabActivity {
+    Idle,
+    Running,                 // at least one pane has a running job
+    FailedRecently,          // last completed block in a hidden tab exited non-zero
+    SucceededRecently,       // last completed block in a hidden tab exited zero
+    Disconnected,            // SSH/daemon state owns the indicator
+}
+```
+
+- `Running` is blue/accent: a 6 px dot at the left, next to the kind icon, with a slow pulse only
+  when reduced motion is off. Do not replace the icon; the kind icon stays. The state already
+  exists as `BackgroundCompletionAttention::Running(BlockId)`; the tab renderer simply never reads
+  it today (`failed()` only).
+- `FailedRecently` is `danger`, `SucceededRecently` is `success`. These are *unread* states: a
+  background pane that finishes while its tab is hidden produces them; activating the tab clears
+  them. Reuse `background_completion_attention` (`pane.rs` ~3230) instead of inventing a second
+  unread flag.
+- The active tab shows `Running` only; it does not show a completion dot for output the user is
+  already looking at.
+- `connection_busy` keeps the spinner; `Disconnected` keeps the status color.
+- The left slot order is: pin, kind icon, activity dot. The dot is inside the existing
+  `tab_gutter.0` allowance, so the title does not shift.
+- Unit test the mapping from `(running, last_exit, attention, hidden)` to `TabActivity`; visual
+  harness: one tab runs `sleep 3`, a second tab runs `false`, then `true`.
+
+### 7.2 Block boundaries and the prompt anchor (E14, E15, E16, E18)
+
+The current alacritty freeze decides “is the row under the cursor the next prompt?” from a cell count
+and a boolean. That is fragile: `prompt_cells` is only exact when the completing batch carried a
+fresh trusted A, the PS1 may contain zero-width/OSC pieces, and ConPTY delivers markers before rows.
+The Ghostty surface ignores both arguments entirely.
+
+Replace the heuristic with a coordinate that the byte stream already provides:
+
+1. `advance_terminal_with_lifecycle_boundaries` already splits a batch at every trusted A offset.
+   Before applying the A bytes, record the cursor row as the block's `prompt_absolute_line`.
+2. `BlockAnchor` gains `prompt_absolute_line: Option<i64>`. `begin_block` leaves it `None`.
+3. At freeze, `end = min(anchor.max_absolute_line, prompt_absolute_line - 1)`. Only clamp when the
+   result stays at or above `min_absolute_line`, so an unterminated output row is never dropped.
+4. Keep `prompt_cells`/`prompt_under_cursor` as a fallback for paths that never see a trusted A
+   (classic/third-party integration); document that they are advisory.
+5. Implement the same clamp in `ghostty_surface.rs`; the default engine must not be the one with
+   the weakest boundary.
+
+This directly addresses the coalesced `echo + C + output + D + A + PS1` chunk on SSH and ConPTY. The
+existing alacritty test is the template; add:
+- Ghostty variants of `coalesced_completion_chunk_does_not_freeze_prompt_rows_into_block` and
+  `completion_without_fresh_prompt_marker_keeps_unterminated_output_row`;
+- a one-line matrix (`pwd`, `whoami`, `hostname`, `true`, `printf x`) on both engines;
+- a Windows one-line test with `PS ` exclusion repeated 20–50 times;
+- a remote fixture with the Nexus Bash integration and a third-party OSC133 fixture.
+
+For E16 (macOS empty body), do not guess in the plan: instrument `anchor.min/max`,
+`prompt_absolute_line`, the cursor, and the emitted row range for one `pwd` on Ghostty. The
+hypothesis is that `begin_block` is anchored after the prompt row (or `min` advances past the output)
+in the fast-completion path; the fix is in the anchor, not in the renderer. If the prompt anchor
+alone does not explain it, keep the instrumentation in the test harness.
+
+For E18, `BlockStatus::Completed` with `exit_code == None` must render neutral (`muted`), not
+success. Red is only for a known non-zero code. The remote Bash script emits `D $status`; add a
+remote test. Classic SSH and third-party integration have no exit code and must stay neutral.
+
+### 7.3 Error blocks, hover and the tail control (E7, E8, E23, E25)
+
+- Add `Palette::danger_surface()` as `rgba(danger, 0.07)` (one place, so themes only supply
+  `danger`). Failed block: fill `danger_surface`, border `rgba(danger, 0.45)`, footer text `danger`.
+  Focused/selected keeps the accent border. Hover raises the fill by ~0.02.
+- Verify text contrast over the blended fill for all themes; the terminal text itself is not tinted.
+- Hover on a normal block: `rgba(foreground, 0.02)`; do not animate it and do not add a second
+  layout pass. Measure the frame time on a 200k-line session; if it regresses, skip the hover.
+- Replace the hover-only tail button with a **tail affordance**:
+  - visible whenever the end of the active (or last) block is below the viewport, independent of
+    pointer hover;
+  - 32 px circle, `surface_raised` + `border` + `foreground`, hover `surface`, accent focus ring;
+  - click scrolls to the active block's bottom (or the tail if there is no active block) and clears
+    the pending block click;
+  - `occlude` and `stop_propagation` on mouse down/up, as today;
+  - hide only when the tail is fully visible, never because of a transient hover transition.
+  This removes the Windows flicker and the “2/3 clicks do nothing” failure, because visibility no
+  longer depends on a parent hover event that an absolute child can swallow.
+
+### 7.4 Menus, modals and coordinates (E10, E11, E24)
+
+- Add `crates/nexus-ui/src/overlay.rs` with `menu_surface()`, `menu_item()`, `confirm_dialog()`:
+  surface `surface_raised`, border `border`, radius `lg` (12) for menus and `xl` (16) for dialogs,
+  shadow `lg`, padding 4, item height 28, label 11.5, shortcut `faint`, hover `surface`.
+- Scrim: `rgba_opacity(Palette::background(), 0.55)`, not pure black. Both close confirmations use
+  the shared component.
+- Destructive action: a normal surface button with `danger` text (not a solid red fill), plus a
+  subtle `Cancel`. Keep the keyboard order: default is Cancel; Return confirms only when the dialog
+  explicitly marks the destructive action focused.
+- Block menu: capture the pane content origin in a prepaint `canvas` (the workspace already records
+  pane bounds; expose the origin to the pane), store the anchor as `anchor - pane_origin`, and clamp
+  to `pane_rect ∩ window_viewport`. The menu must open to the right/below the pointer when it fits
+  and flip left/above otherwise, exactly like the tab/session menus.
+- Test: split right, right-click in the right pane; assert the menu's window rect is within ±8 px of
+  the pointer and inside the window; repeat near the right/bottom edges.
+
+### 7.5 Floating panes (E9, E17)
+
+Floating is a **presentation** of a pane that stays in the tab's split tree. Keeping the leaf avoids
+a second pane registry and keeps focus, close and persistence working.
+
+```rust
+struct FloatingPane {
+    pane_id: PaneId,
+    /// Pane-local rectangle in logical pixels, clamped to the tab body.
+    rect: PaneRect,
+}
+
+struct Tab {
+    // …
+    maximized: Option<PaneId>,
+    floating: Option<FloatingPane>,
+}
+```
+
+- `render_split_node` skips a leaf whose pane is floating (the same way it skips panes outside
+  `maximized`). `render_tab_group` appends the floating card after the split body.
+- The card reuses `render_pane_card`/`render_pane_header`, with a shadow and a higher z-index; drag
+  by the header updates `rect`; a bottom-right handle resizes with a minimum size (e.g. 320×200);
+  clamp to the tab body. Escape does not dismiss it; it is a pane.
+- `PaneHeaderAction::Duplicate` becomes `Float`/`Dock` (icon + tooltip). `floating` and `maximized`
+  are mutually exclusive. Split/duplicate/maximize on a floating pane docks it first, then runs the
+  action (or disables the action with a tooltip; recommend dock-then-act for predictability).
+- Persistence: `PersistedTabState.floating` and `LayoutTab.floating` (pane key + normalized rect),
+  both `#[serde(default)]`; `TOPOLOGY_SCHEMA_VERSION` 5 and `LAYOUT_SCHEMA_VERSION` 3 (the current
+  committed values are topology 4 and layout 2; the 156C-2 layout adapter may already have bumped
+  the layout — read the constant before writing). The daemon remains the single layout writer; the
+  GUI sends a `FloatPane`/`DockPane` command or, until 156C-2 accepts them, mirrors the UI-local
+  state and persists it with the existing tab snapshot.
+- Close a floating pane: remove the leaf; if it was the last leaf, close the tab. Restore: the leaf
+  is in the tree, so the pane reattaches normally; the overlay is drawn again from the saved rect.
+- Visual gate: float a split pane, move it, resize it, type into it, run a split command (dock), and
+  relaunch; compare the restored rect.
+
+### 7.6 Git badge (E12, E13, E21)
+
+- Add a render-time state, not a test-only helper:
+
+```rust
+enum GitBadge<'a> {
+    Hidden,
+    Clean { branch: &'a str },
+    Dirty { branch: &'a str, files: u32, added: u32, deleted: u32 },
+    Detached { short_sha: &'a str },
+}
+```
+
+- Clean shows `branch`; dirty shows `branch + counts` (keep the current counts readable); detached
+  shows a short hash in `faint`; no repository hides the chip. The click opens `open_git_review_split`
+  for both clean and dirty; a clean review renders an explicit “No changes in the working tree”
+  state, not a blank pane.
+- Live refresh: keep the completed-block trigger; add a cheap check while the pane is active and the
+  process is local: compare `.git/HEAD` (and the current branch's ref mtime) every ~2 s, or use a
+  filesystem watcher if one is already a dependency. Do not poll on remote panes. Measure the cost;
+  if a watcher is too large, keep the 2 s check behind the existing 1.5 s cache.
+- Tests: temp repo → clean → dirty → `git checkout -b` → `rm -rf .git`; assert the badge transitions
+  and the empty review.
+- Private badge: `pane.is_private()` accessor; a gray `P` next to `R`, width-gated by
+  `pane_header_fit`, tooltip “Private mode: commands are excluded from history”.
+
+### 7.7 Composer placeholder and caret (E5, E6)
+
+- Placeholder: `tr("Type a command…")`, drawn in the same row box as the prompt and the ghost,
+  only when the composer is empty, the session is ready, and no inline ghost is present. It must not
+  be a second layout row; use the existing `show_run_command_placeholder` position.
+- Caret color: the composer caret is already `colors.caret = accent`. If the theme's terminal
+  cursor should win, add `appearance.composer_caret` (`Accent` default, `Terminal` optional) and set
+  the input style's caret color per frame if the API allows; otherwise document that the UI accent
+  is the product default.
+- Block caret: a Stage 0 spike decides between:
+  - **A. Overlay:** paint a cell-sized rounded rect at `TextareaState::cursor_bounds()` behind the
+    text, keep the native bar on top, and accept that the block does not invert the glyph. Cheap,
+    no dependency change; visual quality is “block + bar”.
+  - **B. Patch `gpui-base`:** expose a cursor width/shape in the editor style, then paint a true
+    block. This needs a pinned local fork or an upstream change and a long-term maintenance note.
+    Do not pick B without the spike.
+- Settings: “Blink cursor” stays; add “Cursor shape” for the terminal grid (`Beam`/`Block`/
+  `Underline`, from `TerminalConfig.cursor_style`). Add “Composer cursor” only if A/B ships.
+- Acceptance: empty/typed/ghost states, light/dark screenshots, no horizontal shift when the
+  placeholder disappears, and a block-caret screenshot if the spike lands.
+
+### 7.8 Settings: shortcuts and typography (E2, E3)
+
+**Shortcut registry.** `actions.rs` already owns the commands and the default keymap. Extend the
+metadata and build the keymap from it:
+
+```rust
+struct ShortcutSpec {
+    action_id: &'static str,
+    label: &'static str,
+    group: ShortcutGroup,          // Global, Window, Tabs, Panes, Terminal, Composer
+    contexts: &'static [&'static str],
+    default: &'static str,         // e.g. "cmd-shift-p"
+}
+```
+
+- `defaults()` returns the current `bindings()` plus the palette commands; `effective(config)`
+  replaces the overridden chords.
+- `apply_keymap(cx)` calls `cx.clear_key_bindings()` and `cx.bind_keys(...)`; call it at startup and
+  after every save. GPUI 0.3.9 exposes both APIs (verified).
+- Config: `AppConfig.shortcuts.overrides: BTreeMap<String, Vec<String>>`; validate the parse, the
+  context, conflicts within a context, and reserved OS chords (`cmd-q`, `cmd-tab`, `cmd-space`).
+- Settings page: group headers, a search field, a row per action (label + effective chord + Record),
+  “Reset” per row and per group. Recording captures the next key down at the settings root, displays
+  the chord in the Mac glyph form, rejects a bare letter, and shows a conflict inline. Escape cancels;
+  Backspace clears.
+- Tooltips already use `Tooltip::action`, which reads the keymap, so they update for free.
+- Tests: `Keystroke::parse` for every default; an override dispatch test (`cmd-shift-p` → the
+  action); conflict rejection; config round-trip; a fresh config equals the defaults.
+
+**Typography.** Add `crates/nexus-ui/src/typography.rs`:
+
+```rust
+struct TextScale { caption: f32, small: f32, body: f32, tab: f32, title: f32, display: f32 }
+impl TextScale { fn from_config(config: &AppConfig) -> Self { /* base = effective_ui_font_size */ } }
+```
+
+Target values (tune against `tmp/rex2.png`): tabs 12.0, tab close 14, tooltips 10.0, pane header
+10.5, settings body 11.5–12, row titles 12.5, section titles 15/20, captions 9.5. Replace the
+literals in the touched surfaces only (tabs, header, tooltips, settings, menus); do not do a blind
+global replace. The tooltip helper wraps gpui-component `Tooltip` and applies `.text_size(...)`;
+gpui-component's internal tooltips keep their own size unless the global theme's small size is
+changed (note this as a known limitation).
+
+158-A remains the host extraction (`SettingsView`, shared config store, second window). 159 writes
+the pages behind a `settings_view`-shaped module so the extraction is a move, not a rewrite.
+
+### 7.9 Localization (E4)
+
+Port the InkVault model, not its code:
+
+- New crate `nexus-i18n` (no GPUI, no domain UI): `Language { En, Ru }`, `tr(&'static str)`,
+  `tr_args(&'static str, &[(&str, &str)])`, `set_language`, `available`, `catalog_ids`.
+- English is the identity; there is no `en.json`. The Russian catalog is
+  `crates/nexus-i18n/assets/locales/ru.json`, embedded with `include_str!`, parsed once into a
+  leaked `'static` table behind a `OnceLock`; the active language is an `AtomicUsize`.
+- A missing id falls back to the English sentence. A malformed catalog falls back to English and
+  logs, never to blank labels.
+- `AppConfig.language: Language` (`#[serde(default)]`), validated like other config fields. The
+  settings picker is shown only when `available().len() > 1`; a language with an empty catalog is
+  not offered. Switching applies live: `set_language`, re-apply component theme, `cx.notify()`, and
+  refresh the native menus.
+- Scripts, adapted from the InkVault project:
+  - `scripts/i18n_catalog.py --check`: parse, non-empty values, no dead keys, no duplicates, literal
+    ids, placeholder parity. `--report` prints coverage per language.
+  - `scripts/i18n_task.py --export --language ru --out <dir>` writes one self-describing
+    `TRANSLATION-TASK.md` (rules, glossary, JSONL payload); `--import` validates ids/slots and
+    writes `ru.json`; `--dry-run` checks only.
+  - Nexus policy: partial catalogs are allowed while the UI is being migrated; the audit fails on
+    dead keys, duplicates and slot mismatches, and reports coverage. Do not enforce 100% until the
+    migration list is closed.
+- First tranche (must be translated for the first Russian build): app menu, command palette
+  labels/keywords, settings section titles and rows, tab/context menus, composer placeholder,
+  notification titles/bodies, common buttons (`Cancel`, `Close`, `Apply`, `Reset`). Everything else
+  falls back to English and is listed by `--report`.
+- Rule for later stages: any new or changed user-visible string goes through `tr`/`tr_args`; do not
+  add raw English literals in the migrated surfaces.
+- The translator handoff is a data change: the developer generates the task file, the translator
+  edits the payload, the importer writes the catalog, and the audit proves the result. Changing an
+  English message retires its translation visibly (the report names it).
+
+### 7.10 macOS notifications (E26)
+
+- Replace the `osascript` shell-out with a real notification posted by the app bundle:
+  `UNUserNotificationCenter` (`objc2-user-notifications` is the likely binding) with a delegate.
+  Request authorization once; if denied, fall back to the in-app toast and a Settings notice.
+- The payload carries `pane_key`, `tab_id` and `session_id` in `userInfo`. `didReceive` activates
+  the app, brings the window forward (restore if miniaturized), selects the session/tab and focuses
+  the pane. This is the part that cannot be done by `osascript`.
+- Keep the existing queue and the “completion only” contract; keep Windows/Linux as they are. The
+  Windows toast has no click action today; note it as a later parity item.
+- Spike first: a minimal delegate that posts and receives a click in a signed `.app`; a debug build
+  without a bundle id may not show notifications. Do not promise click behavior before the spike.
+- Tests: a manual checklist (window open, window closed, app quit, permission denied, Do Not
+  Disturb), plus a unit test for the payload mapping.
+
+### 7.11 Quick fixes (E17, E19, E20, E21, E22)
+
+- **E20:** `KeyBinding::new("cmd-,", OpenSettings, …)` and `"cmd-."`; add a macOS
+  `MenuItem::action("Settings…", OpenSettings)`. GPUI's `MenuItem::action` has no key-equivalent
+  argument, so the menu is the discoverable path and the workspace binding is the actual chord;
+  verify both separately. Localize the label when the language changes by re-installing the menus.
+- **E22:** delete the three `SetTheme*` commands and update the palette test. Themes stay in
+  Settings, where they belong.
+- **E19:** thread `&mut Window` through `request_close_tab`/`close_tab_at` (or defer focus to the
+  next frame) and call `focus_active` after the survivor is chosen. Keep the last-tab behavior
+  (create/close) intact.
+- **E17:** pass `maximized: bool` into `render_pane_header`; the icon helper takes a `selected`
+  flag and paints `accent`/`accent_soft` when set. `split_focused_pane`, `duplicate_focused_pane`
+  and `begin_async_ssh_split` clear `tab.maximized` and seed springs before the split.
+- **E21:** `is_private()` + `P` badge, gated by `pane_header_fit` like `R`.
+
+## 8. Work plan
+
+Markers: `[ ]` not started · `[~]` partial · `[x]` done. Every stage is independently shippable.
+
+### Stage 0 — Spikes, instrumentation and decisions (2–3 days)
+
+- [ ] Harness profile: add named scenarios (tabs, blocks, floating, settings, shortcuts) and
+  screenshot/input assertions to `scripts/visual_test.py`; no product code yet.
+- [ ] Block-boundary repro: a script that runs `pwd`/`whoami`/`hostname`/`true` 20 times on Ghostty
+  and alacritty, and a ConPTY one-line run on Windows; record the anchor min/max and prompt rows.
+- [ ] Caret spike: overlay vs `gpui-base` patch; record the quality/maintenance trade-off.
+- [ ] Notification spike: UNUserNotificationCenter delegate in a signed bundle; click delivery.
+- [ ] Floating persistence decision: `PersistedTabState`/`LayoutTab` fields and schema versions.
+- [ ] i18n inventory: count translatable strings per surface; confirm the first tranche.
+
+Exit: a short decision note per spike in this document; no product behavior changed.
+
+### Stage 1 — Localization foundation (3–4 days)
+
+- [ ] `nexus-i18n` crate, `tr`/`tr_args`, `Language`, live switch, identity fallback.
+- [ ] `AppConfig.language`, validation, settings Language row.
+- [ ] `scripts/i18n_catalog.py` and `scripts/i18n_task.py`; static validation hook.
+- [ ] First-tranche migration; `ru.json`; coverage report.
+- [ ] Live switch test and a screenshot in English and Russian.
+
+Exit: a Russian catalog exists, the app switches live, and every later stage can use `tr`.
+
+### Stage 2 — Quick correctness and chrome (2–3 days)
+
+- [ ] E20 (`cmd-,`, `cmd-.`, macOS Settings menu), E22 (remove theme commands).
+- [ ] E19 (focus after tab close).
+- [ ] E21 (private badge).
+- [ ] E17 accent/reset on maximize (animation can land with Stage 6).
+- [ ] E3 first pass: tab 12, tooltip 10, header 10.5; type scale module.
+
+Exit: the four small defects are fixed with tests; the visual harness shows the new sizes.
+
+### Stage 3 — Tab signals (2 days)
+
+- [ ] `TabActivity` mapping, unread semantics, left-slot dot, clear on activation.
+- [ ] Unit tests for the state machine; harness: background `sleep`, `false`, `true`.
+- [ ] Ensure the active-tab dot does not duplicate the block status.
+
+Exit: E1 acceptance.
+
+### Stage 4 — Block boundaries and terminal correctness (4–6 days)
+
+- [ ] Prompt-row anchor in `BlockAnchor` and the byte-boundary scanner.
+- [ ] Alacritty clamp uses the anchor; Ghostty implements the same clamp.
+- [ ] Ghostty variants of the coalesced-chunk and unterminated-output tests.
+- [ ] One-line matrix on macOS; ConPTY one-line matrix on Windows.
+- [ ] Unknown exit → neutral; remote enhanced Bash exit-code test.
+- [ ] Hand the visual work (E7/E8/E23/E25) to Stage 5 once the boundary tests are green.
+
+Exit: E14/E15/E16/E18/E23/E7/E8 acceptance; the 904/900 gates stay green.
+
+### Stage 5 — Menus, dialogs, scroll and hover (3–4 days)
+
+- [ ] Shared menu/dialog style; both close confirmations converted.
+- [ ] Block menu coordinate conversion and clamping; split-pane UI test.
+- [ ] Themed tail button with stable visibility; Windows click test.
+- [ ] Optional hover fill, measured.
+
+Exit: E10/E11/E24/E7/E8/E25 acceptance; screenshots in light/dark.
+
+### Stage 6 — Floating panes and Git (5–7 days)
+
+- [ ] `Tab.floating`, renderer filter, overlay card, drag/resize/clamp/focus.
+- [ ] Float/Dock button replaces Duplicate; split/maximize docks first.
+- [ ] Persistence fields and schema bumps; relaunch restore.
+- [ ] Git badge states, clean review empty state, live refresh.
+- [ ] Maximize animation and accent (finish E17).
+
+Exit: E9/E12/E13/E17 acceptance; a floating pane survives relaunch.
+
+### Stage 7 — Composer (2–3 days)
+
+- [ ] Idle placeholder (i18n), no ghost overlap.
+- [ ] Terminal cursor shape setting; composer caret choice per the Stage 0 decision.
+- [ ] Light/dark screenshots.
+
+Exit: E5/E6 acceptance.
+
+### Stage 8 — Settings shortcuts and typography (4–6 days)
+
+- [ ] Shortcut registry, runtime `clear_key_bindings` + `bind_keys`, config overrides.
+- [ ] Recording UI, conflict detection, reset, search, groups.
+- [ ] Type scale applied to settings, tabs, tooltips, menus.
+- [ ] 158-A coordination: the page lives behind the `SettingsView` seam.
+
+Exit: E2/E3 acceptance; the settings page matches the Rex reference closely enough for review.
+
+### Stage 9 — Notifications (2–3 days)
+
+- [ ] UNUserNotificationCenter bridge, authorization, delegate, payload.
+- [ ] Click → activate window → select tab/pane.
+- [ ] Fallback to the in-app toast; manual checklist.
+
+Exit: E26 acceptance on a signed bundle.
+
+### Stage 10 — Verification, docs, package (2–3 days)
+
+- [ ] Full gates on macOS, Windows, Linux (native preferred; WSL documented).
+- [ ] Visual evidence per stage; package verifiers.
+- [ ] Report, CHANGELOG, roadmap status, any ADR (floating layout, localization, notification
+  bridge, shortcut storage).
+- [ ] Update the Windows/Linux README only if 159 changes user-visible behavior there.
+
+Exit: the report is `SUCCESS` only if every E item is done; otherwise `PARTIAL` with the remaining
+items and the reason.
+
+## 9. Test matrix
+
+| Layer | macOS | Windows | Linux |
+|---|---|---|---|
+| Tab activity state machine | required | required | required |
+| Tab focus after close | required (harness) | required | required |
+| Block boundary unit (alacritty + Ghostty) | required | required (alacritty) | required |
+| One-line commands (`pwd`, `whoami`, `hostname`, `true`) | required | required (PowerShell) | required |
+| SSH coalesced chunk / prompt row | required (fixture + live) | required (fixture) | required |
+| Exit code known/unknown | required | required | required |
+| Error fill contrast over all themes | required | required | required |
+| Tail button click + no flicker | required | required (20 runs) | required |
+| Block menu position in a split | required | required | required |
+| Floating pane drag/resize/restore | required | required | required |
+| Git badge states + live branch change | required | required | required |
+| Shortcut record/apply/conflict | required | required | required |
+| Localization switch + fallback | required | required | required |
+| Notification click | required (manual) | n/a (no click action) | n/a |
+| Package verifier | required | required | required |
+| Visual screenshots | required | required (interactive session) | native desktop preferred; WSLg best effort |
+
+Commands (repository root; Windows needs the MSVC environment):
+
+```sh
+cargo fmt --all -- --check
+scripts/cargo-nexus.sh check --workspace --all-targets
+scripts/cargo-nexus.sh test --workspace
+scripts/cargo-nexus.sh clippy --workspace --all-targets -- -D warnings
+python3 scripts/static-validate.py
+python3 scripts/i18n_catalog.py --check
+python3 scripts/i18n_catalog.py --report
+scripts/package-macos.sh
+scripts/package-windows.sh
+scripts/package-linux.sh
+```
+
+Windows: `VsDevCmd.bat -arch=x64 -host_arch=x64`, then
+`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=%VCToolsInstallDir%bin\HostX64\x64\link.exe`; GUI/visual
+runs need an interactive session (PsExec `-i <session>`), not SSH session 0. WSL: build on ext4, not
+`/mnt/d`; apt dependencies, Rust 1.99.1, Zig 0.17.1; SOCKS proxy for slow downloads.
+
+## 10. Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Floating panes touch the daemon layout and both persistence schemas | layout corruption or lost panes | Optional fields with defaults; one writer; schema tests; restore gate |
+| Prompt-anchor change alters block extents | clipped output or leaked prompt | Keep the old clamp as a fallback; golden tests for one-line, multi-line, unterminated and TUI |
+| Ghostty and alacritty diverge | one engine fixes macOS only | Implement the same boundary tests on both; no engine-specific renderer logic |
+| Block caret needs a dependency fork | maintenance and build risk | Stage 0 decides; ship the accent/beam first, block second |
+| Shortcut overrides collide with OS or component bindings | a broken or unreachable chord | Validation, conflict UI, reserved list, `clear_key_bindings` + full rebuild |
+| i18n migration is open-ended | half-translated UI | First tranche is explicit; coverage is reported; new strings must use `tr` |
+| Notification permission is not granted in dev | no click evidence | Signed bundle spike; in-app fallback; manual checklist |
+| Windows visual runs need an interactive session | no evidence from CI | Self-hosted/manual PsExec gate, as in 156E |
+| Menu coordinate fix regresses tab/session menus | misplaced menus | Shared helper and screenshot tests for all three menus |
+| Typography sweep breaks narrow layouts | clipping | Scale tokens, width tests, harness at 4 widths |
+
+## 11. Open questions
+
+1. **Execution order:** 159 before 158 (recommended), or 158-A phases 0–2 first and 159 after? The
+   only hard dependency is the settings page host.
+2. **Block caret:** overlay (cheap, block+bar) or `gpui-base` patch (true block, fork)? Decide in
+   Stage 0; do not promise before.
+3. **Floating layout transport:** add `FloatPane`/`DockPane` to `LayoutCommand` now, or persist the
+   UI state with the tab snapshot until 156C-2 accepts commands? The first is cleaner; the second is
+   smaller.
+4. **Git refresh:** a 2 s idle check or a filesystem watcher? Prefer the cheapest correct option; do
+   not poll remote panes.
+5. **i18n coverage policy:** partial catalogs with a report, or a full-coverage gate per migrated
+   surface? Recommend partial until the migration list is closed.
+6. **Notification bridge:** `objc2-user-notifications` vs a tiny helper app? Prefer in-process; the
+   helper only if objc2 cannot receive the click in a GPUI app.
+7. **Tab dot semantics:** should a failed exit persist until the tab is activated, or fade after a
+   timeout? Recommend persist-until-viewed, matching the current unread attention.
+8. **Duplicate pane:** keep “duplicate” as a context-menu action after the header button becomes
+   Float/Dock? Recommend yes, but it is not required by 159.
+
+## 12. Non-goals
+
+- No Windows named-pipe/daemon transport (156F).
+- No new theme format, contrast policy or P3 palette (158).
+- No full UI redesign; the Rex screenshots are the reference, not a pixel contract.
+- No full translation of every string in this iteration; the first tranche plus the framework.
+- No terminal mouse reporting, TUI input or scroll-model changes (separate track).
+- No packaging changes except the verification scripts and README truthfulness.
+
+## 13. References
+
+- `docs/working/nexus-terminal-roadmap-152-158.md` — roadmap and 159 home.
+- `docs/working/nexus-terminal-iteration-158-working.md` — cleanup/perf and 158-A (Settings window).
+- `docs/working/nexus-terminal-iteration-154-working.md` — Rex settings, themes, deferred items.
+- `docs/working/nexus-terminal-iteration-156C-working.md`, `docs/adr/0050-layout-ownership-before-cli-mutation.md`
+  — layout ownership.
+- `docs/working/nexus-terminal-iteration-156D-working.md`, `docs/adr/0054-client-resolved-terminal-colors.md`
+  — client-resolved colors.
+- `docs/working/nexus-terminal-iteration-156E-working.md` — packaging and Windows/Linux evidence.
+- `docs/working/nexus-terminal-iteration-157-working.md` — remote transport and reconnect.
+- `crates/nexus-ui/src/workspace.rs`, `pane.rs`, `actions.rs`, `theme.rs`.
+- `crates/nexus-session/src/session.rs`, `terminal_surface.rs`, `ghostty_surface.rs`,
+  `tests/windows_powershell_integration.rs`.
+- `crates/nexus-domain/src/layout.rs`, `crates/nexus-activity/src/lib.rs`.
+- `crates/nexus-ssh/src/openssh.rs`, `crates/nexus-terminal/src/projection.rs`.
+- `crates/nexus-ui/src/desktop_notifications.rs`.
+- `scripts/visual_test.py`, `scripts/static-validate.py`.
+- External reference (local checkout, not a path in this repository): the InkVault i18n module,
+  `assets/locales/ru.json`, `scripts/i18n_catalog.py`, `scripts/i18n_task.py`.
+- Visual references: `tmp/rex2.png`, `tmp/rex_settings/6.png`.

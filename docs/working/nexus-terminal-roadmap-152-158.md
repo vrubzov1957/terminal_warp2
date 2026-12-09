@@ -1,5 +1,7 @@
-# Roadmap: iterations 152–158 (after 151 + follow-up)
+# Roadmap: iterations 152–159 (after 151 + follow-up)
 
+> The file name is historical: the roadmap now covers 152–159.
+>
 > **Document status: ACTIVE — 152 (`7c86022`), 153 (`f5758ee`, CI follow-ups `1864961`/`87d8c46`),
 > 154 (Rex feel, `05c98c5`), 155 and 156 are closed; 156A (CLI, `eded8d6` + `0ea7afe`) is closed.
 > 156B (tray) is planned; 156C-1 (lean model, daemon store), the 156C lifecycle/update stage
@@ -8,11 +10,17 @@
 > (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
 > CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned. 156E
 > (desktop packaging) is delivered; 156F (cross-platform daemon/multiplexer parity) is planned and
-> depends on 156E.**
+> depends on 156E. 159 (interface polish, localization and interaction parity) is planned in
+> `nexus-terminal-iteration-159-working.md`.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
-> iteration gets its own working document (152–158 exist, plus the 156A/B/C companions) and its own
+> iteration gets its own working document (152–159 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
 > moves the iteration, it does not get skipped.
+>
+> **Execution order:** 159 is recommended before the remaining 158 cleanup pass, because 158 closes
+> performance/cleanup budgets and those must be measured after the UI churn. The one overlap is
+> 158-A (the Settings window host): 159 writes the new settings pages behind the `SettingsView`
+> boundary, so 158-A is a move whether it runs before or after 159.
 
 ## 1. Where we are
 
@@ -48,6 +56,7 @@ Items from 151 and earlier that still have a home:
 | Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154 (Rex feel) |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
 | Windows named pipe + Linux daemon/multiplexer parity | 156E handoff, ADR-0048 | 156F (planned; `nexus-terminal-iteration-156F-working.md`) |
+| Tab activity signals, block boundaries, floating panes, themed menus, shortcuts, localization, notification click | request 2026-12-09 | 159 (planned; `nexus-terminal-iteration-159-working.md`) |
 
 ## 2. Order and dependencies
 
@@ -75,12 +84,21 @@ Items from 151 and earlier that still have a home:
               │
               ▼
         158 cleanup / perf / CI polish + 158-A Settings window
+              │
+              ▼
+        159 interface polish, localization and interaction parity
 ```
 
 156E (desktop packaging) is delivered and is the baseline for 156F. 156F is the
 cross-platform daemon/multiplexer follow-up: the Windows named-pipe transport, Linux parity and
 the decision for a Windows client to a remote Linux daemon. It is a 156 follow-up, not a
 renumbering of 157/158. See `nexus-terminal-iteration-156F-working.md`.
+
+159 is a separate iteration, not an extension of 158. 158 remains the cleanup/perf gate. The
+recommended execution order is 159 before the remaining 158 work, because cleanup measurements
+must follow the UI churn; 158-A (the Settings window host) may run before 159's settings stage,
+and 159 keeps its pages behind the `SettingsView` seam so 158-A is a move either way. See
+`nexus-terminal-iteration-159-working.md`.
 
 Rules:
 
@@ -90,8 +108,10 @@ Rules:
 - **154 before 155:** sessions and the daemon reuse the settings shell, theme registry and scroll
   model; landing them first avoids a second UI rewrite.
 - **155 before 156:** the daemon needs the `SessionRecord` owner and the tab/session persistence.
-- **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 155 then
-  bumps to 5 for session ownership. 155 Stage 0 reads the committed constant and does not assume 4.
+- **Schema numbering is sequential:** 152 may bump the topology to 4 for leaf metadata; 155 keeps
+  4 for session ownership (the committed constant is 4; the older “5” wording was corrected after
+  155). 159 bumps the topology to 5 and the daemon layout to 3 for floating panes. 155 Stage 0
+  reads the committed constant and does not assume a number.
   154 does not touch the topology schema; it migrates `AppearanceConfig` only.
 - **156A is closed:** the thin CLI, protocol 2, session mirror, PATH publish and packaging are in
   `nexus-terminal-iteration-156A-working.md`.
@@ -109,6 +129,10 @@ Rules:
 - **158 is primarily a cleanup/perf iteration:** it closes the budgets and regressions named by the
   153/154 reports. Its single carried-over feature is the separate Settings window (158-A); it is
   called out explicitly so it cannot disappear into “cleanup”. It must not absorb 156C.
+- **159 is the interface polish/localization iteration, not 158:** it exists because the
+  2026-12-09 request is a UI/UX, localization and interaction-correctness body of work, not cleanup.
+  It must not be folded back into 158. Its settings pages live behind the `SettingsView` seam so
+  158-A stays a move.
 
 ## 3. Iterations
 
@@ -263,6 +287,31 @@ Rules:
 - Exit gate: the specific budgets/regressions named in the 153–158 reports are closed; 158-A meets
   the acceptance checklist in its working doc or is explicitly moved to a numbered feature
   iteration (do not leave it as an unowned “later”).
+
+### 159 — Interface polish, localization and interaction parity
+
+- Working doc: `nexus-terminal-iteration-159-working.md` (created 2026-12-09 from the user's batch).
+- Goal: the chrome and the block timeline tell the truth and feel like Rex — tab activity signals
+  (blue running, red failed, green background success), a themed scroll-to-bottom affordance, a
+  real floating pane instead of “duplicate”, a clean/branch Git badge, accent maximize, themed
+  menus and confirmations, the private `P` badge, and the `Cmd+,`/`Cmd+.` settings entry.
+- Terminal correctness: the block freeze gets a prompt-row anchor recorded at the trusted `OSC 133;A`
+  boundary, implemented on **both** alacritty and Ghostty. This closes the coalesced SSH/ConPTY
+  prompt leak, the Windows extra `PS ` line and the macOS one-line empty body. Unknown exit codes
+  render neutral; a failed block uses a low-alpha theme `danger` fill.
+- Locale: a `nexus-i18n` crate with English-as-message-id, a Russian catalog, a
+  developer/translator round trip (`scripts/i18n_task.py`, `scripts/i18n_catalog.py`) and a
+  Settings language row that appears only when a catalog exists.
+- Settings: editable shortcuts (Rex `Record Shortcut` layout) through `clear_key_bindings` +
+  `bind_keys`, and a type scale (smaller tooltips, slightly larger tabs) derived from the UI font
+  size.
+- Composer: an idle placeholder and a caret choice (accent color; block shape subject to the
+  Stage 0 spike). Notifications: a real macOS notification bridge so a click opens the terminal and
+  the finished tab, not Script Editor.
+- Exit gate: every E item in the working doc has its acceptance evidence; the macOS 904/78/0 gate,
+  Windows 900/79/0 gate and Linux package/CLI checks stay green; visual evidence per stage.
+- Effort: 2 iterations. If it exceeds the budget, split into 159-1 (chrome, blocks, menus, composer)
+  and 159-2 (floating, Git, shortcuts, localization, notifications); do not renumber 158.
 
 ## 4. What "done" means for this arc
 
