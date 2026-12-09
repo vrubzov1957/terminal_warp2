@@ -695,9 +695,16 @@ class Session:
             self.done.set()
             return None
         if self.proc is not None:
-            if self.quit_after_ms > 0:
+            # Both lifecycle hooks ask the GUI to exit on its own: a normal application quit and
+            # the Windows window-close path (which also quits). Waiting for that path is the
+            # point of the test, so do not terminate the process before it fires.
+            if self.quit_after_ms > 0 or (
+                sys.platform == "win32" and self.close_window_after_ms > 0
+            ):
                 try:
-                    code = self.proc.wait(timeout=15.0)
+                    code = self.proc.wait(
+                        timeout=max(15.0, self.close_window_after_ms / 1000.0 + 10.0)
+                    )
                     self.done.set()
                     return code
                 except subprocess.TimeoutExpired:
@@ -718,10 +725,14 @@ class Session:
                     return self.proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     return None
-        if self.quit_after_ms > 0:
+        if self.quit_after_ms > 0 or (
+            sys.platform == "win32" and self.close_window_after_ms > 0
+        ):
             # The GUI was asked to quit through the same AppKit path as Dock → Quit. Let it
             # finish and reap it; a timeout falls back to SIGTERM so a broken build cannot hang CI.
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + max(
+                15.0, self.close_window_after_ms / 1000.0 + 10.0
+            )
             while time.monotonic() < deadline:
                 try:
                     waited, status = os.waitpid(self.pid, os.WNOHANG)
