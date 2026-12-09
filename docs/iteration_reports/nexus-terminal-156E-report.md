@@ -141,7 +141,7 @@ iteration.
 | Linux packaged `nexus version` / `nexus whoami` / `nexus ls` | passed | `nexus 0.3.0`, protocol 4, platform linux; a real daemon accepted `whoami` and `ls` over the packaged Unix socket. |
 | Windows visual harness run (interactive session 1) | passed | exit 0; 25 app captures; `initial.png` 1920x1200 and `after.png` 2000x1400 after the 1000x700 resize; the pane submitted `1..20` and completed with exit 0. |
 | `python3 scripts/static-validate.py` | passed | 89,343 files; packaging and manifest contracts satisfied. |
-| `git ls-files --eol` | passed | 904 tracked text files report `i/lf`; no CRLF sources remain. |
+| `git ls-files --eol` | passed | 905 tracked text files report `i/lf`; no CRLF sources remain. |
 | `bash -n scripts/package-macos.sh scripts/package-windows.sh scripts/package-linux.sh scripts/lib/package.sh` | passed | Shell syntax. |
 
 ## Commands
