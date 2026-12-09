@@ -768,7 +768,17 @@ fn leave_dead_alternate_screen(state: &mut TerminalSurfaceState) -> bool {
 
 fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: BlockId) {
     let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
-    let anchor_absolute = state.scroll_total.saturating_add(cursor_line);
+    let cursor_absolute = state.scroll_total.saturating_add(cursor_line);
+    // The trusted C boundary is the output start and can never sit above the submit anchor
+    // (the row after the prompt). ConPTY can deliver the marker before the echoed command row,
+    // so the cursor is still on the prompt when C arrives; accepting that row would freeze the
+    // prompt and command echo into the block. Keep the conservative `begin_block` row as a floor.
+    let anchor_absolute = state
+        .anchors
+        .get(&block_id)
+        .map_or(cursor_absolute, |anchor| {
+            cursor_absolute.max(anchor.absolute_line)
+        });
     state.active_block = Some(block_id);
     let geometry_epoch = state.geometry_epoch;
     state.anchors.insert(
@@ -1609,6 +1619,13 @@ fn frame_for_block_locked(
     let anchor = match anchor {
         Some(anchor) if anchor.geometry_epoch == state.geometry_epoch => {
             let mut anchor = anchor;
+            if prompt_under_cursor {
+                // The deferred settle path is the only one where the output rows arrive after
+                // the trusted markers. Damage from those late rows can lower `min` onto the
+                // prompt/echo row that sits above the submit anchor; the block must start at the
+                // output boundary, never above it.
+                anchor.min_absolute_line = anchor.min_absolute_line.max(anchor.absolute_line);
+            }
             // `prompt_under_cursor` is the deferred-completion settle path. Windows ConPTY
             // delivers the markers before the output rows, so the A row recorded earlier is
             // stale; by settle time the row under the cursor is the prompt the shell drew after
@@ -2907,6 +2924,39 @@ mod tests {
             plain,
             vec!["line1".to_owned(), "line2".to_owned()],
             "the settle path must keep the rows that arrived after the markers"
+        );
+    }
+
+    #[test]
+    fn conpty_marker_before_echo_keeps_the_prompt_and_echo_out_of_the_block() {
+        // On Windows ConPTY the trusted C can arrive before the echoed command row. The cursor is
+        // still on the prompt row, so trusting it verbatim would put "PS C:\...> command" into the
+        // frozen body. The submit anchor (row after the prompt) is the floor for the output start.
+        let surface = AlacrittySurface::new(
+            TerminalDimensions {
+                cols: 60,
+                rows: 8,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        let block = BlockId::new();
+        surface.advance(b"PS C:\\Users\\User> ");
+        let _ = surface.begin_block(block);
+        // C arrives before the echo rows.
+        let _ = surface.confirm_active_block_output_boundary_at_cursor();
+        // The rows land: prompt + echo on the submit row, then the output, then the next prompt.
+        surface.advance(b"Write-Output 'one-line'\r\none-line\r\nPS C:\\Users\\User> ");
+        let frame = surface.frame_for_completed_block(100, Some(2), true);
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(plain, vec!["one-line".to_owned()], "{plain:?}");
+        assert!(
+            plain.iter().all(|line| !line.contains("PS ")),
+            "the prompt/echo row leaked into the block: {plain:?}"
         );
     }
 
