@@ -373,11 +373,11 @@ impl ScrollMode {
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceMode {
     /// Follow the operating system appearance.
-    #[default]
     System,
     /// Always use `light_theme`.
     Light,
     /// Always use `dark_theme`.
+    #[default]
     Dark,
 }
 
@@ -432,7 +432,7 @@ impl Default for AppearanceConfig {
         Self {
             theme: String::new(),
             sync_with_os: false,
-            appearance_mode: AppearanceMode::System,
+            appearance_mode: AppearanceMode::Dark,
             dark_theme: crate::theme::DEFAULT_DARK_THEME.to_owned(),
             light_theme: crate::theme::DEFAULT_LIGHT_THEME.to_owned(),
             window_opacity: 1.0,
@@ -2110,7 +2110,7 @@ keep_command_bar_for_short_commands = false
     fn iteration_154_defaults_use_merino_and_line_scrolling() {
         let config = AppConfig::default();
         assert!(config.appearance.theme.is_empty());
-        assert_eq!(config.appearance.appearance_mode, AppearanceMode::System);
+        assert_eq!(config.appearance.appearance_mode, AppearanceMode::Dark);
         assert_eq!(config.appearance.dark_theme, "merino-dark");
         assert_eq!(config.appearance.light_theme, "merino-light");
         assert_eq!(config.terminal.scroll_mode, ScrollMode::Line);

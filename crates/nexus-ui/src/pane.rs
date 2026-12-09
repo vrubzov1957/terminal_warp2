@@ -6814,6 +6814,14 @@ impl PaneView {
                         this.snapshot.status,
                         this.snapshot.interaction_mode,
                     );
+                    tracing::debug!(
+                        target: "nexus::bootstrap",
+                        status = ?this.snapshot.status,
+                        interaction_mode = ?this.snapshot.interaction_mode,
+                        current = ?this.session_bootstrap_phase,
+                        next = ?next_bootstrap_phase,
+                        "bootstrap phase from snapshot"
+                    );
                     let previous_bootstrap_phase = this.session_bootstrap_phase;
                     let next_stable_phase = stabilized_bootstrap_phase(
                         previous_bootstrap_phase,
