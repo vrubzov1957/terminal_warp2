@@ -95,6 +95,9 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-09 | `scripts/cargo-nexus.sh check -p nexus-cli -p nexus-skills -p nexus-cactus-runtime` | passed | portable-path changes compile |
 | 2026-12-09 | `python3 scripts/static-validate.py` | passed | `packaging_contracts()` active |
 | 2026-12-09 | Windows `cargo test --workspace` | failed (compile) | `nexus-client` called macOS-only `launch_daemon` and Unix-only `nexus_process::current_uid`; both fixed with non-macOS/`not(unix)` fallbacks |
+| 2026-12-09 | Windows `cargo test --workspace` (second run) | failed (environment) | `cl.exe` compiled `signal-hook` without `INCLUDE`/`LIB`; the SSH shell did not source `VsDevCmd.bat`. Re-running through the MSVC developer environment |
+| 2026-12-09 | `just package-macos` | passed | release build; `verify-package.py macos` 15 checks; archive rewritten |
+| 2026-12-09 | `NEXUS_VISUAL_TEST_SKIP_BUILD=1 scripts/visual-test.sh --out /tmp/nexus-vis-smoke --wait 4 --command 'echo harness-ok'` | passed | macOS PTY path unchanged: 11 app captures and `initial.png` |
 | 2026-12-09 | `cargo metadata --offline --config 'resolver.lockfile-path="Cargo.lock"'` | passed | refreshed the tracked root lockfile for the `nexus-skills → nexus-domain` edge |
 | 2026-12-09 | `python3 scripts/static-validate.py` | passed | 85,497 files; packaging and lockfile contracts satisfied |
 | 2026-12-09 | `python3 -m py_compile scripts/visual_test.py` | passed | Windows Popen/capture path added; macOS PTY path preserved |
