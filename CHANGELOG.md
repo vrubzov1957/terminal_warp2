@@ -1,3 +1,34 @@
+# Iteration 159 — Interface polish, localization and interaction parity
+
+- **Composer selectors are compact.** Tab completion now shares the Cmd+T/Cmd+R single-line
+  geometry: no header, footer or two-sided badges, one row per candidate, the terminal mono family
+  and the composer text size. Non-selected rows have a pointer hover.
+- **Tab activity is one projection.** Running/blue, successful/green and failed/red dots come from
+  `PaneView::tab_activity()`; unread survives repaint and is acknowledged only by activating the
+  tab.
+- **Shortcuts are user data.** A Rust `SHORTCUTS` registry plus `AppConfig.shortcuts` drives the
+  Settings recorder, conflict validation, per-row/all reset, filtering and a Lua export; live
+  recording rebuilds only the owned GPUI bindings. ADR-0056.
+- **Localization is incremental and audited.** `nexus-i18n` has English ids, a Russian catalog and
+  `tr`/`tr_args`; the Settings language row appears only when a catalog exists. The catalog covers
+  the palette, settings, menus and idle composer (28/68 ids); the audit fails only on dead keys,
+  duplicates, empty values and placeholder mismatch. ADR-0059.
+- **Block boundaries are prompt-anchored.** Trusted `OSC 133;A` names the next prompt row; the
+  freeze clamps there on both VT engines and emits an empty body for `true`. ConPTY's
+  marker-before-rows order is handled by the submit-row floor and the deferred-settle override.
+  ADR-0060.
+- **Floating panes, git badge, type scale, notifications.** The header button floats a leaf without
+  removing it from `SplitTree` (drag/resize/clamp; persistence deferred to 160-F). The git chip
+  shows the branch when clean and counts when dirty and polls a 2 s `.git` signature instead of
+  spawning git. `TextScale`/`rem` move tabs, headers, settings and tooltips together; the terminal
+  cursor honours Block/Beam/Underline tokens. macOS completion notifications route a click back to
+  the finished pane. ADR-0057/0061/0062/0063/0058.
+- **Windows, macOS and WSL verified.** macOS: 80 workspace suites, 0 failed. Windows: 5/5
+  PowerShell integration tests (real ConPTY), clippy and fmt clean. WSL Ubuntu: session/i18n
+  check, 78 session tests and the `nexus-ui`/`nexus-app` check pass on the same commit.
+- **Icon candidates.** Five bright OKLCH-gradient variants and a contact sheet live in
+  `assets/icons/candidates/`; the shipping ICNS is untouched until a winner is chosen.
+
 # Iteration 156E — Desktop packaging completeness
 
 - **Every desktop artifact carries the full runtime.** The macOS `.app`/zip contain the GUI,

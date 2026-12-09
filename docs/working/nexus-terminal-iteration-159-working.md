@@ -1,7 +1,8 @@
 # Working document: iteration 159 — interface polish, localization and interaction parity
 
-> **Document status: IN PROGRESS — implementation started 2026-12-09.**
-> Started: 2026-12-09 · Last updated: 2026-12-09 (implementation checkpoint 3)
+> **Document status: DELIVERED on macOS and Windows — PARTIAL for E9 persistence (→ 160-F),
+> the Ghostty one-line matrix (needs the prebuilt library) and localization coverage (28/68).**
+> Started: 2026-12-09 · Last updated: 2026-12-09 (implementation checkpoint 4)
 > Roadmap: `docs/working/nexus-terminal-roadmap-152-158.md` (the roadmap now covers 152–159; the
 > file name is historical).
 > Predecessors: 152/153 (tabs, focus, Ghostty), 154 (Rex settings and themes), 156C (daemon-owned
@@ -59,7 +60,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | E12 | Git badge: dirty as now; clean repository shows only the branch name; no repository hides the badge; clean click opens Git Review (empty) | Dirty shows counts; clean shows `branch`; detached shows a short hash or is hidden; no repo hides the chip; clicking clean opens an empty-state review | done (code + unit test; visual check pending) | Header renders only `git_changes_summary()` (`pane.rs` ~8235) which is `Some` even with zero changes and prints no branch; `git_changes_badge` is test-only (`pane.rs` ~28220) |
 | E13 | Live Git updates when the branch changes from the CLI | A `git checkout` in the pane updates the badge within 1–2 s; creating/removing `.git` switches the badge; tests use a temp repo | done (2 s signature watch + unit test) | `request_git_refresh` (~9721) refreshes on cwd/completed-block change with a 1.5 s cache; no external-change poll/watch |
 | E14 | Block separators are sometimes skipped on SSH and Windows: `ls` output and the next `root@host:~#` land together | A coalesced `echo + C + output + D + A + PS1` chunk freezes only the output on both VT engines; the SSH fixture repeats 50 times with no prompt leak | done (code + default-engine test; Ghostty feature test blocked) | Existing alacritty test `coalesced_completion_chunk_does_not_freeze_prompt_rows_into_block` (`terminal_surface.rs` ~2677); the Ghostty surface ignores the prompt arguments (`ghostty_surface.rs` ~502) |
-| E15 | Windows shows an extra `PS C:\…>` line after a command's output | A one-line and a five-line command freeze without a `PS ` line; the existing Windows integration test is strengthened and repeated | implemented (prompt anchor; one-line ×5 test added; Windows run pending) | `windows_powershell_integration.rs` asserts no `PS ` for five lines; the new `windows_powershell_one_line_output_never_leaks_the_next_prompt` covers a one-line command repeated five times |
+| E15 | Windows shows an extra `PS C:\…>` line after a command's output | A one-line and a five-line command freeze without a `PS ` line; the existing Windows integration test is strengthened and repeated | done (Windows: 5/5 integration tests pass) | `windows_powershell_integration.rs` asserts no `PS ` for five lines and runs a one-line command five times; the ConPTY marker-before-echo/rows order is handled by the anchor floor + deferred settle override |
 | E16 | macOS one-line commands (`pwd`, `whoami`, `hostname`) show an empty body | Each of `pwd`, `whoami`, `hostname`, `true` produces the correct body (one line, or genuinely empty for `true`) on Ghostty and alacritty, 20 runs each | implemented for alacritty (20 repeats × 4 commands); Ghostty run pending prebuilt library | Trusted A anchor + unconditional clamp + explicit empty range; `coalesced_one_line_commands_never_freeze_the_prompt_across_repeats` passes on alacritty |
 | E17 | Maximize button uses the theme accent when maximization is active; pressing split cancels maximize and returns to normal grouping; animate it | The maximize icon is accent-filled while `tab.maximized == Some(pane)`; split/duplicate/dock clears it with the same spring as unmaximize; the transition is captured | done (code; animation measurement pending) | `toggle_maximize_pane` ~8956; `render_pane_header` does not receive `maximized`; `split_focused_pane` ~8433 does not clear it; only unmaximize seeds springs |
 | E18 | Over SSH, verify that the command exit code can be read so failed blocks can be red | Enhanced remote Bash reports `exit_code` for `false`; unknown codes render neutral, never green; classic/third-party modes are documented | done (code + unit test; remote e2e pending) | Remote Bash integration emits `133;D;$status` (`nexus-ssh/src/openssh.rs` ~300–360); projection parses it (`projection.rs` ~915); `status_color` treats `None` as success today |
@@ -73,6 +74,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | E26 | Clicking a macOS notification opens the terminal and the finished tab, not Script Editor | A notification click activates Nexus, brings the window forward, selects the tab/pane; works with the window closed/minimized; permission-denied falls back to the in-app toast | done (code; bundled-app click test pending) | `desktop_notifications.rs` uses `/usr/bin/osascript display notification` (~83–98), which macOS attributes to Script Editor |
 | E27 | Tab-completion selector is the old loaded two-sided card, unlike Cmd+T quick open | The selector above the composer is compact and single-line: no header/footer/two-sided badges, one row per candidate, terminal mono family and the same text size as the composer; Cmd+T/Cmd+R stay identical | done (code + screenshots `nexus-visual-tab-after3`, `nexus-visual-quickopen-after2`) | Added from the 2026-12-09 review; it was not in the original batch. `render_overlay` used the non-minimal layout for `OverlayKind::Completion` |
 | E28 | No pointer hover on selector rows above the composer | Hovering a non-selected row raises its surface in Tab completion, Cmd+T quick open and Cmd+R history; the hovered row is distinct from the accent-selected row | done (code; pointer screenshot is subtle) | `render_overlay` rows only had `on_click`; no `.hover` background |
+| E29 | A bright Rex-like application icon (low priority, can be selected later) | Several modern OKLCH-gradient candidates with a real terminal mark sit next to the current icon; the shipping ICNS is untouched until a winner is chosen | done (5 candidates + preview) | Added from the 2026-12-09 review; `assets/icons/candidates/`, `tools/icons/generate_icon_variants.py`, `just icons-variants` |
 
 ## 3. Initial repository state
 
@@ -1103,7 +1105,7 @@ Fix: `frame_for_completed_block` now treats `prompt_under_cursor = true` (the de
 as authoritative and replaces the stored A row with the current cursor row before clamping. A
 stale trusted anchor no longer wins over the prompt the shell actually drew under the cursor.
 Added `deferred_settle_prefers_the_prompt_under_the_cursor_over_a_stale_anchor` in
-`terminal_surface.rs`; the macOS `nexus-session` suite is green (77 tests).
+`terminal_surface.rs`; the macOS `nexus-session` suite is green (78 tests).
 
 Also fixed the Windows-only clippy gate: `nexus-output-store`'s non-Unix `secure_directory` /
 `secure_file` keep the Unix signature and now carry
@@ -1156,10 +1158,32 @@ Evidence: `/tmp/nexus-visual-tab-before` (old loaded card), `/tmp/nexus-visual-t
 | Visual: `/tmp/nexus-visual-tab-before` → `-tab-after3` | old loaded card → compact mono single-line selector |
 | Visual: `/tmp/nexus-visual-quickopen-after2` | Cmd+T keeps the same compact geometry and mono size |
 
-### 17.4 Remaining after checkpoint 4
+### 17.4 WSL Linux verification
 
-1. Re-run the Windows integration suite and clippy after the two ConPTY fixes above.
-2. Ghostty run of the one-line matrix on a host with `libghostty-vt`.
-3. WSL Linux build/test of the same commit.
-4. Remaining visual screenshots listed in 16.4 and the frame-budget hover measurement.
-5. Report, CHANGELOG, roadmap.
+Same commit (`e652c42`), shallow clone on ext4 (not `/mnt/d`), Rust 1.99.1:
+
+| Command | Result |
+|---|---|
+| `check -p nexus-session -p nexus-i18n -p nexus-output-store` | passed |
+| `test -p nexus-session --lib` | 78 passed, 0 failed |
+| `check -p nexus-ui -p nexus-app` | passed (2 m 36 s) |
+
+### 17.5 Icon candidates (low priority)
+
+Four bright candidates were generated next to the shipping icon; `assets/icons/NexusTerminal.icns`
+and the current PNG/SVG are untouched. Stops are authored in OKLCH and converted to sRGB by
+`tools/icons/generate_icon_variants.py`, which emits SVG plus 1024/512/256 PNGs and a contact sheet.
+Variants: Aurora (pink→violet→cyan→mint), Solar Flare (lime→amber→coral→pink), Electric
+(blue→cyan→mint), Lagoon Glass (teal→blue→violet with a translucent inner panel) and Orchid
+(magenta→pink→orange→amber). Each has a white terminal mark, a subtle accent cursor dot, a glass
+sheen, low-opacity grain and the macOS squircle radius. Regenerate with `just icons-variants` /
+`make icons-variants`. The preview is `assets/icons/candidates/preview.png`; selection is deferred.
+
+### 17.6 Remaining after checkpoint 4
+
+1. Ghostty run of the one-line matrix on a host with `libghostty-vt`.
+2. Floating-pane persistence (E9) — designed for 160-F.
+3. Remaining visual screenshots listed in 16.4 and the frame-budget hover measurement.
+4. Bundled-`.app` notification click test.
+5. Widen the Russian catalog beyond 28/68 ids.
+6. Report/CHANGELOG/roadmap are written; icon selection is deferred.

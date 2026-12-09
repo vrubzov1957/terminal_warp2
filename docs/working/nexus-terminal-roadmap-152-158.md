@@ -10,8 +10,10 @@
 > (protocol 4, codec v2, manual migration); 157 (remote) is partially delivered (transport, install,
 > CLI/GUI sessions, restore, three-attempt reconnect); 158 (cleanup) remains planned. 156E
 > (desktop packaging) is delivered; 156F (cross-platform daemon/multiplexer parity) is planned and
-> depends on 156E. 159 (interface polish, localization and interaction parity) is planned in
-> `nexus-terminal-iteration-159-working.md`.**
+> depends on 156E. 159 (interface polish, localization and interaction parity) is delivered on
+> macOS and Windows, with floating-pane persistence deferred to 160-F, the Ghostty one-line matrix
+> pending a prebuilt `libghostty-vt`, and localization coverage at 28/68 ids. See
+> `nexus-terminal-iteration-159-report.md`.**
 > Written 2026-12-07 after `f8f5d26` (151 + split follow-up); revalidated after 152 and 156A. Each
 > iteration gets its own working document (152–159 exist, plus the 156A/B/C companions) and its own
 > report/ADR. Dates are expressed as order and effort, not calendar promises; a gate that fails
@@ -56,7 +58,7 @@ Items from 151 and earlier that still have a home:
 | Rex line-scrolling feature flag (`line` default, `smooth` opt-in) | Rex evaluation 2026-12-08 | 154 (Rex feel) |
 | CI beyond the manual macOS workflow | ADR 0039/0043 | 153 Stage 1 (blocks the Ghostty flip) |
 | Windows named pipe + Linux daemon/multiplexer parity | 156E handoff, ADR-0048 | 156F (planned; `nexus-terminal-iteration-156F-working.md`) |
-| Tab activity signals, block boundaries, floating panes, themed menus, shortcuts, localization, notification click | request 2026-12-09 | 159 (planned; `nexus-terminal-iteration-159-working.md`) |
+| Tab activity signals, block boundaries, floating panes, themed menus, shortcuts, localization, notification click | request 2026-12-09 | 159 (delivered; `nexus-terminal-iteration-159-report.md`) |
 
 ## 2. Order and dependencies
 
@@ -290,7 +292,10 @@ Rules:
 
 ### 159 — Interface polish, localization and interaction parity
 
-- Working doc: `nexus-terminal-iteration-159-working.md` (created 2026-12-09 from the user's batch).
+- Working doc: `nexus-terminal-iteration-159-working.md`. Report:
+  `nexus-terminal-iteration-159-report.md`. **Delivered** on macOS and Windows; the remaining
+  items are floating-pane persistence (160-F), the Ghostty one-line matrix (needs the prebuilt
+  library) and a wider Russian catalog.
 - Goal: the chrome and the block timeline tell the truth and feel like Rex — tab activity signals
   (blue running, red failed, green background success), a themed scroll-to-bottom affordance, a
   real floating pane instead of “duplicate”, a clean/branch Git badge, accent maximize, themed

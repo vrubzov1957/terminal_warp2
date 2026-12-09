@@ -173,5 +173,9 @@ icons:
 icons-check:
     uv run --project tools/icons python tools/icons/generate_icons.py --check
 
+# Generate bright OKLCH gradient candidates next to the shipping icon (does not replace it).
+icons-variants:
+    uv run --project tools/icons python tools/icons/generate_icon_variants.py
+
 stress mode="lines":
     ./scripts/stress.sh {{mode}}
