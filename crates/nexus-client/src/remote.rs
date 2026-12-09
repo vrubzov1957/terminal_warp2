@@ -641,14 +641,17 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
         .arg("ConnectTimeout=10")
         .arg(&ssh.destination)
         .arg(
-            "sh -lc 'if command -v nexus-daemon >/dev/null 2>&1; then exec nexus-daemon \
-             --print-endpoint; elif [ -x \"$HOME/.local/bin/nexus-daemon\" ]; then exec \
-             \"$HOME/.local/bin/nexus-daemon\" --print-endpoint; else echo \
-             NEXUS_DAEMON_MISSING >&2; exit 127; fi'",
+            "if [ -x \"$HOME/.local/bin/nexus-daemon\" ]; then exec \
+             \"$HOME/.local/bin/nexus-daemon\" --print-endpoint; elif command -v \
+             nexus-daemon >/dev/null 2>&1; then exec nexus-daemon --print-endpoint; else \
+             echo NEXUS_DAEMON_MISSING >&2; exit 127; fi",
         )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     tunnel_debug(format!(
         "endpoint command: {:?} {:?}",
         command.get_program(),
@@ -1088,6 +1091,9 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .stdin(Stdio::from(file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
+        command.arg("-v");
+    }
     tunnel_debug(format!(
         "endpoint command: {:?} {:?}",
         command.get_program(),
