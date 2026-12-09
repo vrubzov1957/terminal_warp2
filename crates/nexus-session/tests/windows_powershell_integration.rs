@@ -175,11 +175,15 @@ fn windows_powershell_completes_a_block_submitted_through_the_composer() {
         .expect("submit a command through the composer path");
     wait_for_text(&io, "6*7=42", Duration::from_mins(1));
 
+    // `command_started` intentionally switches to inline passthrough while the command runs and
+    // only the next prompt marker returns to NativePrompt. Wait for that settled state, otherwise
+    // the assertion races the prompt that follows the completed block.
     let completed = wait_for_snapshot(&io, Duration::from_mins(1), |snapshot| {
-        snapshot
-            .blocks
-            .iter()
-            .any(|block| block.status == BlockStatus::Completed)
+        snapshot.interaction_mode == InteractionMode::NativePrompt
+            && snapshot
+                .blocks
+                .iter()
+                .any(|block| block.status == BlockStatus::Completed)
     });
     let block = completed
         .blocks
