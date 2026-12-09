@@ -277,7 +277,7 @@ mod tests {
         let endpoint = endpoint(directory.path(), "round-trip.sock");
         let listener = bind(&endpoint).expect("bind");
 
-        let mut first = connect(&endpoint).expect("first connect");
+        let first = connect(&endpoint).expect("first connect");
         let mut server_first = accept_with_retry(&listener);
         let mut first_writer = try_clone(&first).expect("clone first");
         first_writer.write_all(b"hello").expect("write");
