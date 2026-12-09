@@ -525,6 +525,9 @@ class Session:
     # 0 keeps the harness-owned SIGTERM stop used by every run before iteration 156's lifecycle
     # fix. The app-quit path is the one that used to reap the daemon through loginwindow.
     quit_after_ms: int = 0
+    # >0 closes the last window through the normal window path. On Windows the GUI then quits,
+    # but a daemon-backed PTY must keep running for the relaunch.
+    close_window_after_ms: int = 0
     chunks: list[bytes] = field(default_factory=list)
     capture_interval_ms: int = 500
     capture_limit: int = 240
@@ -587,6 +590,11 @@ class Session:
             **(
                 {"NEXUS_VISUAL_TEST_QUIT_AFTER_MS": str(self.quit_after_ms)}
                 if self.quit_after_ms > 0
+                else {}
+            ),
+            **(
+                {"NEXUS_VISUAL_TEST_CLOSE_WINDOW_AFTER_MS": str(self.close_window_after_ms)}
+                if self.close_window_after_ms > 0
                 else {}
             ),
             **(
@@ -1185,6 +1193,15 @@ def main() -> int:
             "with SIGTERM; the daemon must survive this path"
         ),
     )
+    parser.add_argument(
+        "--close-window-after-ms",
+        type=int,
+        default=0,
+        help=(
+            "close the GUI window through the normal window path after N ms; with --daemon and "
+            "--relaunch this proves the daemon and its PTY survive a window close"
+        ),
+    )
     parser.add_argument("--keep-home", action="store_true", help="keep the isolated HOME tree")
     parser.add_argument(
         "--capture-interval-ms",
@@ -1321,6 +1338,7 @@ def main() -> int:
         topology_path=out / "topology-run1.json",
         daemon=args.daemon,
         quit_after_ms=max(0, args.quit_after_ms),
+        close_window_after_ms=max(0, args.close_window_after_ms),
         capture_interval_ms=max(1, args.capture_interval_ms),
         capture_limit=max(1, args.capture_limit),
     )
@@ -1555,6 +1573,7 @@ def main() -> int:
         "memory": memory,
         "exit_status": exit_status,
         "requested_backend": "daemon" if args.daemon else "default",
+        "close_window_after_ms": args.close_window_after_ms,
         "daemon_active": session.daemon_pid is not None,
         "daemon_pid": session.daemon_pid,
         "log_tail": log_tail(log_path),

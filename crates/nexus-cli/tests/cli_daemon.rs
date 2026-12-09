@@ -119,10 +119,22 @@ fn connect_with_retry(endpoint: &Path) -> DaemonClient {
 }
 
 fn shell_spec(home: &Path) -> PaneSpawnSpec {
+    // `nexus whoami` runs inside the pane, so the CLI binary directory must be on PATH even when
+    // the test runner did not export it.
+    let mut paths = Vec::new();
+    if let Some(directory) = Path::new(env!("CARGO_BIN_EXE_nexus")).parent() {
+        paths.push(directory.to_path_buf());
+    }
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(paths)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or_default();
     PaneSpawnSpec::LocalShell {
         shell: shell_config(),
         cwd: home.to_path_buf(),
-        environment: Vec::new(),
+        environment: vec![("PATH".to_owned(), path)],
         environment_remove: Vec::new(),
     }
 }
@@ -449,4 +461,40 @@ fn missing_daemon_is_exit_4() {
     let output = nexus(&missing, &["status"]);
     assert_eq!(output.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot reach"));
+}
+
+#[test]
+fn cli_server_stop_ends_the_daemon() {
+    let Some(daemon_binary) = daemon_binary() else {
+        eprintln!("skipping CLI e2e: build nexus-daemon first (full workspace test does)");
+        return;
+    };
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("stop.sock");
+    let _daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    let client = connect_with_retry(&endpoint);
+    drop(client);
+
+    let status = nexus(&endpoint, &["status", "--json"]);
+    assert!(status.status.success(), "status before stop must succeed");
+
+    let stop = nexus(&endpoint, &["server", "stop"]);
+    assert!(
+        stop.status.success(),
+        "server stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let after = nexus(&endpoint, &["status"]);
+        if after.status.code() == Some(4) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not stop after `nexus server stop`: {}",
+            String::from_utf8_lossy(&after.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

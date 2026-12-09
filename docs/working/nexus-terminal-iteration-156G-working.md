@@ -280,3 +280,21 @@ The full decision is ADR-0064; ADR-0048 was updated to point at it.
 3. Add the acceptance profile to `scripts/visual_test.py` and capture the evidence.
 4. Run the Windows workspace gates and the package verifier; then re-run the macOS regression.
 5. Update the Windows README, 156F status, report and CHANGELOG.
+
+### 11.5 Acceptance harness
+
+`scripts/visual_test.py` already had `--daemon` and `--relaunch`. It gained
+`--close-window-after-ms`, which calls the app's normal `window.remove_window()` path instead of
+killing the process, so the Windows run proves the actual acceptance scenario:
+
+```sh
+python scripts/visual_test.py --out tmp/win-daemon-156g \
+  --binary target/debug/nexus-terminal.exe --daemon \
+  --command-startup-ms 6000 --command "ping -n 60 127.0.0.1" \
+  --wait 1 --screenshot run1=15 \
+  --close-window-after-ms 20000 \
+  --relaunch --relaunch-wait 15 --keep-home
+```
+
+The manifest must show `daemon_active=true`, `daemon_pid`, and
+`restored.daemon_pid_reused=true`; the restored capture must show a later `icmp_seq`.
