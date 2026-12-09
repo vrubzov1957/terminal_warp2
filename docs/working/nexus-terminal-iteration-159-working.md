@@ -1278,7 +1278,8 @@ in `assets/icons/candidates/preview.png`; the shipping ICNS is unchanged.
 | `test -p nexus-ssh` | passed |
 | `test -p nexus-session --test shell_integration_zsh` | 1 passed |
 | `i18n_catalog.py --check --report` | 28/68 (41.2 %), no dead keys |
-| `generate_icon_variants.py --check` | 45 files |
+| `static-validate.py` | passed (132 896 files) |
+| `generate_icon_variants.py --check` | 53 files |
 
 ### 18.9 Windows final verification (commit `ce07c2c`)
 
