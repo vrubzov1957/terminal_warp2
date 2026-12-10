@@ -16,7 +16,8 @@ smoke test remains. The manual follow-up also traced the earlier row loss and
 the unreliable Ctrl+C to the diagnostic probes, not the product. Two operational fixes are
 included: the GUI now retires a same-version daemon that started before the installed binary, and
 packaging no longer prompts for the optional Cactus runtime unless its feature is enabled (see the
-follow-up sections).
+follow-up sections). A post-163 follow-up then fixed the remaining flaky first-row loss and the
+transient-prompt leak; the trusted `C` boundary is now authoritative on Unix (ADR-0072).
 
 The first defect — a missing render-state acknowledgement in the Ghostty wrapper — explained the
 original one-row freeze and is fixed. The packaged build test then showed a **second layer**: on a
@@ -115,6 +116,10 @@ Details: working document §4.7, §4.10 and §8.1.
 | `scripts/check.sh` | passed | `CHECK_EXIT=0` (static validators, `cargo fmt --check`, check, clippy `-D warnings`, full test suite) |
 | `scripts/check.sh` (after the second layer) | passed | `CHECK_EXIT=0`; 82 `test result: ok` lines |
 | `scripts/package-macos.sh` | passed | build **318**; `verify-package.py` 19 checks + `dist/Nexus-Terminal-macos-unsigned.zip`; installed to `/Applications/Nexus Terminal.app` |
+| real-profile repro (p10k transient prompt), 3 runs × 8 commands | passed after fix | before: first `pwd` 0 lines, `❯ pwd` stored as body; after: every `pwd` 1 line, every `seq 1 6` 6, no chrome |
+| `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty --lib` | passed | 97 tests, including the Unix boundary/minimum-reset and ConPTY floor regressions |
+| `scripts/check.sh` (follow-up) | passed | `CHECK_EXIT=0` (`tmp/check-162-followup2.log`) |
+| `./scripts/package-macos.sh` (follow-up) | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332); 19 verifier checks; no Cactus prompt |
 | Installed build 318 with `nexus-progress-test.rb full 45` | failed | four of six live rows; the log's `output_lines=4` is the resident preview, the block total was 8; see §4.6 and §4.8 |
 | `ruby tmp/nexus-render-probe.rb <mode> 6` (six dialects, installed build) | inconclusive | engine cursor correct in every mode (`cpr_after=…;1`); the missing rows are the old probe's summary clamp and the `tall` staircase is its raw-mode (`OPOST` off) output; see §4.7 |
 | libghostty-vt 1.0.2 source study (temp checkout) | done | `wrap`/`wrap_continuation` semantics, `linefeed` keeps the column, render state becomes `FULL` on any dirty flag/scroll, `clean` clears both flag layers |
@@ -287,6 +292,52 @@ Verification: `nexus-client` lib tests (18) pass; the packaging feature gate was
 `./scripts/package-macos.sh` completes with `PACKAGE_EXIT=0`, produces build 0.1.159 (327), passes
 all 19 verifier checks, and prints no Cactus/license prompt (the runtime is skipped when the
 feature is off).
+
+## Follow-up: trusted `C` boundary and the flaky first rows (post-163, 2026-12-10)
+
+The user reported that roughly one command in ten still lost its first one or two output rows
+(`ping` started at `icmp_seq=1`; `pwd` sometimes froze with no body), and that the first block of a
+fresh pane could show Powerlevel10k's transient prompt (`❯ pwd`) as output.
+
+Reproduced with the real Powerlevel10k profile (`TRANSIENT_PROMPT=always`, two-line prompt, managed
+`.zshenv` integration) and an isolated Nexus profile. Temporary `nexus::diag164` traces (removed
+before the commit) showed two shapes:
+
+| Run / block | `begin` cursor | last `A` | anchor/floor | `C` cursor | min before freeze | frozen frame |
+|---|---|---|---|---|---|---|
+| r1 first `pwd` | 2 | none | 3 | 2 | 3 | start 3, end 2 → 0 lines |
+| r2 first `pwd` | 2 | 0 | 1 | 2 | 1 | first `❯ pwd`, then the path |
+
+Root cause: `A` names the first prompt row, not the input row of a multi-line prompt, so the old
+minimum kept prompt chrome; and the first command can be submitted before any `A`, where the
+fallback `cursor + 1` can sit below the real output row. The old confirmation refused to move above
+the submit floor, so the block started below its first output row. ConPTY has the opposite order
+(marker before rows) and genuinely needs that floor.
+
+Fix (ADR-0072):
+
+- On Unix, the cursor at trusted `OSC 133;C` is the first output row. Confirmation adopts it
+  without the submit-floor clamp and resets the block minimum, so rows above `C` (prompt, echo,
+  transient prompt) are never output.
+- Only marker-before-rows backends keep the floor. `TerminalSurfaceHandle` carries
+  `boundary_clamps_to_submit_floor`; `spawn_session` sets it from
+  `markers_precede_screen_rows(pane_kind)`, so Windows ConPTY local shells behave as before.
+- The pre-`C` anchor remains a guess for the running frame; `C` corrects it before output.
+
+Changed files: `crates/nexus-session/src/terminal_surface.rs`,
+`crates/nexus-session/src/ghostty_surface.rs`, `crates/nexus-session/src/session.rs`, the new
+`docs/adr/0072-trusted-output-boundary.md`, and the iteration documents.
+
+Verification: three fresh real-profile runs × eight commands stored every `pwd` as one line and
+every `seq 1 6` as six, with no `❯` chrome and no zero-line block. `nexus-session` with
+`vt-ghostty` passes 97 tests, including `unix_confirmed_boundary_can_move_above_the_submit_anchor`,
+`confirmed_boundary_drops_the_transient_prompt_from_a_multi_line_prompt` and
+`unix_marker_can_move_above_the_submit_anchor`; the ConPTY tests now enable the floor explicitly.
+`scripts/check.sh` passes; build **332** packages with all 19 verifier checks and no Cactus prompt.
+
+Residual limitation: an asynchronous prompt repaint that emits rows **after** `C` cannot be
+distinguished from command output by grid rows alone. The observed adapter chain does not do that;
+if a shell does, the block start would need a shell-supplied final boundary.
 
 ## Notes for the next iteration
 

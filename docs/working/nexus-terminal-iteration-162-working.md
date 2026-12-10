@@ -1,7 +1,7 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: in progress (wrapper + extent + late-anchor + daemon update + packaging fixes ready; build 327 packaged; install + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 20:39
+> Document status: in progress (wrapper + extent + late-anchor + daemon update + packaging fixes ready; build 327 and follow-up build 332 packaged; install + real brew pending; post-163 follow-up in §4.14 fixed the first-row loss and transient-prompt leak)
+> Started: 2026-12-10 · Last updated: 2026-12-11 00:15
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. The wrapper, extent and late-anchor fixes are ready; the daemon update and packaging fixes are in the working tree.
 
@@ -554,6 +554,56 @@ packaging never probes, prompts or stages the runtime; with it on, a missing cac
 explicit `NEXUS_ACCEPT_CACTUS_LICENSE=1` setup command and the build continues without local
 command tips.
 
+### 4.14 Trusted `C` boundary and the first output rows (post-163 follow-up)
+
+Field report after build 331: roughly one command in ten lost one or two first output rows
+(`ping` showed `seq=1` first, `PWD` sometimes froze with no body), and the first block of a fresh
+pane could contain Powerlevel10k's transient prompt line (`❯ pwd`) as its first output row.
+
+Reproduced on the real profile: Powerlevel10k with `TRANSIENT_PROMPT=always`, a two-line prompt and
+the managed `.zshenv` integration, with an isolated Nexus data directory and `HISTFILE` redirected
+out of the user's history. A temporary `nexus::diag164` trace (removed before the commit) recorded
+the begin anchor, the trusted `A` row, the `C` cursor, the extent and the frozen range. Three runs
+of eight commands were enough to capture both shapes:
+
+| Run / block | `begin` cursor | last `A` | anchor/floor | `C` cursor | min before freeze | frozen frame |
+|---|---|---|---|---|---|---|
+| r1 first `pwd` (old) | 2 | none | 3 | 2 | 3 | start 3, end 2 → **0 lines** |
+| r2 first `pwd` (old) | 2 | 0 | 1 | 2 | 1 | first `❯ pwd`, then the path |
+| clean run (new) | 2 | 0 | 1 | 2 | 2 | first `/Users/user/Dev/terminal_warp2` |
+
+Mechanism:
+
+1. `A` is the **first** prompt row. On a two-line prompt the input line sits lower, so `prompt + 1`
+   is inside the prompt; the old confirmation kept the earlier minimum and folded `❯ pwd` into the
+   block.
+2. The first command after startup can be submitted before any trusted `A` (instant prompt), so
+   `begin_block` falls back to `cursor + 1`. When a transient prompt redraw puts the real output row
+   above that fallback, `absolute = candidate.max(floor)` refuses to move up and the block starts
+   below its own first row. The completion clamp then produced `start > end`, and `pwd` had no body.
+3. Windows ConPTY is the opposite case: `C` can arrive before the echoed rows, so the submit floor
+   is still required there.
+
+Fix (ADR-0072):
+
+- On Unix, the cursor at trusted `OSC 133;C` is the first output row. Confirmation sets
+  `absolute_line` to that cursor without clamping and resets the block minimum to it, so prompt
+  chrome above `C` never enters the frozen body.
+- The surface carries `boundary_clamps_to_submit_floor`; `spawn_session` sets it from
+  `markers_precede_screen_rows(pane_kind)`. Only Windows ConPTY local shells keep the submit floor.
+- The pre-`C` anchor remains a guess for the running frame; `C` corrects the extent before the
+  command writes its first output row.
+
+Verification:
+
+- three fresh real-profile runs × eight commands after the fix: every `pwd` block stores exactly one
+  line, every `seq 1 6` stores six, no `❯`/prompt chrome in any block, no zero-line block;
+- `nexus-session` with `vt-ghostty`: 97 tests pass, including
+  `unix_confirmed_boundary_can_move_above_the_submit_anchor`,
+  `confirmed_boundary_drops_the_transient_prompt_from_a_multi_line_prompt`,
+  `unix_marker_can_move_above_the_submit_anchor`; the ConPTY tests now enable the floor explicitly;
+- the temporary trace is removed from the diff.
+
 ## 5. Work plan
 
 - [x] Map the pipeline and the wakeup/render gates in code.
@@ -665,6 +715,10 @@ command tips.
 | 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-client --lib` | passed | 18 tests, including `daemon_started_before_the_installed_binary_is_outdated` |
 | 2026-12-10 | `bash -c ... bundle_feature_enabled cactus` | passed | `cactus` is off by default and on only when `NEXUS_BUNDLE_EXTRA_FEATURES` names it; packaging skips the license probe when off |
 | 2026-12-10 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (327); 19 verifier checks; no Cactus/license prompt |
+| 2026-12-10 23:40 | real-profile repro, 3 runs × 8 commands (debug app + daemon, p10k transient prompt) | passed after fix | before: first `pwd` 0 lines and `❯ pwd` in the body; after: every `pwd` 1 line, every `seq 1 6` 6 lines, no chrome |
+| 2026-12-10 23:45 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty --lib` | passed | 97 tests, including the Unix boundary/minimum-reset and the ConPTY floor regressions |
+| 2026-12-10 23:52 | `scripts/check.sh` | passed | `CHECK_EXIT=0` after the trusted-boundary change (`tmp/check-162-followup2.log`) |
+| 2026-12-11 00:15 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332); 19 verifier checks; no Cactus prompt |
 
 ## 9. Step log
 
@@ -695,6 +749,12 @@ command tips.
   Ctrl+C byte instead of receiving `SIGINT`. `stty raw -echo isig` fixes it; the same key path
   interrupts a cooked `sleep 30`, proving the product side is correct. Verified the corrected
   probes in the visual harness: `full 12` and `sync 8` keep all six rows live and at completion.
+- 2026-12-10 23:55 — Post-163 field report: flaky first 1-2 output rows and a transient prompt
+  line in the block. Reproduced on the real Powerlevel10k profile; the temporary `diag164` traces
+  showed `C` at the true output row while the submit floor sat below it and the minimum kept the
+  prompt row. Made the Unix `C` cursor authoritative, reset the block minimum at confirmation, and
+  kept the submit floor only when the backend declares marker-before-rows (ConPTY). Three fresh
+  runs store every block correctly; ADR-0072, tests and docs updated.
 - 2026-12-10 — Packaged diagnostic run (daemon backend, `pty=128x32`): `seq 1 40` started at `2`,
   `full 20` at `row3`, `sync 8` at `row2`. The `nexus::diag162` logs showed `begin_block` anchoring
   at `cursor + 1` after the echo had already advanced the cursor, so the first output rows fell

@@ -34,6 +34,15 @@
   slots so a stale drag after a close is a no-op. The pointer fraction also subtracts the divider
   pixels, so the divider follows the cursor instead of lagging by one span. Ratio dragging works on
   2- and 3-pane axes.
+- **The first output row no longer disappears, and a transient prompt stays out of the block**
+  (iteration 162 follow-up, ADR-0072). Powerlevel10k's transient prompt (`❯ pwd`) could be stored as
+  the first output line, and about one command in ten lost one or two first rows because the block
+  anchor stayed below the trusted `OSC 133;C` cursor. On Unix the cursor at `C` is now authoritative:
+  confirmation adopts it and resets the block minimum. Only Windows ConPTY, which delivers markers
+  before rows, keeps the submit-time floor. Pinned by
+  `unix_confirmed_boundary_can_move_above_the_submit_anchor`,
+  `confirmed_boundary_drops_the_transient_prompt_from_a_multi_line_prompt` and
+  `unix_marker_can_move_above_the_submit_anchor`.
 
 # Iteration 162 — live multi-row progress bars on the Ghostty backend
 

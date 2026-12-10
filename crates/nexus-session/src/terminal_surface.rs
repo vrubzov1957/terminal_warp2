@@ -738,6 +738,11 @@ struct TerminalSurfaceState {
     reflow_carryover: Option<ReflowCarryover>,
     row_memo: RowMaterializationMemo,
     last_incremental_frame: Option<LastIncrementalFrame>,
+    /// Windows `ConPTY` may deliver `OSC 133;C` before the echoed command rows. There the
+    /// submit-time floor keeps the prompt/echo out of the block. Unix shells emit the marker
+    /// after the line editor is finished, so the cursor at `C` is the authoritative output row
+    /// even when a transient prompt redraw moved it above the submit anchor.
+    boundary_clamps_to_submit_floor: bool,
 }
 
 #[derive(Clone)]
@@ -766,18 +771,27 @@ fn leave_dead_alternate_screen(state: &mut TerminalSurfaceState) -> bool {
     true
 }
 
-fn anchor_block_at_cursor_locked(state: &mut TerminalSurfaceState, block_id: BlockId) {
+fn anchor_block_at_cursor_locked(
+    state: &mut TerminalSurfaceState,
+    block_id: BlockId,
+    clamp_to_submit_floor: bool,
+) {
     let cursor_line = i64::from(state.term.grid().cursor.point.line.0);
     let cursor_absolute = state.scroll_total.saturating_add(cursor_line);
-    // The trusted C boundary is the output start and can never sit above the submit anchor
-    // (the row after the prompt). ConPTY can deliver the marker before the echoed command row,
-    // so the cursor is still on the prompt when C arrives; accepting that row would freeze the
-    // prompt and command echo into the block. Keep the conservative `begin_block` row as a floor.
+    // The trusted C boundary is the output start. ConPTY can deliver the marker before the
+    // echoed command row, so the cursor is still on the prompt when C arrives; accepting that
+    // row would freeze the prompt and command echo into the block. Only that backend keeps the
+    // conservative `begin_block` row as a floor. On Unix a transient prompt redraw can move the
+    // cursor above the submit anchor before C, and the marker is still the exact output row.
     let anchor_absolute = state
         .anchors
         .get(&block_id)
         .map_or(cursor_absolute, |anchor| {
-            cursor_absolute.max(anchor.absolute_line)
+            if clamp_to_submit_floor {
+                cursor_absolute.max(anchor.absolute_line)
+            } else {
+                cursor_absolute
+            }
         });
     state.active_block = Some(block_id);
     let geometry_epoch = state.geometry_epoch;
@@ -948,6 +962,7 @@ impl AlacrittySurface {
                 reflow_carryover: None,
                 row_memo: RowMaterializationMemo::new(1, false),
                 last_incremental_frame: None,
+                boundary_clamps_to_submit_floor: false,
             })),
             pty_writer,
             events,
@@ -1144,10 +1159,19 @@ impl AlacrittySurface {
     /// this must not skip one additional row.
     pub fn reanchor_block_at_cursor(&self, block_id: BlockId) {
         let mut state = self.inner.lock();
-        anchor_block_at_cursor_locked(&mut state, block_id);
+        let clamp_to_submit_floor = state.boundary_clamps_to_submit_floor;
+        anchor_block_at_cursor_locked(&mut state, block_id, clamp_to_submit_floor);
         // Same lifecycle-boundary rule as `begin_block`: pre-reanchor damage (the echoed
         // command line above the trusted output boundary) must not extend this block upward.
         state.term.reset_damage();
+    }
+
+    /// Declare whether trusted `C` markers can arrive before the echoed command rows.
+    ///
+    /// Only `ConPTY` does that today; every Unix shell emits `C` after the line editor has
+    /// finalized the prompt, so the cursor at the marker is the exact output row.
+    pub fn set_boundary_clamps_to_submit_floor(&self, value: bool) {
+        self.inner.lock().boundary_clamps_to_submit_floor = value;
     }
 
     /// Confirm the active block's output boundary at the current cursor exactly once.
@@ -1166,7 +1190,8 @@ impl AlacrittySurface {
         {
             return false;
         }
-        anchor_block_at_cursor_locked(&mut state, block_id);
+        let clamp_to_submit_floor = state.boundary_clamps_to_submit_floor;
+        anchor_block_at_cursor_locked(&mut state, block_id, clamp_to_submit_floor);
         state.term.reset_damage();
         true
     }
@@ -1289,7 +1314,8 @@ impl AlacrittySurface {
         if let Some(block_id) = state.active_block
             && !state.term.mode().contains(TermMode::ALT_SCREEN)
         {
-            anchor_block_at_cursor_locked(&mut state, block_id);
+            let clamp_to_submit_floor = state.boundary_clamps_to_submit_floor;
+            anchor_block_at_cursor_locked(&mut state, block_id, clamp_to_submit_floor);
             state.term.reset_damage();
         }
         state.revision = state.revision.wrapping_add(1).max(1);
@@ -2501,6 +2527,19 @@ impl TerminalSurfaceHandle {
         }
     }
 
+    /// Declare whether a trusted `C` marker can precede the echoed command rows (`ConPTY`).
+    pub fn set_boundary_clamps_to_submit_floor(&self, value: bool) {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => {
+                surface.set_boundary_clamps_to_submit_floor(value);
+            }
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => {
+                surface.set_boundary_clamps_to_submit_floor(value);
+            }
+        }
+    }
+
     #[must_use]
     pub fn confirm_active_block_output_boundary_at_cursor(&self) -> bool {
         match &self.inner {
@@ -2928,6 +2967,41 @@ mod tests {
     }
 
     #[test]
+    fn unix_marker_can_move_above_the_submit_anchor() {
+        // Unix shells emit C after the line editor is finished; a transient prompt redraw may
+        // move the cursor above the submit anchor. The cursor at C is still the output row.
+        let surface = AlacrittySurface::new(
+            TerminalDimensions {
+                cols: 40,
+                rows: 6,
+                ..TerminalDimensions::default()
+            },
+            1_000,
+        );
+        surface.advance(b"$ ");
+        let block = BlockId::new();
+        let _ = surface.begin_block(block);
+        surface.advance(b"\x1b[1A\xe2\x9d\xaf pwd\r\n");
+        let _ = surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"/Users/user\r\n");
+        let frame = surface.frame_for_completed_block(100, Some(1), true);
+        let plain = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text().trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plain.first().map(String::as_str),
+            Some("/Users/user"),
+            "{plain:?}"
+        );
+        assert!(
+            !plain.iter().any(|line| line.contains("\u{276f} pwd")),
+            "{plain:?}"
+        );
+    }
+
+    #[test]
     fn conpty_marker_before_echo_keeps_the_prompt_and_echo_out_of_the_block() {
         // On Windows ConPTY the trusted C can arrive before the echoed command row. The cursor is
         // still on the prompt row, so trusting it verbatim would put "PS C:\...> command" into the
@@ -2940,6 +3014,7 @@ mod tests {
             },
             1_000,
         );
+        surface.set_boundary_clamps_to_submit_floor(true);
         let block = BlockId::new();
         surface.advance(b"PS C:\\Users\\User> ");
         let _ = surface.begin_block(block);

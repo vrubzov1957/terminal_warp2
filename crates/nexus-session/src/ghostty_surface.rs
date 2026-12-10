@@ -140,6 +140,8 @@ struct GhosttySurfaceState {
     /// share this row in the common shells, so the first output row is `prompt + 1` even when the
     /// block is created after the echo has already scrolled the cursor down.
     last_prompt_absolute_line: Option<i64>,
+    /// See `TerminalSurfaceState::boundary_clamps_to_submit_floor`.
+    boundary_clamps_to_submit_floor: bool,
 }
 
 impl Drop for GhosttySurfaceState {
@@ -272,6 +274,7 @@ impl GhosttySurface {
                 damage: TerminalDamageSnapshot::default(),
                 palette,
                 last_prompt_absolute_line: None,
+                boundary_clamps_to_submit_floor: false,
             })),
         })
     }
@@ -375,7 +378,12 @@ impl GhosttySurface {
 
     pub(crate) fn reanchor_block_at_cursor(&self, block_id: BlockId) {
         let mut state = self.inner.lock();
-        state.reanchor(block_id, true);
+        let clamp = state.boundary_clamps_to_submit_floor;
+        state.reanchor(block_id, true, clamp);
+    }
+
+    pub(crate) fn set_boundary_clamps_to_submit_floor(&self, value: bool) {
+        self.inner.lock().boundary_clamps_to_submit_floor = value;
     }
 
     /// Record the next prompt's row at a trusted `OSC 133;A` boundary.
@@ -403,7 +411,8 @@ impl GhosttySurface {
         {
             return false;
         }
-        state.reanchor(block_id, true);
+        let clamp = state.boundary_clamps_to_submit_floor;
+        state.reanchor(block_id, true, clamp);
         true
     }
 
@@ -453,7 +462,7 @@ impl GhosttySurface {
         if let Some(block_id) = state.active_block
             && !state.vt.alternate_screen()
         {
-            state.reanchor(block_id, false);
+            state.reanchor(block_id, false, false);
         }
         state.rebalance_grid_budget();
         state.revision = state.revision.wrapping_add(1).max(1);
@@ -872,19 +881,33 @@ impl GhosttySurfaceState {
             .min(anchor.absolute_line);
     }
 
-    fn reanchor(&mut self, block_id: BlockId, confirmed: bool) {
+    fn reanchor(&mut self, block_id: BlockId, confirmed: bool, clamp_to_submit_floor: bool) {
         let cursor = self.cursor_screen_y();
         let candidate = self.trimmed_total.saturating_add(cursor);
         let existing = self.anchors.get(&block_id).copied();
         let floor = existing.map_or(candidate, |anchor| anchor.floor_absolute_line);
-        // The prompt/command row can still own the cursor when the trusted boundary arrives in
-        // the same PTY batch as the echo. The submit floor keeps that row out of the block.
-        let absolute = candidate.max(floor);
+        // ConPTY can deliver the marker before the echoed rows, so the submit floor keeps the
+        // prompt row out. Unix shells emit `C` after the line editor is finished; there a
+        // transient prompt redraw may move the cursor above the submit anchor, and the cursor at
+        // the marker is still the exact first output row.
+        let absolute = if clamp_to_submit_floor {
+            candidate.max(floor)
+        } else {
+            candidate
+        };
         let anchor = match existing {
             Some(mut anchor) => {
                 anchor.absolute_line = absolute;
                 anchor.max_absolute_line = anchor.max_absolute_line.max(absolute);
-                anchor.min_absolute_line = anchor.min_absolute_line.min(absolute).max(floor);
+                // A confirmed `C` boundary is the first output row. Everything above it is
+                // prompt chrome: the submit-time floor only protects the prompt when the
+                // marker arrives before the echo (ConPTY), and keeping the earlier minimum
+                // folded the transient prompt into the block on multi-line prompts.
+                anchor.min_absolute_line = if confirmed {
+                    absolute
+                } else {
+                    anchor.min_absolute_line.min(absolute).max(floor)
+                };
                 anchor.confirmed = confirmed;
                 anchor
             }
@@ -1210,13 +1233,63 @@ mod tests {
     }
 
     #[test]
-    fn block_keeps_the_prompt_out_when_the_marker_precedes_the_echo() {
+    fn unix_confirmed_boundary_can_move_above_the_submit_anchor() {
         let surface = surface();
+        // No trusted `A` on the very first prompt yet, so the fallback anchor is cursor + 1.
+        surface.advance(b"PS> \r\n$ ");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // A transient prompt redraw moves the cursor back up before the shell emits `C`; the
+        // first real output row is therefore above the submit anchor.
+        surface.advance(b"\x1b[1A\xe2\x9d\xaf pwd\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"/Users/user\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("/Users/user"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn confirmed_boundary_drops_the_transient_prompt_from_a_multi_line_prompt() {
+        let surface = surface();
+        // `A` marks the first row of a multi-line prompt; the input line is below it.
         surface.advance(b"PS> ");
         surface.note_prompt_row_at_cursor();
         let block = BlockId::new();
         surface.begin_block(block);
-        // The private C marker can arrive before the echo rows (ConPTY). The prompt row is still
+        // The transient prompt collapses the prompt rows and prints the command line on the
+        // second row. The confirmed `C` boundary is below that chrome, on the output row.
+        surface.advance(b"\r\n\xe2\x9d\xaf pwd\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"/Users/user\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("/Users/user"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("\u{276f} pwd")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn block_keeps_the_prompt_out_when_the_marker_precedes_the_echo() {
+        let surface = surface();
+        surface.set_boundary_clamps_to_submit_floor(true);
+        surface.advance(b"PS> ");
+        surface.note_prompt_row_at_cursor();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // The private C marker can arrive before the echo rows (`ConPTY`). The prompt row is still
         // the trusted floor, so the echo and prompt never enter the block body.
         surface.confirm_active_block_output_boundary_at_cursor();
         surface.advance(b"cmd\r\none\r\ntwo\r\n");
@@ -1269,6 +1342,7 @@ mod tests {
     #[test]
     fn confirmed_boundary_cannot_move_above_the_submit_floor() {
         let surface = surface();
+        surface.set_boundary_clamps_to_submit_floor(true);
         let block = BlockId::new();
         surface.begin_block(block);
         // The echo is still on the prompt row when the private C marker lands in the same

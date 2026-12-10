@@ -963,6 +963,10 @@ impl SessionManager {
             writer_tx.clone(),
             config.terminal.vt_engine,
         );
+        // ConPTY reorders the trusted marker ahead of the rows it describes; every Unix shell
+        // emits `C` after the prompt and echo are final, so its cursor is the exact output row.
+        terminal_surface
+            .set_boundary_clamps_to_submit_floor(markers_precede_screen_rows(&profile.pane_kind));
         // Forced welcome restoration replays the captured SSH MOTD into both the
         // authoritative terminal surface and the block projection. When disabled,
         // remote startup output is never restored and blocks stay clean.
