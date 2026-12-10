@@ -5093,6 +5093,9 @@ pub struct PaneView {
     workspace_search_draft: String,
     workspace_search_cancellation: Option<CancellationToken>,
     workspace_search_matches: Vec<WorkspaceSearchMatch>,
+    /// Generation whose first batch has already been applied; the pool is replaced (not merged)
+    /// when the query changes.
+    workspace_search_applied_generation: u64,
     #[cfg(feature = "skills")]
     mini_app_panel: Option<MiniAppPanelState>,
     #[cfg(feature = "skills")]
@@ -5928,6 +5931,7 @@ impl PaneView {
             workspace_search_draft: String::new(),
             workspace_search_cancellation: None,
             workspace_search_matches: Vec::new(),
+            workspace_search_applied_generation: 0,
             #[cfg(feature = "skills")]
             mini_app_panel: None,
             #[cfg(feature = "skills")]
@@ -12080,6 +12084,8 @@ impl PaneView {
             tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
+        self.workspace_search_matches.clear();
+        self.workspace_search_applied_generation = 0;
         self.set_composer_draft(&search_draft, window, cx);
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
@@ -12107,7 +12113,6 @@ impl PaneView {
             return;
         };
         self.workspace_search_draft.clone_from(&query);
-        self.workspace_search_matches.clear();
         if let Some(token) = self.workspace_search_cancellation.take() {
             token.cancel();
         }
@@ -12118,20 +12123,40 @@ impl PaneView {
             .as_ref()
             .map(|context| context.workspace_id.to_string());
         let config = self.config.workspace_search.clone();
-        let generation = if let Some(overlay) = self.overlay.as_mut() {
+        let generation = {
+            let Some(overlay) = self.overlay.as_mut() else {
+                return;
+            };
             overlay.request_generation = overlay.request_generation.saturating_add(1);
-            overlay.picker.loading = !query.trim().is_empty();
             overlay.picker.truncated = false;
             overlay.picker.progress = None;
             overlay.picker.set_query("");
-            overlay.picker.replace_items(Vec::new());
             overlay.request_generation
-        } else {
-            return;
         };
-        if query.trim().is_empty() {
+        if workspace_search_clears_items_immediately(&query) {
+            self.workspace_search_matches.clear();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.picker.loading = false;
+                overlay.picker.replace_items(Vec::new());
+            }
             cx.notify();
             return;
+        }
+        // Filter the last result pool immediately so the rows answer the keystroke instead of
+        // waiting for the debounce. The search below remains authoritative and replaces the pool
+        // with its first batch; a confirmed empty batch is what shows "no results".
+        let active_match_ids = self.overlay.as_ref().map_or_else(HashMap::new, |overlay| {
+            workspace_search_active_match_ids(&overlay.picker)
+        });
+        let local = workspace_search_local_matches(
+            &self.workspace_search_matches,
+            &query,
+            config.max_results,
+        );
+        let items = workspace_search_overlay_items(&local, &active_match_ids);
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.picker.loading = true;
+            overlay.picker.replace_items(items);
         }
         let service = self.services.workspace_search.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -12202,6 +12227,12 @@ impl PaneView {
             return;
         }
         let active_match_ids = workspace_search_active_match_ids(&overlay.picker);
+        if self.workspace_search_applied_generation != batch.workspace_generation {
+            // The first batch of a query owns the pool; the rows built by the local pre-filter
+            // are a preview, not a union with the authoritative result.
+            self.workspace_search_matches.clear();
+            self.workspace_search_applied_generation = batch.workspace_generation;
+        }
         let mut known_matches = self
             .workspace_search_matches
             .iter()
@@ -26155,6 +26186,53 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
     Err("native file picking is not implemented for this platform; drag paths into the form instead".to_owned())
 }
 
+/// A cleared query must clear the rows at once; a real query keeps the previous rows visible
+/// until the new batch arrives, so typing never blanks the selector.
+fn workspace_search_clears_items_immediately(query: &str) -> bool {
+    query.trim().is_empty()
+}
+
+/// Case-insensitive substring match, falling back to an in-order subsequence so a half-typed
+/// path (`cratne` for `crates/nexus`) still narrows the cached rows.
+fn workspace_search_path_matches(path: &str, query: &str) -> bool {
+    let path = path.to_lowercase();
+    let query = query.to_lowercase();
+    if query.is_empty() || path.contains(&query) {
+        return true;
+    }
+    let mut characters = query.chars();
+    let mut wanted = characters.next();
+    for character in path.chars() {
+        match wanted {
+            Some(expected) if expected == character => wanted = characters.next(),
+            Some(_) => {}
+            None => return true,
+        }
+        if wanted.is_none() {
+            return true;
+        }
+    }
+    wanted.is_none()
+}
+
+/// Rebuild the visible rows from the last result pool for the new query, bounded by the configured
+/// result cap. Cloning the matches is intentional: the pool stays owned by the batch pipeline while
+/// the picker renders an immediately consistent subset.
+fn workspace_search_local_matches(
+    matches: &[WorkspaceSearchMatch],
+    query: &str,
+    limit: usize,
+) -> Vec<WorkspaceSearchMatch> {
+    matches
+        .iter()
+        .filter(|found| {
+            workspace_search_path_matches(&found.relative_path.to_string_lossy(), query)
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
 fn workspace_search_active_match_ids(
     picker: &PickerState<OverlayItem>,
 ) -> HashMap<PathBuf, uuid::Uuid> {
@@ -29851,9 +29929,9 @@ mod tests {
         terminal_scene_source, timeline_drag_edge_step, timeline_fallback_item_range,
         timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
         timeline_selection_range_for, timeline_text_drag_exceeded, transcript_line_selection_range,
-        trim_persisted_output_tails, virtual_output_total_lines, workspace_search_overlay_items,
-        workspace_search_path_key, workspace_search_preview_status,
-        workspace_search_row_presentation,
+        trim_persisted_output_tails, virtual_output_total_lines, workspace_search_local_matches,
+        workspace_search_overlay_items, workspace_search_path_key, workspace_search_path_matches,
+        workspace_search_preview_status, workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
     use crate::theme::Palette;
@@ -31754,6 +31832,55 @@ mod tests {
             Some("workspace"),
             "a parent-directory hit must be highlighted as well"
         );
+    }
+
+    #[test]
+    fn quick_open_local_filter_answers_typing_immediately() {
+        let found = |path: &str| WorkspaceSearchMatch {
+            id: Uuid::new_v4(),
+            relative_path: PathBuf::from(path),
+            line: None,
+            column: None,
+            preview: path.to_owned(),
+            match_start: None,
+            match_end: None,
+            source: SearchResultSource::PathWalk,
+        };
+        let pool = vec![
+            found("crates/nexus-app/src/main.rs"),
+            found("crates/nexus-ui/src/pane.rs"),
+            found("docs/adr/0069.md"),
+        ];
+        assert!(workspace_search_path_matches(
+            "crates/nexus-app/src/main.rs",
+            "CRATES/NE"
+        ));
+        assert!(workspace_search_path_matches(
+            "crates/nexus-app/src/main.rs",
+            "cratne"
+        ));
+        assert!(!workspace_search_path_matches(
+            "docs/adr/0069.md",
+            "crates/ne"
+        ));
+
+        let filtered = workspace_search_local_matches(&pool, "crates/ne", 10)
+            .into_iter()
+            .map(|found| found.relative_path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            filtered,
+            vec![
+                PathBuf::from("crates/nexus-app/src/main.rs"),
+                PathBuf::from("crates/nexus-ui/src/pane.rs"),
+            ]
+        );
+        assert_eq!(
+            workspace_search_local_matches(&pool, "crates", 1).len(),
+            1,
+            "the local preview respects the configured result cap"
+        );
+        assert_eq!(workspace_search_local_matches(&pool, "", 10).len(), 3);
     }
 
     #[test]

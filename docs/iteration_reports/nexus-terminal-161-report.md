@@ -52,7 +52,12 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
    now go through `set_composer_draft` / `set_composer_draft_with_cursor`, which republish the
    snapshot once for the final text and caret and clear the programmatic flag so the next keystroke
    still classifies.
-10. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
+10. **Quick Open answers the keystroke** — **done**. `refresh_workspace_search` cleared the picker
+    on every keystroke and refilled it after the debounce, which looked frozen. The previous result
+    pool is now filtered locally (case-insensitive substring, then in-order subsequence) and shown
+    at once; the first batch of the new generation replaces the pool, so the preview cannot leak
+    stale rows, and an empty final batch is what shows "no results".
+11. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
 
 ## Changed and new files
 
@@ -120,6 +125,10 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   entry, Right accepts `brew upgrade`, Escape closes the surface, and typing ` u` afterwards keeps
   `brew` green and `upgrade` purple (`tmp/visual-161-hl6`, `tmp/visual-161-hl7`). Before the fix
   the same sequence left the whole draft white.
+- Quick Open: Cmd+T, `crates`, then `/ne` — the rows already show `crates/ne` matches 0.5 s after
+  the keystroke (local pool filter), and the authoritative batch matches them
+  (`tmp/visual-161-qo2/`). `quick_open_local_filter_answers_typing_immediately` covers the matcher
+  and the result cap.
 - macOS package: `scripts/package-macos.sh` passed and `verify-package.py` reported 19 checks plus
   the archive; `0.1.159 (312)` and `Resources/completions` are present.
 - Windows bench at `aaa7dbb`: `cargo test -p nexus-ergonomics` passed 45 tests (the Unix-only

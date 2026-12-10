@@ -100,6 +100,12 @@ shows the next words that shell would accept, and commands that cannot run are v
   consume it) and republish the semantic snapshot. Right/word suggestion accept, Cactus accept,
   picker cancel/restore, skill/internal command, history preview and workspace search all use it.
   This is the reason the draft used to turn white after accept-then-Escape.
+- Decision: a loading selector answers the keystroke before the search does. Quick Open now filters
+  its previous result pool locally (substring, then in-order subsequence) and shows that preview
+  immediately, while the debounced search replaces the pool with its first authoritative batch. A
+  cleared query clears at once; only a confirmed empty batch shows "no results". This is the zsh
+  model — a cached pool answers instantly, the expensive lookup refines it — applied to a
+  filesystem search instead of `compinit` functions.
 - Decision: flags belong to the option slot. Options are offered only once the token starts with
   `-`, so `touch ` lists entries and `touch -` lists flags, matching zsh instead of pushing files
   off screen behind a flag list.
@@ -137,6 +143,7 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | macOS visual: `sleep `, `zznotacmd ` (`tmp/visual-161-sleep`, `-unknown`) | passed | `sleep` green (`KnownExecutable`), unknown red |
 | 2026-12-10 | macOS visual: `brew upgra` + Tab/Right + Esc (`tmp/visual-161-hl3`, `-hl4`) | passed | colours survive accept and cancel; before the fix the draft turned white |
 | 2026-12-10 | macOS visual: seeded history, Right accepts `brew upgrade`, Esc, then typing (`tmp/visual-161-hl6`, `-hl7`) | passed | command/subcommand colours survive the accept, Escape and the next keystroke |
+| 2026-12-10 | macOS visual: Cmd+T Quick Open, type `crates`, then `/ne` (`tmp/visual-161-qo`, `-qo2`) | passed | rows answer the keystroke from the local pool; the batch replaces them |
 | 2026-12-10 | Windows `nexus-ergonomics` | passed | 45 tests (the unix-only scan test is skipped) |
 | 2026-12-10 | Windows visual (`tmp/win161-*`) | passed | `sleep` green via the PowerShell alias catalog; `Get-ChildItem -` lists native parameters; `docker compose ` nested; `cd `/`touch ` directories with `\\`, accent + semibold; unknown red |
 

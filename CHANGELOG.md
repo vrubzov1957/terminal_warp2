@@ -31,6 +31,12 @@
   Every programmatic replacement now goes through one boundary that republishes the snapshot for
   the final text and caret and clears the stale programmatic flag, so colours survive accept,
   cancel and the next keystroke.
+- **Quick Open answers the keystroke, then confirms it.** Cmd+T used to empty its list on every
+  keystroke and refill it after the debounce, so it looked frozen or "searching folders". The rows
+  are now pre-filtered locally from the previous result pool (case-insensitive substring and
+  subsequence), the debounced search replaces that preview with authoritative results, and only a
+  confirmed empty batch shows "no results". Same principle as zsh completion: a cached pool filters
+  instantly, the expensive lookup runs behind it.
 - **Directories read as directories.** Completion rows for directories carry the platform
   separator and an accent, semibold style, and Tab sorts by class then name instead of grouping
   every file ahead of every directory.
