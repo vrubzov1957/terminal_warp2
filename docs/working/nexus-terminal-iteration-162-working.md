@@ -181,6 +181,81 @@ Two details are suspicious on their own:
   The probe still records it per mode to make sure nothing unusual happens with the control
   (`single`).
 
+### 4.7 Probe runs: the missing rows are probe artifacts, the staircase is raw mode
+
+The user ran the six probe dialects on the installed build (screenshots `tmp/str-r-1.png` …
+`tmp/str-r-3.png`, 09:08 local). The saved block records in
+`open-sessions.json` are the ground truth, because they contain the exact frozen rows:
+
+| Block | Command | Frozen rows | What the rows are |
+|---|---|---|---|
+| `single` | `ruby $R single 6` | 1 | the one `\r` meter row |
+| `cpl` | `ruby $R cpl 6` | 2 | `row1` + `probe-done` |
+| `sync` | `ruby $R sync 6` | 2 | `row1` + `probe-done` |
+| `cuu` | `ruby $R cuu 6` | 2 | `row1` + `probe-done` |
+| `slow` | `ruby $R slow 6` | 6 | `row1`, `probe-done`, one blank, `row4`–`row6` |
+| `tall` | `ruby $R tall 6` | 44 | 28 filler lines as one continuous staircase, `row1`, `probe-done` |
+
+**Artifact 1: the old probe printed its summary inside the block.** It printed
+`"\nprobe-done …"` while the cursor was parked on `row1` (the first row of the meter). In every
+mode except `slow` the summary landed on `row2` and the cursor stopped there, so
+`update_extent`/completion legitimately ended the block on the summary row: rows 3–6 were never part
+of the block. In `slow` the screen had room for `row4`–`row6` *below* the summary, so they remained
+visible as stray terminal rows outside the block. That is exactly the `row1, summary, blank, 4–6`
+picture in `str-r-1.png`; it is not a hole and not the product.
+
+**Artifact 2: the `tall` staircase is the probe's own raw mode.** The old probe called
+`$stdin.raw!` *before* it printed the prologue and the filler lines. Raw mode clears `OPOST`, so the
+line discipline no longer expands `\n` to CR/LF; libghostty-vt's `Terminal.linefeed` deliberately
+moves down and keeps the column (it also has a `linefeed` mode that adds the carriage return, which
+is off unless a program enables it). The stored rows match this arithmetic exactly:
+
+| Observation | Value |
+|---|---|
+| `probe mode=tall pty=128x32 rows=6` | 33 characters |
+| first filler row starts at column | 33 |
+| print `filler` (6) → next `filler 01` starts at | 39 |
+| 60-character filler rows | start at 39, 99, 31 (after wrap), 91, 23, … — +60 each, modulo 128 |
+
+When the terminal wraps, the engine sets `wrap=true` on the row that continues and
+`wrap_continuation=true` on the next row (`src/terminal/Screen.zig:3847`, `src/terminal/c/row.zig`).
+`GHOSTTY_ROW_DATA_WRAP = 1` is the first flag — the same convention as `StyledLine.wrapped` — and the
+stored `tall` preview marks exactly the rows that wrapped. **The `wrapped`-flag hypothesis is
+therefore ruled out**; the staircase is not a reflow bug, it is the probe's text laid out by a
+terminal that had `OPOST` off.
+
+What does remain true from the probe:
+
+- The engine cursor is correct in every mode: `cpr_after = 9;1`, `14;1`, `19;1`, `24;1`, `27;1`
+  (and `cpr_before` on the current cursor row), so `CSI N F` / `CSI N A` and DEC 2026 are handled.
+- `single` (control) keeps its one row, as expected.
+- Therefore the probe screenshots cannot be used to count live rows; only a run with the summary
+  below the block can.
+
+### 4.8 The real brew layer: a scrolling frame carries no usable damage
+
+The two interrupted `brew upgrade` blocks in `open-sessions.json` are the real-world evidence:
+
+| Block | Rows | Tail of the frozen output |
+|---|---|---|
+| `brew upgrade` (interrupted) | 167 | the `==> Fetching downloads for: …` list, wrapped at 128, then `q^C^C` |
+| `brew upgrade` (interrupted) | 160 (total 293) | the same list, then `^C`, `One sec, cleaning up...` |
+
+The progress bars are **not in either block at all**. After the fetch list the cursor is on the
+bottom row of the 31/32-row PTY; brew then draws its six-row progress block there, so the last rows
+of every frame force the screen to scroll. A scroll makes the render state report `dirty = FULL`
+(the library rebuilds every captured row and sets all row dirty bits, but the session maps `FULL`
+to "no rows"), and `update_extent` deliberately ignores damage rows whenever
+`scrolled_rows > 0`. The extent therefore only ever grows from frames that did **not** scroll.
+With the block starting three or four rows above the bottom, the rows that fit before the first
+scroll (four of six) are the ones the user sees; the rest never enter `max_absolute_line`, so they
+are absent from the live frame *and* from the completion snapshot (which clamps to the same
+extent). That is the brew freeze.
+
+One metric needs a correction: the `output_lines=4` line in the 05:55Z log is the **resident
+preview** length; the block record itself had `output_total_lines=8` (six progress rows plus the
+four traceback lines Ruby printed on Ctrl+C). It reports the preview, not the whole block.
+
 ## 5. Pipeline map (context)
 
 ```
@@ -211,6 +286,20 @@ PTY reader → synchronized-output framer (150 ms watchdog) → terminal model (
 | H12 | `CSI N F` (CPL) vs `CSI N A` (CUU) land differently in libghostty-vt, moving the parked cursor one row off and changing which rows are rewritten | `cuu` keeps six rows while `cpl` loses rows (or vice versa) |
 | H13 | `output_lines=4` is the capture/preview record, not the live frame; the UI may be right and only the frozen record is truncated | visible rows during the run differ from the frozen block; labels show different counts |
 
+Verdicts after the probe and the source study:
+
+- **H9 — supported.** It is the only hypothesis that explains the real brew blocks: the progress
+  rows never enter the frozen output because every frame that draws them scrolls.
+- **H10 — ruled out.** DEC 2026, `CSI F` and `CSI A` all leave the engine cursor exactly on the
+  first bar row (`cpr_after=…;1`); `sync` and `cpl` behave the same.
+- **H11 — ruled out as the primary cause.** No top-row loss is visible; the missing rows are below
+  the cursor.
+- **H12 — ruled out.** `cuu` and `cpl` are identical once the summary artifact is removed.
+- **H13 — partially true for the metric only.** `output_lines` reports the resident preview (4),
+  while the block total was 8; it does not explain the missing live rows.
+- **The `wrapped`/reflow hypothesis (added later) — ruled out.** See §4.7; the flags are correct
+  and match `GHOSTTY_ROW_DATA_WRAP` semantics.
+
 ## 5.2 Probe script
 
 `tmp/nexus-render-probe.rb` (validated in a local PTY: raw mode, DSR replies, frame loop and the
@@ -237,6 +326,44 @@ and leaves the six labelled rows (`row1`..`row6`) frozen in the completed block.
 
 After each run, the block lifecycle line and the pane sample in `nexus.log` add
 `output_lines=`, `terminal_wakeup_synchronized=`, `scroll_events=`, and the interaction mode.
+
+## 5.3 Second-layer fix plan (not implemented yet)
+
+The precise gap is in `update_extent` (`crates/nexus-session/src/ghostty_surface.rs`): on a scroll
+the extent is allowed to grow only from the cursor, although a scroll proves that the write reached
+the bottom row. Candidate change:
+
+```rust
+// A write that scrolled necessarily reached the bottom row. For a bottom-anchored in-place
+// frame (brew's six-row progress block) those rows are the block's own output, so the extent
+// has to include the post-write bottom. Keep `min` unchanged: the rows above the block are
+// earlier output, not this block's.
+if !damage_full && scrolled_rows > 0 {
+    let bottom = trimmed_total
+        .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
+        .saturating_add(i64::from(self.vt.rows()).saturating_sub(1));
+    max = max.max(bottom);
+}
+```
+
+Why the bottom row and not the whole viewport: the old "fold the viewport" bug made a short block
+own every blank row to the bottom. The bottom row is different — a scroll can only happen when the
+cursor/write was on it, so it is the highest row the frame actually touched. `min` keeps the
+existing rule (`scrolled_rows == 0`), which avoids adopting the fetch list as the block's start.
+
+Validation to add with the fix: a session test that anchors a running block so its last two rows
+scroll, writes a six-row in-place frame, and asserts the frame covers all six rows. Then rebuild
+once with the fix and re-run the corrected probe on the installed app (`sync` with free rows and
+`tall` at the bottom must both show six rows during the live hold).
+
+Probe changes already made (diagnostic only, no product code):
+
+- The prologue and fillers are printed **before** `raw!`, so the tty keeps `OPOST`/ONLCR.
+- The exact tty state is captured with `stty -g` and restored in an `ensure` block, so an
+  interrupted run cannot leave the shell in raw mode.
+- The summary is printed below the block (`ESC[0G ESC[6B`) and includes `cpr_live`.
+- `tmp/nexus-progress-test.rb` still prints `DONE` inside the block on exit; do not use its final
+  rows as evidence for the extent. The probe above is the authoritative one.
 
 ## 6. Hypotheses: what was ruled out
 
@@ -299,8 +426,15 @@ Risks / must not break:
 - [x] Package with `scripts/package-macos.sh` (build 318, 19 verifier checks) and install to
   `/Applications/Nexus Terminal.app`.
 - [ ] Real `brew upgrade` smoke test on the installed build — follow-up.
-- [ ] Second layer: collect probe runs on the installed build, choose H9-H13, fix, re-run the gate.
-  Do not rebuild until the probe data is in (target was cleaned; the build is expensive).
+- [x] Study libghostty-vt 1.0.2 sources in a temp checkout: `wrap`/`wrap_continuation`,
+  `Terminal.linefeed`, render-state FULL-on-scroll, `ghostty_render_state_clean`.
+- [x] Explain the probe screenshots: summary-inside-block clamp and raw-mode staircase are probe
+  artifacts; the `wrapped` flag is correct.
+- [x] Identify the remaining brew cause: a scrolling frame reports FULL and `update_extent` drops
+  every damage row, so bottom-anchored progress rows never enter the extent.
+- [x] Fix the probe (cooked prologue, exact tty restore, summary below the block).
+- [ ] Implement the `update_extent` bottom-row rule, add the scrolling-frame session test, run
+  `scripts/check.sh`, rebuild and re-test brew. Deferred until the user allows another build.
 
 ## 9. Open questions (answered)
 
@@ -335,4 +469,11 @@ Risks / must not break:
   `crates/nexus-session/src/ghostty_surface.rs` (`running_frame_covers_every_row_of_an_in_place_redraw`).
 - Evidence: `tmp/brew-nex.png`, `tmp/brew-ghostty.png`, `tmp/brew-terminal.png`,
   `tmp/visual-162-ghostdebug2/`, `tmp/visual-162-ghostdebug3/`, `tmp/visual-162-fixed/`,
-  `tmp/nexus-progress-test.rb`.
+  `tmp/nexus-progress-test.rb`, `tmp/nexus-render-probe.rb`, `tmp/str-r-1.png`…`str-r-3.png`,
+  `~/Library/Application Support/dev.nexus.NexusTerminal/open-sessions.json`.
+- Source checkout used for the semantics (downloaded release tarball, not part of the repo):
+  `libghostty-vt-1.0.2.tar.gz` from `release.files.ghostty.org/libghostty-vt/1.0.2/`;
+  `src/terminal/Screen.zig:3847` (`wrap`), `src/terminal/c/row.zig:22-28`,
+  `src/terminal/render.zig:988-1000, 1403` (FULL on any dirty flag/scroll),
+  `src/terminal/render.zig:1488` (`clean` clears global and row flags),
+  `src/terminal/Terminal.zig:2530` (`linefeed` keeps the column unless LNM is set).

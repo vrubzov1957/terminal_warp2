@@ -9,12 +9,17 @@
 
 The first defect — a missing render-state acknowledgement in the Ghostty wrapper — is fixed and
 pinned by tests, and it explains the original one-row freeze. The packaged build test then showed a
-**second layer**: the installed app renders four of six rows (record `output_lines=4`) and brew's
-frames still do not stay live. The wakeup/paint pipeline is current (paint revision equals the model
-revision), and the block extent is where the remaining four-row limit appears. The investigation is
-recorded in the working document (§4.6, §5.1) with a six-dialect probe script for the installed
-build. No further code change was made: the working tree was cleaned and the next build is
-expensive, so the probe data comes first.
+**second layer**: on the real `brew upgrade` block the progress rows never enter the block at all.
+The cause is now identified in code and in the saved block records: the block sits on the bottom
+PTY row, the first frame scrolls, the render state reports `FULL` (so the session discards the
+per-row damage), and `update_extent` deliberately ignores damage whenever `scrolled_rows > 0`. The
+extent therefore stops at the rows that fit before the first scroll — four of six for the observed
+layout. The probe screenshots from the installed build were re-analysed too: their missing rows and
+the `tall` staircase are probe artifacts (summary printed inside the block; the probe entered raw
+mode before printing, so `OPOST` was off), not a product defect. No product code change was made:
+the working tree was cleaned, the source semantics were verified against the official
+libghostty-vt 1.0.2 sources, and the next build is expensive, so the fix plus its new test are
+deferred. Details: working document §4.7, §4.8 and §5.3.
 
 The wrapper fix itself is correct and stays: a single-line `\r` meter never showed the bug,
 Alacritty never did, and the debug harness now renders all six rows.
@@ -83,8 +88,9 @@ Alacritty never did, and the debug harness now renders all six rows.
 | `python3 scripts/visual_test.py --out tmp/visual-162-fixed --binary target/debug/nexus-terminal --command ".../nexus-progress-test.rb full 12"` | passed | six rows, `t=7.1s`, all counters advancing; screenshot `tmp/visual-162-fixed/shot.png` |
 | `scripts/check.sh` | passed | `CHECK_EXIT=0` (static validators, `cargo fmt --check`, check, clippy `-D warnings`, full test suite) |
 | `scripts/package-macos.sh` | passed | build **318**; `verify-package.py` 19 checks + `dist/Nexus-Terminal-macos-unsigned.zip`; installed to `/Applications/Nexus Terminal.app` |
-| Installed build 318 with `nexus-progress-test.rb full 45` | failed | four of six rows; block record `output_lines=4`; pane paint revision current; see working document §4.6 |
-| `ruby tmp/nexus-render-probe.rb <mode> 6` (six dialects) | not run | prepared and validated in a local PTY; awaiting runs in the installed app |
+| Installed build 318 with `nexus-progress-test.rb full 45` | failed | four of six live rows; the log's `output_lines=4` is the resident preview, the block total was 8; see §4.6 and §4.8 |
+| `ruby tmp/nexus-render-probe.rb <mode> 6` (six dialects, installed build) | inconclusive | engine cursor correct in every mode (`cpr_after=…;1`); the missing rows are the old probe's summary clamp and the `tall` staircase is its raw-mode (`OPOST` off) output; see §4.7 |
+| libghostty-vt 1.0.2 source study (temp checkout) | done | `wrap`/`wrap_continuation` semantics, `linefeed` keeps the column, render state becomes `FULL` on any dirty flag/scroll, `clean` clears both flag layers |
 
 **Pre-existing errors:** none found. One `scripts/check.sh` attempt failed with
 `No space left on device` while writing an rmeta file; after freeing build artifacts the same gate
@@ -129,32 +135,49 @@ scripts/package-macos.sh
 
 ## Not done and limitations
 
-- **Second layer is open.** On the installed build the block still exposes only four of six rows
-  (`output_lines=4`). The evidence points at the live extent when the block sits on the last PTY
-  rows / frames are not delivered atomically (`terminal_wakeup_synchronized=0` while the script
-  emits DEC 2026). Hypotheses H9-H13 and the discriminating probe are in the working document.
-- The six probe runs on the installed app, the `nexus.log` samples, and the eventual second fix
-  are follow-ups; packaging a second build was intentionally deferred.
+- **The second fix is not implemented.** The real brew block still loses the progress rows because a
+  scrolling frame carries no usable damage and `update_extent` ignores damage on a scroll. The
+  precise change (extend `max` to the post-write bottom row when `!damage_full && scrolled_rows > 0`,
+  keep the `min` rule) and its session test are specified in the working document §5.3. Packaging a
+  second build was intentionally deferred after `target` was cleaned.
+- **The probe screenshots are not evidence of missing live rows.** The old probe printed its summary
+  inside the block (the completion clamp then cut the rows below it) and entered raw mode before
+  printing the fillers (`OPOST` off made the `tall` staircase). The corrected probe prints the
+  prologue in cooked mode, restores the exact tty state in an `ensure`, and puts the summary below
+  the block; it must be re-run on the next build.
+- `terminal_wakeup_synchronized=0` while DEC 2026 markers are emitted remains unexplained as a
+  *metric*; it is not needed for the fix and did not reproduce as a cursor or frame defect.
 
 ## Follow-up: second layer (2026-12-10)
 
 - Installed build **318** (GUI started 08:55, hash equals `dist`) with
-  `tmp/nexus-progress-test.rb full 45`: two blocks, both `output_lines=4`; `pty=128x31`;
-  `interaction_mode=InlinePassthrough`; `terminal_wakeup_output=64`,
-  `terminal_wakeup_synchronized=0`; `requested = paint = model_after = 226`; `scroll_events=12`
-  in the following sample.
-- The block sits on the bottom rows of a 31-row PTY, so a frame's final LF can scroll; on a scroll
-  the extent intentionally ignores damage and takes only the cursor. That is the leading hypothesis
-  (H9), followed by non-atomic DEC 2026 delivery (H10) and history rows missing from `dirty_rows`
-  (H11).
-- `tmp/nexus-render-probe.rb` (validated in a local PTY) runs `single`, `cpl`, `sync`, `cuu`,
-  `slow`, `tall`, labels rows 1-6, prints DSR cursor samples and leaves the frozen block for a
-  screenshot.
+  `tmp/nexus-progress-test.rb full 45`: two blocks, both preview length 4 (block totals 8);
+  `pty=128x31`; `interaction_mode=InlinePassthrough`; `terminal_wakeup_output=64`,
+  `terminal_wakeup_synchronized=0`; `requested = paint = model_after = 226`.
+- The saved brew blocks (`open-sessions.json`, 167 and 160 rows) contain the whole fetch list but
+  **no progress rows**: after the list the cursor is on the bottom row, the six-row frame scrolls,
+  the render state reports `FULL`, and `update_extent` ignores damage on a scroll. The live extent
+  therefore ends at the last row that fit before the first scroll (four in the observed layout) and
+  completion clamps to the same extent.
+- The probe screenshots (`tmp/str-r-1.png`…`str-r-3.png`) were re-read against the saved block
+  records: `cpl`/`sync`/`cuu`/`slow` contain `row1` + the summary, and `tall` is a raw-mode
+  staircase. Both are artifacts of the old probe; the engine cursor is correct in every mode.
+- Source study (official `libghostty-vt-1.0.2` tarball, temp checkout): `GHOSTTY_ROW_DATA_WRAP=1`
+  means "this row continues on the next", matching `StyledLine.wrapped`; `Terminal.linefeed` does not
+  return the column unless LNM is set; any terminal/screen dirty flag (including a scroll) forces a
+  full render-state rebuild and `dirty = FULL`; `ghostty_render_state_clean` clears both layers.
+- `tmp/nexus-render-probe.rb` was corrected: prologue and fillers print in cooked mode before
+  `raw!`, the exact tty state is captured with `stty -g` and restored in an `ensure`, the summary
+  prints below the block, and `cpr_live` is included.
 
 ## Notes for the next iteration
 
-- Install the packaged build and run `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once, capturing the
-  pane performance sample, to close the real-world verification.
+- Implement the `update_extent` bottom-row rule from working document §5.3, add the session test
+  for a scrolling six-row frame, run `scripts/check.sh`, rebuild once and repeat the corrected probe
+  on the installed app (`sync` with free rows and `tall` at the bottom must both show six rows
+  during the live hold). Then install the packaged build and run
+  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once, capturing the pane performance sample, to close the
+  real-world verification.
 - If a genuine FULL report (resize, reflow, `clear`) is ever observed mid-block in the field, the
   cursor-bounded extent is still correct for it; only consider a defensive "unknown damage"
   fallback if a real reproducer appears — do not add it speculatively.
