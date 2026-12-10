@@ -93,6 +93,13 @@ shows the next words that shell would accept, and commands that cannot run are v
   Git and `git add ` does not) and `tasks` (node/just/make). Adding a command means editing data.
 - Decision: directories lead the list and files follow (zsh `list-dirs-first`), each block sorted
   by name. The user asked for the oh-my-zsh layout rather than an alphabetical merge.
+- Decision: one boundary owns programmatic draft replacement. `InputState::set_value` clears the
+  byte-range highlights **and** suppresses `InputEvent::Change` (it wraps the replacement in
+  `emit_events = false`), so nothing repaints after it. `set_composer_draft` /
+  `set_composer_draft_with_cursor` set the value, clear the programmatic flag (no subscriber will
+  consume it) and republish the semantic snapshot. Right/word suggestion accept, Cactus accept,
+  picker cancel/restore, skill/internal command, history preview and workspace search all use it.
+  This is the reason the draft used to turn white after accept-then-Escape.
 - Decision: flags belong to the option slot. Options are offered only once the token starts with
   `-`, so `touch ` lists entries and `touch -` lists flags, matching zsh instead of pushing files
   off screen behind a flag list.
@@ -128,6 +135,10 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | macOS visual: `docker compose ` + Tab (`tmp/visual-161-compose`) | passed | build, cp, create, down, events, exec, images, kill; composer marks `compose` as a subcommand |
 | 2026-12-10 | macOS visual: `git ` + Tab (`tmp/visual-161-git`) | passed | add, am, apply, archive, bisect, blame, branch, bundle (Fig + curated merge) |
 | 2026-12-10 | macOS visual: `sleep `, `zznotacmd ` (`tmp/visual-161-sleep`, `-unknown`) | passed | `sleep` green (`KnownExecutable`), unknown red |
+| 2026-12-10 | macOS visual: `brew upgra` + Tab/Right + Esc (`tmp/visual-161-hl3`, `-hl4`) | passed | colours survive accept and cancel; before the fix the draft turned white |
+| 2026-12-10 | macOS visual: seeded history, Right accepts `brew upgrade`, Esc, then typing (`tmp/visual-161-hl6`, `-hl7`) | passed | command/subcommand colours survive the accept, Escape and the next keystroke |
+| 2026-12-10 | Windows `nexus-ergonomics` | passed | 45 tests (the unix-only scan test is skipped) |
+| 2026-12-10 | Windows visual (`tmp/win161-*`) | passed | `sleep` green via the PowerShell alias catalog; `Get-ChildItem -` lists native parameters; `docker compose ` nested; `cd `/`touch ` directories with `\\`, accent + semibold; unknown red |
 
 ## 9. Step log
 

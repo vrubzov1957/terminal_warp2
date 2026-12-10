@@ -25,6 +25,12 @@
   prefix of a known command is a known prefix, and a command that exists only in the dictionary is
   neutral instead of red. PowerShell aliases, functions and cmdlets are catalogued on the first
   prompt, so `sleep` on Windows is recognized as an alias.
+- **A replaced draft keeps its colours.** `InputState::set_value` drops the semantic highlight
+  ranges (they describe the previous buffer) and suppresses `InputEvent::Change`, so accepting a
+  suggestion with Right or Tab, then cancelling with Escape, used to leave the draft plain white.
+  Every programmatic replacement now goes through one boundary that republishes the snapshot for
+  the final text and caret and clears the stale programmatic flag, so colours survive accept,
+  cancel and the next keystroke.
 - **Directories read as directories.** Completion rows for directories carry the platform
   separator and an accent, semibold style, and Tab sorts by class then name instead of grouping
   every file ahead of every directory.

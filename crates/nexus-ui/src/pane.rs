@@ -6333,6 +6333,9 @@ impl PaneView {
                     // refresh overlays or schedule tips from that intermediate cursor. The caller
                     // publishes exactly once after set_input_value_with_cursor completes.
                     if programmatic_change {
+                        // The setter publishes the snapshot for the final buffer and caret
+                        // (`set_composer_draft`); classifying the intermediate one here would
+                        // duplicate that publication.
                         cx.notify();
                         return;
                     }
@@ -6431,13 +6434,14 @@ impl PaneView {
                     };
                     let repaired = remove_inserted_newline_before_cursor(&value, cursor);
                     if this.overlay.is_some() {
-                        this.programmatic_history_change = true;
+                        this.set_composer_draft(&repaired, window, cx);
+                    } else {
+                        state.update(cx, |input, cx| {
+                            set_input_value(input, &repaired, window, cx);
+                        });
+                        this.last_editor_text = repaired;
+                        this.update_editor_snapshot(window, cx);
                     }
-                    state.update(cx, |input, cx| {
-                        set_input_value(input, &repaired, window, cx);
-                    });
-                    this.last_editor_text = repaired;
-                    this.update_editor_snapshot(window, cx);
                     if this.overlay.is_some() {
                         this.accept_picker(&PickerAccept, window, cx);
                     } else {
@@ -9520,10 +9524,7 @@ impl PaneView {
             "Cactus command suggestion accepted into draft; command is not submitted"
         );
         self.invalidate_intent_tip(IntentTipSuppressReason::Stale);
-        self.composer
-            .update(cx, |input, cx| set_input_value(input, &command, window, cx));
-        // set_input_value emits InputEvent::Change synchronously; do not classify the same
-        // accepted command a second time from this action handler.
+        self.set_composer_draft(&command, window, cx);
         true
     }
 
@@ -11411,9 +11412,7 @@ impl PaneView {
     ) {
         let cwd = self.effective_cwd().to_path_buf();
         let service = self.services.skills.clone();
-        self.composer
-            .update(cx, |input, cx| set_input_value(input, "", window, cx));
-        self.last_editor_text.clear();
+        self.set_composer_draft("", window, cx);
         self.close_overlay(false, window, cx);
         self.mini_app_panel = Some(MiniAppPanelState::Preparing {
             id: "skill-command".to_owned(),
@@ -11440,11 +11439,9 @@ impl PaneView {
                 match result {
                     Ok(Ok(SkillCommandOutcome::Browse)) => {
                         this.mini_app_panel = None;
-                        this.composer.update(cx, |input, cx| {
-                            set_input_value(input, "/skill ", window, cx);
-                            input.focus(window, cx);
-                        });
-                        "/skill ".clone_into(&mut this.last_editor_text);
+                        this.set_composer_draft("/skill ", window, cx);
+                        this.composer
+                            .update(cx, |input, cx| input.focus(window, cx));
                         this.open_skills_from_composer(window, cx);
                     }
                     Ok(Ok(SkillCommandOutcome::Prepared(prepared))) => {
@@ -12083,12 +12080,9 @@ impl PaneView {
             tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::FilePickerOpen);
-        self.programmatic_history_change = true;
-        self.composer.update(cx, |input, cx| {
-            set_input_value(input, &search_draft, window, cx);
-            input.focus(window, cx);
-        });
-        self.last_editor_text.clone_from(&search_draft);
+        self.set_composer_draft(&search_draft, window, cx);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
         self.refresh_workspace_search(search_draft, window, cx);
         cx.notify();
     }
@@ -12977,9 +12971,7 @@ impl PaneView {
             .resolved_suggestion()
             .and_then(|suggestion| suggestion.accept_next_word(&buffer))
         {
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            // InputEvent::Change owns the single semantic publication for suggestion acceptance.
+            self.set_composer_draft(&value, window, cx);
         } else {
             window.dispatch_action(Box::new(MoveToNextWord), cx);
         }
@@ -13017,9 +13009,7 @@ impl PaneView {
                     "contextual next command suggestion accepted into draft"
                 );
             }
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            // InputEvent::Change owns the single semantic publication for suggestion acceptance.
+            self.set_composer_draft(&value, window, cx);
         } else {
             // Dispatch the input action directly. Propagating this custom action
             // would only search for another AcceptSuggestionRight handler and
@@ -13200,11 +13190,10 @@ impl PaneView {
             self.interrupt_running(window, cx);
             return;
         }
-        self.composer
-            .update(cx, |input, cx| set_input_value(input, "", window, cx));
-        // InputEvent::Change is the single snapshot/semantic publication owner for text edits.
-        // Avoid a second synchronous update here: it used to create duplicate empty generations
-        // and duplicate renderer work after clearing a wrapped draft.
+        // `set_value` emits no change event, so clearing goes through the same publication
+        // boundary as every other programmatic replacement; the snapshot then describes the
+        // empty buffer instead of the previous generation.
+        self.set_composer_draft("", window, cx);
         self.controller.hide_suggestion();
         self.status_message = Some("Draft cleared".to_owned());
         cx.notify();
@@ -13373,15 +13362,9 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.programmatic_history_change = true;
-        self.composer.update(cx, |input, cx| {
-            set_input_value_with_cursor(input, value, cursor_byte, window, cx);
-        });
-        // set_value emits InputEvent::Change synchronously, but the subscriber intentionally
-        // skips semantic publication for this marked programmatic transition. Publish once here,
-        // after set_input_value_with_cursor has restored the exact UTF-8 caret for the preview or
-        // frozen draft. This keeps history state, wrapping and semantic byte ranges on one buffer.
-        self.update_editor_snapshot(window, cx);
+        // The helper restores the exact UTF-8 caret as well as the semantic byte ranges for the
+        // preview or frozen draft, so history state, wrapping and colour never disagree.
+        self.set_composer_draft_with_cursor(value, cursor_byte, window, cx);
     }
 
     /// Commit the currently displayed history preview as the new editable draft without changing
@@ -13417,6 +13400,43 @@ impl PaneView {
         self.prompt_history_navigation = PromptHistoryNavigation::Editing;
     }
 
+    /// Replace the whole composer draft from code, then publish its semantic snapshot.
+    ///
+    /// `InputState::set_value` is a text replacement: it drops the custom highlight ranges because
+    /// they describe byte offsets of the previous buffer, and the `InputEvent::Change` subscriber
+    /// deliberately skips classification while `programmatic_history_change` is set. Every
+    /// programmatic replacement must therefore end here, or the draft paints without its command,
+    /// subcommand or path colours until the next keystroke. This is the single boundary that keeps
+    /// "text replaced" and "text classified" in step.
+    fn set_composer_draft(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.programmatic_history_change = true;
+        self.composer
+            .update(cx, |input, cx| set_input_value(input, value, window, cx));
+        // `set_value` suppresses `InputEvent::Change`, so no subscriber consumes the flag and it
+        // must not survive into the next real keystroke, where it would skip classification.
+        self.programmatic_history_change = false;
+        self.last_editor_text.clear();
+        self.last_editor_text.push_str(value);
+        self.update_editor_snapshot(window, cx);
+    }
+
+    fn set_composer_draft_with_cursor(
+        &mut self,
+        value: &str,
+        cursor_byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.programmatic_history_change = true;
+        self.composer.update(cx, |input, cx| {
+            set_input_value_with_cursor(input, value, cursor_byte, window, cx);
+        });
+        self.programmatic_history_change = false;
+        self.last_editor_text.clear();
+        self.last_editor_text.push_str(value);
+        self.update_editor_snapshot(window, cx);
+    }
+
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.take() {
             if overlay.picker.kind == OverlayKind::WorkspaceSearch {
@@ -13427,11 +13447,9 @@ impl PaneView {
                 }
             }
             if restore {
-                let draft = overlay.picker.original_draft;
-                self.programmatic_history_change = true;
-                self.composer
-                    .update(cx, |input, cx| set_input_value(input, &draft, window, cx));
-                self.last_editor_text = draft;
+                // The draft may be byte-identical to the current text: `set_value` still replaces
+                // the buffer and clears highlight ranges, so the helper must republish.
+                self.set_composer_draft(&overlay.picker.original_draft, window, cx);
             }
         }
         self.controller.cancel_all();
@@ -13560,13 +13578,8 @@ impl PaneView {
         if let OverlayPayload::InternalCommand(command) = item.payload.clone() {
             self.overlay.take();
             self.controller.cancel_all();
-            self.programmatic_history_change = true;
-            self.composer.update(cx, |input, cx| {
-                set_input_value(input, command.insertion, window, cx);
-            });
-            command.insertion.clone_into(&mut self.last_editor_text);
+            self.set_composer_draft(command.insertion, window, cx);
             self.reset_prompt_history_navigation();
-            self.update_editor_snapshot(window, cx);
             #[cfg(feature = "skills")]
             if command.name == "/skill" {
                 self.open_skills_from_composer(window, cx);
@@ -13605,14 +13618,10 @@ impl PaneView {
             };
             self.overlay.take();
             self.controller.cancel_all();
-            self.programmatic_history_change = true;
-            self.composer
-                .update(cx, |input, cx| set_input_value(input, &value, window, cx));
-            self.last_editor_text = value;
+            self.set_composer_draft(&value, window, cx);
             self.reset_prompt_history_navigation();
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-            self.update_editor_snapshot(window, cx);
             self.status_message = Some(format!(
                 "Selected {} · add arguments or press Enter to run",
                 summary.name

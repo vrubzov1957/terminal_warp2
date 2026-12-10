@@ -45,7 +45,14 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
    case-insensitive name.
 8. **Packaging** — **done**. macOS, Windows and Linux bundles ship `Resources/completions`;
    `verify-package.py` requires `commands.toml` and `vendor/fig.toml`.
-9. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
+9. **Programmatic draft replacement** — **done**. `InputState::set_value` drops the
+   `set_custom_highlights` ranges and suppresses `InputEvent::Change`, so accepting a suggestion
+   and then cancelling left the draft white. All programmatic replacements (Right/word accept,
+   Cactus accept, picker cancel/restore, skill/internal command, history preview, workspace search)
+   now go through `set_composer_draft` / `set_composer_draft_with_cursor`, which republish the
+   snapshot once for the final text and caret and clear the programmatic flag so the next keystroke
+   still classifies.
+10. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
 
 ## Changed and new files
 
@@ -107,6 +114,23 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   branches from the dictionary's `refs = true` while `git add ` did not; `sleep ` stayed green as a
   detected executable and `zznotacmd` was red. Screenshots:
   `tmp/visual-161-{cd,touch,touchdash,docker,dockerdash,compose,git,checkout,gitadd,sleep,unknown}/`.
+- macOS highlight regression: `brew upgra`, then Tab (single match) and Escape, then Right and
+  Escape — the draft keeps the command/subcommand colours in both runs
+  (`tmp/visual-161-hl3/escaped.png`, `tmp/visual-161-hl4/afterescape.png`). With a seeded history
+  entry, Right accepts `brew upgrade`, Escape closes the surface, and typing ` u` afterwards keeps
+  `brew` green and `upgrade` purple (`tmp/visual-161-hl6`, `tmp/visual-161-hl7`). Before the fix
+  the same sequence left the whole draft white.
+- macOS package: `scripts/package-macos.sh` passed and `verify-package.py` reported 19 checks plus
+  the archive; `0.1.159 (312)` and `Resources/completions` are present.
+- Windows bench at `aaa7dbb`: `cargo test -p nexus-ergonomics` passed 45 tests (the Unix-only
+  PATH scan is skipped); `scripts/windows-check.sh --mode app` built the Ghostty app in 76 s.
+  Eight interactive Task Scheduler runs of `visual_test.py` (isolated HOME, real app captures) all
+  exited 0. `sleep ` was green as a PowerShell alias from the new catalog, `Get-ChildItem -` listed
+  the native parameters through `TabExpansion2`, `docker compose ` matched the macOS list, `cd `
+  and `touch ` listed directories with the `\\` separator in accent semibold and descended on a
+  single match, and `zznotacmd` was red. Screenshots: `tmp/win161-{cd,touch,docker,compose,sleep,unknown,gci,git}/`.
+- Windows package: `scripts/windows-check.sh --mode package` passed `verify-package.py` with 16
+  checks plus the archive; `Resources/completions` and `ghostty-vt.dll` are in the portable folder.
 
 ## Lessons
 
