@@ -1,7 +1,7 @@
 # Working document: iteration 163 — vertical split close has a second, un-animated layout step
 
-> Document status: research complete, no implementation (explicitly deferred by the user)
-> Started: 2026-12-10 · Last updated: 2026-12-10 10:05
+> Document status: done (research scope; implementation deferred)
+> Started: 2026-12-10 · Last updated: 2026-12-10 10:25
 > This is the iteration's memory. It records what is verified in code and what still needs a frame
 > trace; it does not describe intentions as done.
 
@@ -9,15 +9,15 @@
 
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
-| 1 | Record the close-animation defect | Screenshots and the user's frame order are captured in this document | done | `tmp/ani-v-1.png`…`tmp/ani-v-3.png`, §3 |
-| 2 | Map the split-close pipeline | Every hop from the header `×` to the settle frame has a file and line reference | done | §4, §5 |
-| 3 | Explain why vertical splits jerk and horizontal ones feel fine | The axis-dependent difference is named in code, not guessed | done | §7 |
-| 4 | Compare with the Rex reference captured earlier | The relevant rules from `tmp/rec145-3.md` are quoted and applied | done | §8, §14 |
-| 5 | Propose a fix and its tests | A concrete change, acceptance criteria and test list exist | done | §8, §9 |
+| 1 | Record the close-animation defect | Screenshots and the user's frame order are captured in this document | done | `tmp/ani-v-1.png`…`tmp/ani-v-3.png`, §4.1 |
+| 2 | Map the split-close pipeline | Every hop from the header `×` to the settle frame has a file and line reference | done | §3, §4.2 |
+| 3 | Explain why vertical splits jerk and horizontal ones feel fine | The axis-dependent difference is named in code, not guessed | done | §4.4 |
+| 4 | Compare with the Rex reference captured earlier | The relevant rules from `tmp/rec145-3.md` are quoted and applied | done | §6, §9.1 |
+| 5 | Propose a fix and its tests | A concrete change, acceptance criteria and test list exist | done | §6, §8.1 |
 | 6 | Implement the split-close fix | Code, tests and a package build | not done (reason: user asked for the worklog only; `target` was cleaned and the next build is expensive) | — |
-| 7 | Describe animated show/hide of the tab chrome (horizontal strip, vertical rail) | Target behaviour, triggers, timing and risks are recorded | done | §8.4 |
-| 8 | Describe the animated horizontal ↔ vertical tabs mode switch | The transition shape, state and feasibility are recorded | done | §8.4 |
-| 9 | Mark what is feasible now vs what needs design | Each new animation has a verdict: now / needs design / not recommended | done | §8.4 |
+| 7 | Describe animated show/hide of the tab chrome (horizontal strip, vertical rail) | Target behaviour, triggers, timing and risks are recorded | done | §6.4 |
+| 8 | Describe the animated horizontal ↔ vertical tabs mode switch | The transition shape, state and feasibility are recorded | done | §6.4 |
+| 9 | Mark what is feasible now vs what needs design | Each new animation has a verdict: now / needs design / not recommended | done | §6.4 |
 
 ## 2. Initial repository state
 
@@ -27,49 +27,9 @@
   iteration-163 change (there is none yet).
 - The screenshots were taken at 09:04–09:05 local on that installed build.
 
-## 3. Symptom and reproduction
+## 3. Code map
 
-### 3.1 Steps
-
-1. One tab with three panes stacked **vertically** (`Split Down` twice).
-2. Close the **middle** pane with the `×` in its header.
-3. Watch the close at normal speed (or record at 60/120 fps).
-
-The user's frame order (confirmed in the conversation):
-
-- **Frame 1** (`tmp/ani-v-1.png`): three panes before the close. The middle pane is still starting
-  its shell (`Type while shell starts`); the bottom pane already shows `Type a command`.
-- **Frame 1 → frame 2** (`tmp/ani-v-2.png`): the normal close animation. The middle card shrinks,
-  the top and bottom cards grow; the closing card's content is clipped at the bottom while it
-  shrinks (the bottom row of its inner block disappears during the motion).
-- **Frame 2 → frame 3** (`tmp/ani-v-3.png`): **after** the animation has finished there is one more
-  visible layout jump. The user describes it as the animation ending without the gaps between the
-  panes and then the prompt/composer “jumping to compensate” without animation.
-- Horizontal splits (`Split Right`) do **not** show this second step; they look smooth.
-
-The three screenshots have different crops/sizes (`1798×1120`, `1762×1104`, `1778×1112`), so pixel
-deltas between them are not a reliable measurement. The sequence is qualitative; the exact frame
-timing must be captured with a recording or a trace in the next step (§9).
-
-### 3.2 Expected behaviour (Rex reference)
-
-The earlier Rex analysis in `tmp/rec145-3.md` describes the target precisely:
-
-- On close, the closing pane **is removed from the tree immediately** and its last visual state is
-  moved to an **absolute overlay** that fades/scales for 160–180 ms.
-- The survivor starts from its pre-close ratio and animates to 100% as the only layout change.
-- The gap/divider is part of the final tree from frame 0; there is no second layout state to
-  reconcile at the end of the animation.
-- The terminal content is reflowed live inside the shrinking bounds (the Rex frames show a `p10k`
-  prompt re-flowing every frame); the heavy PTY resize is debounced, not deferred to one event after
-  the motion.
-
-“Monolithic” in the user's wording means exactly this: the card, its content and the divider move
-as one surface, and nothing re-lays out after the motion stops.
-
-## 4. Code map
-
-| File / item | Responsibility | Relevance |
+| File / item | Responsibility | What to change / what to verify |
 |---|---|---|
 | `crates/nexus-ui/src/workspace.rs:14516` (`PaneHeaderAction::Close`) | Header `×`: focus that pane, then `close_focused_pane` | Entry point |
 | `crates/nexus-ui/src/workspace.rs:9011` `close_focused_pane` | Records `pane_bounds` as `content_size`, calls `SplitTree::begin_close`, seeds close springs, pushes `PaneCloseTransition`, starts `begin_pane_layout_animation` | Starts the two-phase path |
@@ -98,7 +58,49 @@ as one surface, and nothing re-lays out after the motion stops.
 | `crates/nexus-ui/src/workspace.rs:13290` | Rail width drag updates `vertical_tabs_width` (clamped 140–360) | Must not fight an animated mode switch |
 | `tmp/rec145-3.md` §1.2 | Rex close pattern: remove the node immediately + `ClosingOverlay`, survivor ratio animates to 1.0, no live PTY shrink to 0 | Design reference |
 
-## 5. What the current close does, frame by frame
+## 4. Hypotheses and checks
+
+### 4.1 Symptom and reproduction
+
+#### 4.1.1 Steps
+
+1. One tab with three panes stacked **vertically** (`Split Down` twice).
+2. Close the **middle** pane with the `×` in its header.
+3. Watch the close at normal speed (or record at 60/120 fps).
+
+The user's frame order (confirmed in the conversation):
+
+- **Frame 1** (`tmp/ani-v-1.png`): three panes before the close. The middle pane is still starting
+  its shell (`Type while shell starts`); the bottom pane already shows `Type a command`.
+- **Frame 1 → frame 2** (`tmp/ani-v-2.png`): the normal close animation. The middle card shrinks,
+  the top and bottom cards grow; the closing card's content is clipped at the bottom while it
+  shrinks (the bottom row of its inner block disappears during the motion).
+- **Frame 2 → frame 3** (`tmp/ani-v-3.png`): **after** the animation has finished there is one more
+  visible layout jump. The user describes it as the animation ending without the gaps between the
+  panes and then the prompt/composer “jumping to compensate” without animation.
+- Horizontal splits (`Split Right`) do **not** show this second step; they look smooth.
+
+The three screenshots have different crops/sizes (`1798×1120`, `1762×1104`, `1778×1112`), so pixel
+deltas between them are not a reliable measurement. The sequence is qualitative; the exact frame
+timing must be captured with a recording or a trace in the next step (§8.1).
+
+#### 4.1.2 Expected behaviour (Rex reference)
+
+The earlier Rex analysis in `tmp/rec145-3.md` describes the target precisely:
+
+- On close, the closing pane **is removed from the tree immediately** and its last visual state is
+  moved to an **absolute overlay** that fades/scales for 160–180 ms.
+- The survivor starts from its pre-close ratio and animates to 100% as the only layout change.
+- The gap/divider is part of the final tree from frame 0; there is no second layout state to
+  reconcile at the end of the animation.
+- The terminal content is reflowed live inside the shrinking bounds (the Rex frames show a `p10k`
+  prompt re-flowing every frame); the heavy PTY resize is debounced, not deferred to one event after
+  the motion.
+
+“Monolithic” in the user's wording means exactly this: the card, its content and the divider move
+as one surface, and nothing re-lays out after the motion stops.
+
+### 4.2 What the current close does, frame by frame
 
 1. **Click.** `close_focused_pane` takes the focused pane's bounds as `content_size`, calls
    `begin_close`, and replaces the axis springs with `close_config` curves. The closing child's flex
@@ -126,7 +128,7 @@ So a vertical interior close has **two layout states** (A: three children with a
 gaps; B: two children with one 17 px gap), plus a **row-grid state** that changes only on the
 vertical axis. The user's “animation 1→2, jerk 2→3” is exactly A→B and the row pin/reflow.
 
-## 6. Hypotheses and verdicts
+### 4.3 Hypotheses and verdicts
 
 | # | Hypothesis | How checked | Result | Verdict |
 |---|---|---|---|---|
@@ -139,7 +141,7 @@ vertical axis. The user's “animation 1→2, jerk 2→3” is exactly A→B and
 | H7 | Focus/opacity changes (the header `×` focuses the pane first) cause the perceived jump | Focus changes fade opacity, not geometry | Rejected as the geometry cause | Rejected |
 | H8 | The freeze is specific to Ghostty | The close path is engine-neutral (workspace + split tree + pane layout) | Rejected | Rejected |
 
-## 7. Root cause
+### 4.4 Root cause
 
 The current model deliberately keeps the closing leaf alive so the terminal is not reflowed mid
 close. That decision creates **two geometry states**:
@@ -158,9 +160,27 @@ is why the horizontal close feels smooth while the vertical close does not. The 
 monolithic as Rex” is the direct consequence: Rex removes the node first (one layout truth) and
 fades a snapshot overlay, while Nexus animates a slot that is later deleted.
 
-## 8. Fix options (not implemented)
+## 5. Work plan
 
-### 8.1 Option A — recommended: Rex-style closing overlay
+- [x] Read the close path and the previous Rex notes.
+- [x] Capture the three screenshots and the user's frame order.
+- [x] Name the two geometry states and the axis-dependent row step.
+- [x] Write the fix options and acceptance criteria.
+- [ ] Choose Option A or B for the split close with the user.
+- [ ] Implement the split-close fix, add the tests above, run `scripts/check.sh`.
+- [ ] Implement the animated tab-mode switch (single `tab_chrome_mix` spring, cross-fade, debounced
+  PTY resize); agree whether it is part of this iteration or a follow-up.
+- [ ] Decide the show/hide trigger and persistence; implement the show/hide spring only then.
+- [ ] Package once, record a vertical middle-close and a tab-mode switch at 120 fps, compare with
+  Rex.
+- [ ] Update `CHANGELOG.md` and write the iteration report.
+
+## 6. Decisions, risks, must-not-break
+
+Decision pending: Option A vs Option B for the split close (recommendation: A). The tab-chrome
+items below already have a feasibility verdict.
+
+### 6.1 Option A — recommended: Rex-style closing overlay
 
 Matches `tmp/rec145-3.md` §1.2 and removes the second layout state entirely.
 
@@ -183,7 +203,7 @@ This makes the animation one continuous surface: card, content and gap move toge
 event after the motion is the overlay's removal (which is invisible because it is already at
 opacity 0).
 
-### 8.2 Option B — minimal patch, keeps the current architecture
+### 6.2 Option B — minimal patch, keeps the current architecture
 
 1. Fix the divider accounting for interior closes: keep the divider **before** the closing child
    (it becomes the survivors' gap) and collapse only the divider **after** it; when the closing
@@ -200,7 +220,7 @@ opacity 0).
 Option B removes the visible 17 px pop but still clips the closing card's bottom row and still has a
 PTY/row step at the end unless step 3 is done; it is a stopgap, not the Rex look.
 
-### 8.3 Must not break
+### 6.3 Must not break
 
 - Horizontal split open/close, drag-resize, maximize/restore, floating panes.
 - Mid-animation retarget (close during open) must keep spring position/velocity.
@@ -211,7 +231,7 @@ PTY/row step at the end unless step 3 is done; it is a stopgap, not the Rex look
   `closing_dividers_collapse_with_the_closing_child` asserts the interior gap collapses, which is the
   bug).
 
-### 8.4 Animated tab chrome: show/hide and horizontal ↔ vertical switch (new scope)
+### 6.4 Animated tab chrome: show/hide and horizontal ↔ vertical switch (new scope)
 
 The user also asked for the tab chrome to move like Rex: the top tab strip (horizontal mode) or
 the side rail (vertical mode) should appear/disappear smoothly, and switching between the two tab
@@ -297,44 +317,18 @@ Show/hide of the panel (either mode) can reuse the same spring:
 - Horizontal and vertical directions are symmetric: switching back retraces the same curve.
 - Config persistence survives a restart; the animation does not write config every frame.
 
-## 9. Verification plan
+### 6.5 Risks
 
-No code was changed, so nothing was run. When the fix is implemented:
+- The closing snapshot/overlay must survive the pixel path used by the live terminal; a captured
+  texture or a re-rendered entity both have ownership and cost questions.
+- A debounced PTY resize during the animation sends several `ioctl`s per close; a deferred flush
+  sends one but reintroduces a small step. Choose one and measure the shell churn.
+- The tab-chrome cross-fade duplicates the two tab representations for ~200 ms; pointer/focus
+  ownership and the macOS titlebar drag band are the fragile parts.
+- A second close during the animation must retarget, not reset; the existing spring helper supports
+  it, but the overlay and divider bookkeeping must too.
 
-| Check | What it proves |
-|---|---|
-| Unit: `closing_divider_factor` for first/middle/last child | The survivors' gap is not collapsed and re-inserted; the trailing gap still collapses for the last child |
-| Unit: `SplitTree::begin_close` + `remove` | The flex vector after `remove` equals the close target; no extra equalization step |
-| Layout test (workspace, headless): render the settle frame and the next frame | Child bounds and divider spans are identical; no 17 px pop |
-| Pane test: `set_layout_animating(false)` | The deferred `rows` change does not produce a second distinct list height (or the step is within one row and covered by the overlay) |
-| Manual recording of a middle close in a 3-pane vertical split | Frame-by-frame: one continuous motion, no post-settle shift; the composer moves monotonically |
-| Same for a horizontal middle close | Parity: at least as smooth as today |
-| `reduce_motion` on | All changes land in one frame, no overlay trail |
-| Manual: horizontal → vertical → horizontal switch | Chrome width/height and content offset follow one curve; no double interaction; no second-stage PTY step |
-| Manual: show/hide the tab chrome (once the trigger exists) | The content expands into the freed space; the window drag strip and traffic lights stay usable; `reduce_motion` is instant |
-| `scripts/check.sh` | Full gate |
-
-Suggested instrumentation for the trace (temporary, removed before the commit): log at close start
-and per settle frame `split_id`, `axis`, `index`, `start_flex`, survivor weights, divider factors,
-`pane_bounds` per pane, `pending_pty_dimensions` vs `last_pty_dimensions`, `rows`, `row_snap_passes`,
-and a frame timestamp. Then compare the last animated frame with the next one.
-
-## 10. Work plan
-
-- [x] Read the close path and the previous Rex notes.
-- [x] Capture the three screenshots and the user's frame order.
-- [x] Name the two geometry states and the axis-dependent row step.
-- [x] Write the fix options and acceptance criteria.
-- [ ] Choose Option A or B for the split close with the user.
-- [ ] Implement the split-close fix, add the tests above, run `scripts/check.sh`.
-- [ ] Implement the animated tab-mode switch (single `tab_chrome_mix` spring, cross-fade, debounced
-  PTY resize); agree whether it is part of this iteration or a follow-up.
-- [ ] Decide the show/hide trigger and persistence; implement the show/hide spring only then.
-- [ ] Package once, record a vertical middle-close and a tab-mode switch at 120 fps, compare with
-  Rex.
-- [ ] Update `CHANGELOG.md` and write the iteration report.
-
-## 11. Open questions
+## 7. Open questions
 
 - **Option choice.** A is the Rex look and removes the second step by construction; B is smaller but
   keeps the clipping and a possible PTY/row step. Recommendation: A, with the PTY debounce from
@@ -357,13 +351,38 @@ and a frame timestamp. Then compare the last animated frame with the next one.
   fixed height. The visual strip can fade independently of the hit area; confirm this does not
   affect the traffic-light positions.
 
-## 12. Verification log
+## 8. Verification log
+
+### 8.1 Planned checks (not run)
+
+No code was changed, so every row below is `not run`. When the fix is implemented, fill the result
+and notes:
+
+| Check | Result | Notes (what it proves) |
+|---|---|---|
+| Unit: `closing_divider_factor` for first/middle/last child | not run | The survivors' gap is not collapsed and re-inserted; the trailing gap still collapses for the last child |
+| Unit: `SplitTree::begin_close` + `remove` | not run | The flex vector after `remove` equals the close target; no extra equalization step |
+| Layout test (workspace, headless): render the settle frame and the next frame | not run | Child bounds and divider spans are identical; no 17 px pop |
+| Pane test: `set_layout_animating(false)` | not run | The deferred `rows` change does not produce a second distinct list height (or the step is within one row and covered by the overlay) |
+| Manual recording of a middle close in a 3-pane vertical split | not run | Frame-by-frame: one continuous motion, no post-settle shift; the composer moves monotonically |
+| Same for a horizontal middle close | not run | Parity: at least as smooth as today |
+| `reduce_motion` on | not run | All changes land in one frame, no overlay trail |
+| Manual: horizontal → vertical → horizontal switch | not run | Chrome width/height and content offset follow one curve; no double interaction; no second-stage PTY step |
+| Manual: show/hide the tab chrome (once the trigger exists) | not run | The content expands into the freed space; the window drag strip and traffic lights stay usable; `reduce_motion` is instant |
+| `scripts/check.sh` | not run | Full gate |
+
+Suggested instrumentation for the trace (temporary, removed before the commit): log at close start
+and per settle frame `split_id`, `axis`, `index`, `start_flex`, survivor weights, divider factors,
+`pane_bounds` per pane, `pending_pty_dimensions` vs `last_pty_dimensions`, `rows`, `row_snap_passes`,
+and a frame timestamp. Then compare the last animated frame with the next one.
+
+### 8.2 Executed checks
 
 | Date and time | Command | Result | Notes |
 |---|---|---|---|
 | 2026-12-10 09:04–09:05 | — (screenshots only) | not run | `tmp/ani-v-1.png`…`ani-v-3.png`; research iteration, no build |
 
-## 13. Step log
+## 9. Step log
 
 - 2026-12-10 09:30 — Read the close path (`begin_close`, `close_focused_pane`,
   `render_split_node`, `finish_pane_layout_animation`, `set_layout_animating`, the row viewport
@@ -372,9 +391,11 @@ and a frame timestamp. Then compare the last animated frame with the next one.
   2→3) and identified the two geometry states and the vertical-only row pin.
 - 2026-12-10 09:45 — Wrote this document. Next: choose Option A/B, then implement and record.
 - 2026-12-10 10:05 — Added the tab-chrome scope: animated mode switch, show/hide, feasibility and
-  verdicts (§8.4); no code changed.
+  verdicts (§6.4); no code changed.
+- 2026-12-10 10:25 — Restructured this worklog to the nine mandatory iteration sections; content
+  preserved, internal references renumbered.
 
-## 14. References
+### 9.1 References
 
 - `crates/nexus-ui/src/split_tree.rs:135-145, 309-348, 401-420, 482-530`
   (`PaneCloseOutcome`, `begin_close`, `remove`, `flexes_after_removal`, `closing_flex_targets`,

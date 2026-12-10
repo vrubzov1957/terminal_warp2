@@ -1,13 +1,68 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: first fix landed; second layer under investigation · Started 2026-12-10 ·
-> Updated 2026-12-10.
-> Branch: `main` at `8508faf`. The fix, two regression tests, this document and the iteration
-> report are the deliverables.
-> This is the iteration's memory. After context compaction, re-read it in full and compare it
-> with `git status`.
+> Document status: in progress (wrapper fix shipped; second-layer extent fix open)
+> Started: 2026-12-10 · Last updated: 2026-12-10 10:25
+> This is the iteration's memory. After context compaction, re-read it in full and compare it with
+> `git status`. The wrapper fix is shipped; the second-layer extent rule is still open.
 
-## 1. Symptom (final report from the user)
+## 1. Task
+
+| # | Task item | Acceptance criterion (verifiable) | State | Evidence |
+|---|---|---|---|---|
+| 1 | Reproduce the brew shape | A six-row in-place redraw shows one live row on the Ghostty build; the same script passes on Alacritty | done | §4.3, `tmp/nexus-progress-test.rb`, `tmp/brew-nex.png` |
+| 2 | Prove the root cause | The dirty report is FULL on every write because the render state is never cleaned | done | §4.4.1-§4.4.3 |
+| 3 | Fix the wrapper | `ghostty_render_state_clean` is bound and called at the end of `dirty()`; a 6-row frame reports `Partial` + 6 rows | done | commit `322b9d2`, `crates/nexus-vt-ghostty/src/lib.rs` |
+| 4 | Add regression tests | Two wrapper tests and one session test fail on the old code and pass on the fix | done | `dirty_tracking.rs`, `running_frame_covers_every_row_of_an_in_place_redraw` |
+| 5 | Run the gate | `scripts/check.sh` exits 0 | done | §8.1 |
+| 6 | Package and install | Build 318 passes 19 verifier checks, the archive exists, the installed binary hash matches `dist` | done | §8.1, `/Applications/Nexus Terminal.app` |
+| 7 | Real `brew upgrade` smoke test | The installed build shows live progress rows during a real upgrade | not done (reason: needs the next installed build; follow-up) | — |
+| 8 | Second layer: bottom-anchored scrolling frame | The probe isolates the scroll/extent cause, the fix rule and its test are recorded, and the installed test is rerun after the rebuild | partial (remaining: implement the `update_extent` rule, add the test, rebuild, rerun the corrected probe and brew) | §4.4.6-§4.4.8, §4.7 |
+
+## 2. Initial repository state
+
+- Branch `main` at `8508faf` (iteration 161) when the iteration started; the worktree was clean.
+- Installed build at start: **317**; the packaged macOS build uses `vt-ghostty`
+  (`scripts/package-macos.sh:70`).
+- User configuration: `vt_engine = "ghostty"`, `running_command_presentation = "persistent_composer"`,
+  `max_live_lines = 20000`; Homebrew 7.0.20.
+- The debug build was later rebuilt with `--features visual-test-capture,vt-ghostty` because the
+  default debug binary is Alacritty.
+- Build artifacts were available during the first fix; the user cleaned `target` before the
+  second-layer rebuild, so that build is deferred.
+
+## 3. Code map
+
+| File / module | Responsibility | What to change | What to verify |
+|---|---|---|---|
+| `crates/nexus-vt-ghostty/src/lib.rs` | FFI bindings and `GhosttyVt::dirty()` | Bind and call `ghostty_render_state_clean` after copying the dirty report | `dirty_tracking.rs` (Clean after consume, 6-row Partial); no sticky FULL |
+| `crates/nexus-session/src/ghostty_surface.rs` | Active-block extent and completion snapshot | No change in the shipped wrapper fix; the open second-layer change is the bottom-row rule in `update_extent` (§4.7) | `running_frame_covers_every_row_of_an_in_place_redraw`; scrolling-frame test to add |
+| `crates/nexus-ui/src/pane.rs` | Live frame sampling, `live_surface_output`, timeline refresh | No change | Live block attaches (`live=true`), rows paint, no stale frame |
+| `crates/nexus-session/src/session.rs` | Synchronized-output framer, model worker, `freeze_surface_output` | No change | Frame batching; completion freezes the same rows the live block showed |
+| `crates/nexus-terminal/src/projection.rs` | Interaction mode / block lifecycle | No change (`InlinePassthrough` is expected while running) | Not a cause; keep as context |
+
+Pipeline for context:
+
+```
+PTY reader → synchronized-output framer (150 ms watchdog) → terminal model (Alacritty/Ghostty)
+  → frame request → 60 fps gate → wakeup (capacity 1) → PaneView wakeup handler
+  → GPUI frame → PaneView::render → refresh_terminal_surface_frame_for_render
+  → active-block frame (Ghostty: active_block_frame_locked) → live_surface_output
+  → TimelineViewportPipeline → paint
+```
+
+| Hop | Code | What to check |
+|---|---|---|
+| Parse / sync framing | `session.rs:42, 1517-1548` | fine: brew's 50 ms DEC 2026 frames each advance once |
+| Wakeup gate | `pane.rs:6727-6757` | `SynchronizedOutput` is urgent and always repaints; not the cause |
+| Live frame sample | `pane.rs:15953-16010` | samples the newest revision at paint; fine |
+| Live block attach | `pane.rs:16015` `live_surface_output` | verified `live=true`, `frame.block_id == block.id` |
+| **Ghostty extent** | `ghostty_surface.rs:625-660, 761-825` | **defect: FULL damage clamps extent to the cursor row** |
+| **Dirty consumption** | `nexus-vt-ghostty/src/lib.rs:1368-1396` | **defect: no `ghostty_render_state_clean` → sticky FULL** |
+| Alacritty | `terminal_surface.rs:995-1030` | unaffected (damage taken and reset per advance) |
+
+## 4. Hypotheses and checks
+
+### 4.1 Symptom (final report from the user)
 
 During `brew upgrade` the running block shows **only one line** of the multi-row download frame.
 The remaining progress rows never appear while the command runs. Pressing **Ctrl+C** materializes
@@ -25,7 +80,7 @@ Screenshots: `tmp/brew-nex.png` (Nexus, one bar), `tmp/brew-ghostty.png` and `tm
 | Visible rows while running | 1 (the first bar line; its own counter does repaint) |
 | Rows after Ctrl+C | All rows, frozen (completion snapshot) |
 
-## 2. What brew actually emits
+### 4.2 What brew actually emits
 
 Homebrew 7's `Library/Homebrew/download_queue.rb` (local install) redraws the download block with:
 
@@ -39,7 +94,7 @@ Homebrew 7's `Library/Homebrew/download_queue.rb` (local install) redraws the do
 So the workload is a *multi-row in-place redraw above the cursor*, wrapped in synchronized output.
 A single `\r` line is only the degenerate case.
 
-## 3. Reproduction
+### 4.3 Reproduction
 
 The user-facing script is `tmp/nexus-progress-test.rb`:
 
@@ -66,9 +121,9 @@ harness run (`target/debug/nexus-terminal`) used **Alacritty** and passed. The d
 the Ghostty surface, which is what the packaged macOS build ships
 (`scripts/package-macos.sh:70`). This is why the first synthetic tests could not reproduce it.
 
-## 4. Verified root cause
+### 4.4 Verified root cause
 
-### 4.1 Mechanism
+#### 4.4.1 Mechanism
 
 `crates/nexus-session/src/ghostty_surface.rs` derives the live block extent from the engine's dirty
 rows:
@@ -106,7 +161,7 @@ Without `clean`, the first FULL report (render-state creation, first resize/clea
 Every later `dirty()` returns `Full` with `dirty_rows = 0`, so `update_extent` treats every ordinary
 write as a full redraw.
 
-### 4.2 Log evidence (before any change)
+#### 4.4.2 Log evidence (before any change)
 
 `tmp/visual-162-ghostdebug2/application.log` (20 s run, 255 sampled frames):
 
@@ -118,7 +173,7 @@ ghostty live block frame start=1 end=3 anchor=1 first_absolute=1 lines=3
 Screenshot `tmp/visual-162-ghostdebug2/shot.png`: the wrapped Ruby warning plus **one** bar line
 (`row1`), while `lines=3` only covered warning rows + the cursor bar row.
 
-### 4.3 Confirmation experiment (now the shipped fix)
+#### 4.4.3 Confirmation experiment (now the shipped fix)
 
 Added the missing FFI binding and called `ghostty_render_state_clean(self.render_state)` at the end
 of `GhosttyVt::dirty()` (after reading the rows; the state is not reused afterwards). Nothing else
@@ -131,23 +186,23 @@ nexus_ui::pane: running block live output live=true live_lines=8 ... cached_line
 ```
 
 Screenshot `tmp/visual-162-ghostdebug3/shot.png`: all six bars visible, counters advancing
-(`t=6.6s`, rows 1-6, 55-70%). The experiment became the final change (see §7); the release-shaped
+(`t=6.6s`, rows 1-6, 55-70%). The experiment became the final change (see §6.1); the release-shaped
 verification is `tmp/visual-162-fixed/shot.png` (six bars, `t=7.1s`).
 
-### 4.4 Why Ctrl+C makes the bars appear
+#### 4.4.4 Why Ctrl+C makes the bars appear
 
 Completion uses `frame_for_completed_block`, which snapshots `anchor.min..max` from the engine grid
 directly and does not depend on the live extent. So the whole block materializes once, frozen at the
 last drawn values — exactly what the user sees.
 
-### 4.5 Scope
+#### 4.4.5 Scope
 
 Any command that rewrites several rows in place above the cursor is affected: brew's download queue,
 multi-line `\r` meters, spinners with a status block. A single-line `\r` meter (the cursor row is the
 only row) still looked fine, which is why it was not caught earlier. Alacritty is unaffected: it uses
 `TermDamage` taken per advance, with no sticky render-state flags.
 
-### 4.6 Second layer: the installed build renders 4 of 6 rows
+#### 4.4.6 Second layer: the installed build renders 4 of 6 rows
 
 The packaged build **318** (GUI started 08:55 local, binary hash equals `dist`) was tested with
 `tmp/nexus-progress-test.rb full 45` and still showed **four** rows instead of six. The app log from
@@ -181,7 +236,7 @@ Two details are suspicious on their own:
   The probe still records it per mode to make sure nothing unusual happens with the control
   (`single`).
 
-### 4.7 Probe runs: the missing rows are probe artifacts, the staircase is raw mode
+#### 4.4.7 Probe runs: the missing rows are probe artifacts, the staircase is raw mode
 
 The user ran the six probe dialects on the installed build (screenshots `tmp/str-r-1.png` …
 `tmp/str-r-3.png`, 09:08 local). The saved block records in
@@ -232,7 +287,7 @@ What does remain true from the probe:
 - Therefore the probe screenshots cannot be used to count live rows; only a run with the summary
   below the block can.
 
-### 4.8 The real brew layer: a scrolling frame carries no usable damage
+#### 4.4.8 The real brew layer: a scrolling frame carries no usable damage
 
 The two interrupted `brew upgrade` blocks in `open-sessions.json` are the real-world evidence:
 
@@ -256,35 +311,15 @@ One metric needs a correction: the `output_lines=4` line in the 05:55Z log is th
 preview** length; the block record itself had `output_total_lines=8` (six progress rows plus the
 four traceback lines Ruby printed on Ctrl+C). It reports the preview, not the whole block.
 
-## 5. Pipeline map (context)
+### 4.5 Second-layer hypotheses
 
-```
-PTY reader → synchronized-output framer (150 ms watchdog) → terminal model (Alacritty/Ghostty)
-  → frame request → 60 fps gate → wakeup (capacity 1) → PaneView wakeup handler
-  → GPUI frame → PaneView::render → refresh_terminal_surface_frame_for_render
-  → active-block frame (Ghostty: active_block_frame_locked) → live_surface_output
-  → TimelineViewportPipeline → paint
-```
-
-| Hop | Code | Status |
-|---|---|---|
-| Parse / sync framing | `session.rs:42, 1517-1548` | fine: brew's 50 ms DEC 2026 frames each advance once |
-| Wakeup gate | `pane.rs:6727-6757` | `SynchronizedOutput` is urgent and always repaints; not the cause |
-| Live frame sample | `pane.rs:15953-16010` | samples the newest revision at paint; fine |
-| Live block attach | `pane.rs:16015` `live_surface_output` | verified `live=true`, `frame.block_id == block.id` |
-| **Ghostty extent** | `ghostty_surface.rs:625-660, 761-825` | **defect: FULL damage clamps extent to the cursor row** |
-| **Dirty consumption** | `nexus-vt-ghostty/src/lib.rs:1368-1396` | **defect: no `ghostty_render_state_clean` → sticky FULL** |
-| Alacritty | `terminal_surface.rs:995-1030` | unaffected (damage taken and reset per advance) |
-
-## 5.1 Second-layer hypotheses
-
-| # | Hypothesis | Signature the probe can produce |
-|---|---|---|
-| H9 | The block's last row is the bottom PTY row, so a frame's final `\n` scrolls the screen; on a scroll `update_extent` deliberately ignores damage rows and takes only the cursor, so `max_absolute_line` stops at the cursor and the rows below never enter the extent | `tall`/brew modes lose rows, `single` and a block with free rows below keep all; `scroll_events` > 0 during the run |
-| H10 | DEC 2026 is not recognized (`synchronized=0`), so a frame arrives as several advances and samples land mid-frame; partial frames keep re-clamping the extent | `sync` worse than `cpl`; DSR cursor row changes between samples within a frame |
-| H11 | Rows that scroll into history are filtered out of `dirty_rows()` (`viewport_y >= 0`), so after a scroll the extent loses the top rows even though the completion snapshot could still read them | missing rows are the **top** ones; `scrollback > 0`; DSR is correct |
-| H12 | `CSI N F` (CPL) vs `CSI N A` (CUU) land differently in libghostty-vt, moving the parked cursor one row off and changing which rows are rewritten | `cuu` keeps six rows while `cpl` loses rows (or vice versa) |
-| H13 | `output_lines=4` is the capture/preview record, not the live frame; the UI may be right and only the frozen record is truncated | visible rows during the run differ from the frozen block; labels show different counts |
+| # | Hypothesis about the cause | How to check | Result | Conclusion |
+|---|---|---|---|---|
+| H9 | The block's last row is the bottom PTY row, so a frame's final `\n` scrolls the screen; on a scroll `update_extent` deliberately ignores damage rows and takes only the cursor, so `max_absolute_line` stops at the cursor and the rows below never enter the extent | `tall`/brew modes lose rows, `single` and a block with free rows below keep all; `scroll_events` > 0 during the run | The saved brew blocks contain the fetch list but no progress rows; the cursor sits on the bottom row; the next pane sample shows scroll events | supported |
+| H10 | DEC 2026 is not recognized (`synchronized=0`), so a frame arrives as several advances and samples land mid-frame; partial frames keep re-clamping the extent | `sync` worse than `cpl`; DSR cursor row changes between samples within a frame | `cpr_after` is on the first bar row in every mode; `sync` and `cpl` behave the same | rejected |
+| H11 | Rows that scroll into history are filtered out of `dirty_rows()` (`viewport_y >= 0`), so after a scroll the extent loses the top rows even though the completion snapshot could still read them | missing rows are the **top** ones; `scrollback > 0`; DSR is correct | No top-row loss is visible; the missing rows are below the cursor | rejected as primary |
+| H12 | `CSI N F` (CPL) vs `CSI N A` (CUU) land differently in libghostty-vt, moving the parked cursor one row off and changing which rows are rewritten | `cuu` keeps six rows while `cpl` loses rows (or vice versa) | `cuu` and `cpl` are identical once the summary artifact is removed | rejected |
+| H13 | `output_lines=4` is the capture/preview record, not the live frame; the UI may be right and only the frozen record is truncated | visible rows during the run differ from the frozen block; labels show different counts | `output_lines` is the resident preview (4); the block total was 8 | partially true (metric only) |
 
 Verdicts after the probe and the source study:
 
@@ -297,10 +332,10 @@ Verdicts after the probe and the source study:
 - **H12 — ruled out.** `cuu` and `cpl` are identical once the summary artifact is removed.
 - **H13 — partially true for the metric only.** `output_lines` reports the resident preview (4),
   while the block total was 8; it does not explain the missing live rows.
-- **The `wrapped`/reflow hypothesis (added later) — ruled out.** See §4.7; the flags are correct
+- **The `wrapped`/reflow hypothesis (added later) — ruled out.** See §4.4.7; the flags are correct
   and match `GHOSTTY_ROW_DATA_WRAP` semantics.
 
-## 5.2 Probe script
+### 4.6 Probe script
 
 `tmp/nexus-render-probe.rb` (validated in a local PTY: raw mode, DSR replies, frame loop and the
 final summary all work) runs the same six-row block in six dialects and prints machine-readable
@@ -327,7 +362,7 @@ and leaves the six labelled rows (`row1`..`row6`) frozen in the completed block.
 After each run, the block lifecycle line and the pane sample in `nexus.log` add
 `output_lines=`, `terminal_wakeup_synchronized=`, `scroll_events=`, and the interaction mode.
 
-## 5.3 Second-layer fix plan (not implemented yet)
+### 4.7 Second-layer fix plan (not implemented yet)
 
 The precise gap is in `update_extent` (`crates/nexus-session/src/ghostty_surface.rs`): on a scroll
 the extent is allowed to grow only from the cursor, although a scroll proves that the write reached
@@ -365,51 +400,28 @@ Probe changes already made (diagnostic only, no product code):
 - `tmp/nexus-progress-test.rb` still prints `DONE` inside the block on exit; do not use its final
   rows as evidence for the extent. The probe above is the authoritative one.
 
-## 6. Hypotheses: what was ruled out
+### 4.8 Hypotheses: what was ruled out
 
-| # | Hypothesis | Verdict |
-|---|---|---|
-| H1 | `Output` wakeups dropped by the tail gate | Not the cause: brew sends `SynchronizedOutput`, which is always urgent. |
-| H2 | Running block not attached to the live surface | Falsified by the pane log: `live=true`, matching `block_id`. |
-| H3 | Empty `changed_rows` delta leaves a stale prepared row | Not the cause: Ghostty frames publish `changed_rows = None` (full replace), and the UI had 8 live lines in the experiment. |
-| H4 | Ghostty damage reporting miss for in-place writes | **Confirmed**, in a stronger form: damage is reported, but its consumption is wrong (sticky FULL), so it is ignored. |
-| H5 | Live frame too expensive at brew scale | Not the cause in this reproduction; the frame was 3 rows and painted at 20 Hz. Remains a separate scale question for 100+ bottles. |
-| H6 | Output store / capture stalls the model | No: frames advanced at the shell's 20 Hz cadence and revisions changed. |
-| H7 | Presentation/vsync stalls | No: the visible single row did repaint. |
-| H8 | Brew changes cadence per terminal | No: the same script shows the same bytes; Ghostty/Terminal render them. |
+| # | Hypothesis about the cause | How checked | Result | Conclusion |
+|---|---|---|---|---|
+| H1 | `Output` wakeups dropped by the tail gate | Code path + log | brew sends `SynchronizedOutput`, which is always urgent | not the cause |
+| H2 | Running block not attached to the live surface | Pane log | `live=true`, matching `block_id` | rejected |
+| H3 | Empty `changed_rows` delta leaves a stale prepared row | Ghostty frame log | `changed_rows = None` (full replace); the UI had 8 live lines | not the cause |
+| H4 | Ghostty damage reporting miss for in-place writes | Dirty report + frame extent | damage is reported, but its consumption is wrong (sticky FULL) | **confirmed** (in a stronger form) |
+| H5 | Live frame too expensive at brew scale | Frame size / cadence | 3 rows painted at 20 Hz | not the cause in this repro; scale question remains |
+| H6 | Output store / capture stalls the model | Model revision / cadence | frames advanced at 20 Hz and revisions changed | rejected |
+| H7 | Presentation/vsync stalls | Repaint observation | the visible single row did repaint | rejected |
+| H8 | Brew changes cadence per terminal | Same bytes on Ghostty/Terminal | identical script output | rejected |
 
-## 7. Fix implemented
+### 4.9 Previously open questions (answered)
 
-1. **Bind and call `ghostty_render_state_clean` — done.** `crates/nexus-vt-ghostty/src/lib.rs`
-   declares `fn ghostty_render_state_clean(state: GhosttyRenderState) -> GhosttyResult;` and
-   `GhosttyVt::dirty()` calls it after the dirty kind and rows have been copied, surfacing a
-   non-success as a surface error. The comment records the contract: the render state owns the
-   dirty flags and the global FULL state persists until the frame is acknowledged.
-2. **Regression tests — done.**
-   - `crates/nexus-vt-ghostty/tests/dirty_tracking.rs`:
-     `dirty_state_is_consumed_between_reads` (second read after one write must be `Clean`) and
-     `in_place_multi_row_rewrite_reports_every_row` (brew-shaped frame reports `Partial` plus all
-     six rewritten rows). CI runs this file in the `vt-ghostty` job on macOS, Linux and Windows.
-   - `crates/nexus-session/src/ghostty_surface.rs`
-     `running_frame_covers_every_row_of_an_in_place_redraw`: the active-block frame after a
-     three-row in-place rewrite contains all three rewritten rows. This one fails on the old code.
-3. **Telemetry guard — deliberately skipped.** The regression tests pin the contract; a counter
-   would add code without a consumer. The existing `dirty_full` log line was removed with the rest
-   of the temporary instrumentation, as requested.
-4. **Acceptance evidence — done** for the synthetic brew protocol on the Ghostty-enabled build
-   (`tmp/visual-162-fixed/`). The full workspace gate is recorded in the report.
-5. **Defensive fallback — not added.** With the API contract honored, FULL is rare and legitimate
-   (resize, reflow, clear) and the cursor-bounded extent is correct there.
+1. Reproduced on **317** release: yes, `tmp/brew-nex.png`.
+2. Engine/layout: `ghostty`, `persistent_composer`, `max_live_lines = 20000`.
+3. View position: bottom (only one bar rendered; the rest never reached the frame, so scrolling is irrelevant).
+4. The defect reproduces in a deterministic synthetic run; no display/vsync dependency.
+5. Screen recording is no longer needed for diagnosis; keep one for the before/after record.
 
-Risks / must not break:
-
-- Row-memo invalidation (`invalidate_damage`) now sees real partial rows; FULL still happens on
-  resize/reflow and clears context via `sync_context`.
-- Do not gate repaints by scroll position; keep `SynchronizedOutput` urgent.
-- Alternating screen, selection, search, Windows/Linux (ConPTY + same Ghostty build) unaffected.
-- No change to completion snapshots; bars must stay frozen after completion.
-
-## 8. Work plan (research iteration)
+## 5. Work plan
 
 - [x] Map the pipeline and the wakeup/render gates in code.
 - [x] Run the 20 Hz synthetic meter; record that the basic path is live (Alacritty).
@@ -436,24 +448,81 @@ Risks / must not break:
 - [ ] Implement the `update_extent` bottom-row rule, add the scrolling-frame session test, run
   `scripts/check.sh`, rebuild and re-test brew. Deferred until the user allows another build.
 
-## 9. Open questions (answered)
+## 6. Decisions, risks, must-not-break
 
-1. Reproduced on **317** release: yes, `tmp/brew-nex.png`.
-2. Engine/layout: `ghostty`, `persistent_composer`, `max_live_lines = 20000`.
-3. View position: bottom (only one bar rendered; the rest never reached the frame, so scrolling is irrelevant).
-4. The defect reproduces in a deterministic synthetic run; no display/vsync dependency.
-5. Screen recording is no longer needed for diagnosis; keep one for the before/after record.
+### 6.1 Decisions implemented
 
-## 10. Verification
+1. **Bind and call `ghostty_render_state_clean` — done.** `crates/nexus-vt-ghostty/src/lib.rs`
+   declares `fn ghostty_render_state_clean(state: GhosttyRenderState) -> GhosttyResult;` and
+   `GhosttyVt::dirty()` calls it after the dirty kind and rows have been copied, surfacing a
+   non-success as a surface error. The comment records the contract: the render state owns the
+   dirty flags and the global FULL state persists until the frame is acknowledged.
+2. **Regression tests — done.**
+   - `crates/nexus-vt-ghostty/tests/dirty_tracking.rs`:
+     `dirty_state_is_consumed_between_reads` (second read after one write must be `Clean`) and
+     `in_place_multi_row_rewrite_reports_every_row` (brew-shaped frame reports `Partial` plus all
+     six rewritten rows). CI runs this file in the `vt-ghostty` job on macOS, Linux and Windows.
+   - `crates/nexus-session/src/ghostty_surface.rs`
+     `running_frame_covers_every_row_of_an_in_place_redraw`: the active-block frame after a
+     three-row in-place rewrite contains all three rewritten rows. This one fails on the old code.
+3. **Telemetry guard — deliberately skipped.** The regression tests pin the contract; a counter
+   would add code without a consumer. The existing `dirty_full` log line was removed with the rest
+   of the temporary instrumentation, as requested.
+4. **Acceptance evidence — done** for the synthetic brew protocol on the Ghostty-enabled build
+   (`tmp/visual-162-fixed/`). The full workspace gate is recorded in the report.
+5. **Defensive fallback — not added.** With the API contract honored, FULL is rare and legitimate
+   (resize, reflow, clear) and the cursor-bounded extent is correct there.
 
-| Command | Result |
-|---|---|
-| `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features libghostty-vt` | passed: 2 new tests + the conformance corpus |
-| `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty running_frame_covers_every_row` | passed (fails on the pre-fix code) |
-| `python3 scripts/visual_test.py ... --command ".../nexus-progress-test.rb full 12"` on a Ghostty build | passed: six bars live in `tmp/visual-162-fixed/shot.png` |
-| `scripts/check.sh` | see the report (recorded there) |
+### 6.2 Risks / must not break
 
-## 11. References
+- Row-memo invalidation (`invalidate_damage`) now sees real partial rows; FULL still happens on
+  resize/reflow and clears context via `sync_context`.
+- Do not gate repaints by scroll position; keep `SynchronizedOutput` urgent.
+- Alternating screen, selection, search, Windows/Linux (ConPTY + same Ghostty build) unaffected.
+- No change to completion snapshots; bars must stay frozen after completion.
+
+## 7. Open questions
+
+- **Which extent rule closes the brew case?** Implement the `update_extent` bottom-row rule from
+  §4.7 and add the scrolling-frame session test; rebuild once and rerun the corrected probe (`sync`
+  with free rows and `tall` at the bottom) before claiming the defect closed. Cautious option: fire
+  the rule only when `!damage_full && scrolled_rows > 0`, never on a full reflow/clear.
+- **When can the real brew test run?** `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` on the next installed
+  build, keeping the pane performance sample; there is no automated substitute for the real queue.
+  Cautious option: run it on a disposable formula set, not the user's full upgrade queue.
+- **Do we need to explain `terminal_wakeup_synchronized=0`?** It stays 0 while DEC 2026 markers are
+  emitted; it is not needed for the fix. Cautious option: leave it as a metric and do not change the
+  framer unless a frame defect reproduces.
+
+## 8. Verification log
+
+### 8.1 Executed checks
+
+| Date and time | Command | Result | Notes |
+|---|---|---|---|
+| 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features libghostty-vt` | passed | 2 new tests + the conformance corpus |
+| 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty running_frame_covers_every_row` | passed | fails on the pre-fix code |
+| 2026-12-10 | `python3 scripts/visual_test.py ... --command ".../nexus-progress-test.rb full 12"` on a Ghostty build | passed | six bars live in `tmp/visual-162-fixed/shot.png` |
+| 2026-12-10 | `scripts/check.sh` | passed | recorded in the report |
+
+## 9. Step log
+
+- 2026-12-10 — Reproduced the one-row brew block on the Ghostty build; traced it to the missing
+  `ghostty_render_state_clean`; added the binding, the two wrapper tests and the session test;
+  `scripts/check.sh` green; packaged build 318 and installed it. Commit `322b9d2`.
+- 2026-12-10 — Installed build 318 still showed four of six rows. Recorded the log facts and the
+  six-dialect probe; commit `b21aaac`.
+- 2026-12-10 — Re-read the probe screenshots against `open-sessions.json` and the official
+  libghostty-vt 1.0.2 sources: the missing rows are the old probe's summary clamp and the `tall`
+  staircase is its raw-mode output; the real second layer is the scrolling-frame extent. Commit
+  `3e2bcda`.
+- 2026-12-10 — Restructured this worklog to the nine mandatory iteration sections (Task, Initial
+  repository state, Code map, Hypotheses and checks, Work plan, Decisions, Open questions,
+  Verification log, Step log); content preserved, internal references renumbered.
+- Next: implement the `update_extent` bottom-row rule from §4.7, add the scrolling-frame session
+  test, run `scripts/check.sh`, rebuild once, rerun the corrected probe and a real `brew upgrade`.
+
+### 9.1 References
 
 - `crates/nexus-session/src/ghostty_surface.rs:625-660` (`active_block_frame_locked`), `:761-825`
   (`update_extent`), `:855-960` (`snapshot_range`), `:1368-1396` (dirty in wrapper).
