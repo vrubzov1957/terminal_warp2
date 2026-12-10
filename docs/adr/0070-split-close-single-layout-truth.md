@@ -49,6 +49,11 @@ same visible result. It remains an option if the frozen-content clip becomes the
 > **Follow-up (ADR-0071):** once the timeline list became always live, the separate
 > `layout_animating` row-snap flag had no reader and was removed. `defer_pty_resize` remains the
 > only pane animation flag; the close still clears it while split-open and maximize-restore set it.
+>
+> **Follow-up (ADR-0073):** a live recording showed that clearing `defer_pty_resize` still made a
+> close follow the animating rectangle. Horizontal split/close now publish one tree-derived target
+> width and reflow the PTY once at the start; only the vertical close keeps the live debounced row
+> path.
 
 ## Consequences
 

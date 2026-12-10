@@ -31,6 +31,9 @@ use tracing::{debug, info, warn};
 /// with an actionable message instead of hanging a CLI or a GUI task forever.
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const TUNNEL_POLL: Duration = Duration::from_millis(40);
+/// One background helper pass starts no new host after this budget, so several slow or
+/// unreachable hosts cannot keep one cycle running for minutes. Each ssh command has its own cap.
+const HELPER_UPDATE_CYCLE_BUDGET: Duration = Duration::from_secs(60);
 
 static SSH_CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -659,7 +662,13 @@ fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
+        .arg("RequestTTY=no")
+        .arg("-o")
         .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
         .arg(&ssh.destination)
         .arg(
             "if [ -x \"$HOME/.local/bin/nexus-daemon\" ]; then exec \
@@ -1104,7 +1113,13 @@ fn upload_remote_helper(ssh: &SshEndpoint, helper: &Path) -> Result<(), RemoteEr
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
+        .arg("RequestTTY=no")
+        .arg("-o")
         .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
         .arg(&ssh.destination)
         .arg(script);
     let output = capture_command(&mut command, Stdio::from(file), Duration::from_secs(120))
@@ -1159,11 +1174,20 @@ fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Vec<u8>, RemoteError> {
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
+        .arg("RequestTTY=no")
+        .arg("-o")
         .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=5")
+        .arg("-o")
+        .arg("ServerAliveCountMax=2")
         .arg(&ssh.destination)
         .arg(script);
+    // A background helper check must not sit on a half-open ssh session for a minute. The
+    // per-command cap and server-alive probes bound the worst case; the updater also enforces a
+    // per-cycle start budget so several slow hosts cannot extend one pass indefinitely.
     let output =
-        capture_command(&mut command, Stdio::null(), Duration::from_secs(60)).map_err(|error| {
+        capture_command(&mut command, Stdio::null(), Duration::from_secs(20)).map_err(|error| {
             RemoteError::Ssh {
                 target: ssh.destination.clone(),
                 detail: error.to_string(),
@@ -1196,26 +1220,48 @@ pub fn spawn_remote_helper_updater() {
             loop {
                 match RemoteHostStore::open_default().and_then(|store| store.load()) {
                     Ok(hosts) => {
+                        let cycle_started = Instant::now();
                         for host in hosts {
+                            if cycle_started.elapsed() >= HELPER_UPDATE_CYCLE_BUDGET {
+                                debug!(
+                                    "remote helper update cycle budget reached; remaining hosts deferred"
+                                );
+                                break;
+                            }
                             let Some(endpoint) = host.endpoint() else {
                                 continue;
                             };
-                            match update_remote_helper(endpoint, HelperUpdatePolicy::IdleOnly) {
+                            let started = Instant::now();
+                            let outcome =
+                                update_remote_helper(endpoint, HelperUpdatePolicy::IdleOnly);
+                            let duration_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            match outcome {
                                 Ok(update) if update.updated => info!(
                                     host = %host.label,
                                     endpoint = %endpoint,
+                                    duration_ms,
                                     protocol = ?update.protocol,
                                     "updated the remote Nexus helper"
                                 ),
                                 Ok(update) if update.deferred => debug!(
                                     host = %host.label,
+                                    endpoint = %endpoint,
+                                    duration_ms,
                                     detail = %update.detail,
                                     "remote helper update deferred"
                                 ),
-                                Ok(_) => {}
+                                Ok(update) => debug!(
+                                    host = %host.label,
+                                    endpoint = %endpoint,
+                                    duration_ms,
+                                    up_to_date = update.up_to_date,
+                                    "remote helper check finished"
+                                ),
                                 Err(error) => warn!(
                                     host = %host.label,
                                     endpoint = %endpoint,
+                                    duration_ms,
                                     %error,
                                     "remote helper update failed; the existing helper is untouched"
                                 ),

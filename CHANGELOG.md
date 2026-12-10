@@ -1,16 +1,42 @@
 # Iteration 163 — one continuous split-close animation and honest tab ellipsis
 
+- **A horizontal split or close reflows the terminal exactly once, at the start.** The split tree
+  already knows the final flexes, so the settled content width of every leaf is computed before the
+  first spring frame (children area minus the 17 px dividers, flex ratio, 2 px card border) and
+  published to the panes. While the motion runs, that target is the only PTY geometry: no 40 ms
+  debounce and no per-frame resize of the animating rectangle. The divider slides and the new card
+  fades over already-final text; `set_layout_animating(false)` no longer produces a settle resize.
+  A post-removal clone supplies survivor widths for a horizontal close; a vertical close keeps the
+  live, debounced row path so the composer moves monotonically. This removes the observed
+  `128 → 85 → 69 → 59` column storm and its full-history reflows.
+- **The UI thread never waits for the daemon layout mirror.** `layout_sync_tick` used blocking
+  `GetLayout` / `MutateLayoutBatch` calls with 5 s timeouts on the GPUI thread. Both now run on the
+  background executor; while a reply is in flight the tick only keeps the fast cadence and leaves
+  revision events queued, and the result is applied through `update_in`. A busy daemon can no
+  longer freeze input or paint.
+- **A slow shell spawn no longer blocks every later daemon request on that connection.** The
+  per-client read loop handled `CreateOrAttachPane` inline (2.2 s with a real Powerlevel10k
+  profile) and polled `WaitPane` in the same thread. Both are queued to an 8-thread worker pool;
+  `WaitPane` waits on a pane exit condvar instead of a 50 ms poll, and pane spawns are serialized
+  per key so two windows cannot leak a duplicate shell. Resize, input and close stay responsive
+  while a shell starts.
+- **Remote helper checks are bounded and UI stalls are recorded.** Every helper ssh command now uses
+  `BatchMode`, `RequestTTY=no`, server-alive probes and a 20 s cap; one updater pass starts no new
+  host after 60 s and logs `duration_ms` per host. A background frame watchdog logs `ui_stall` after
+  750 ms without paint, above the idle cursor-blink cadence. A later incident showed the perceived
+  freeze was system window recording (`screencapture`/ScreenCaptureKit), while the app kept painting
+  and its sessions stayed intact.
 - **Closing a split no longer ends with a second layout step.** During the close the animated
   frame collapsed both dividers around the closing child, but the post-removal tree still needs
   one 17 px gap between the two survivors. The settle frame therefore inserted that divider in
   one step. `closing_divider_factor` now knows the child count and keeps the divider that becomes
   the survivors' gap (interior close), collapsing only the one that actually disappears; the
   last animated frame and the next tree are identical.
-- **Survivors reflow during the close, not after it.** The pane now separates "suppress row
-  snapping / follow the live height" from "defer the PTY resize". A close keeps the first and
-  clears the second, so the existing 40 ms debounce applies the vertical row change while the
-  card moves; the closing card itself still freezes its content. Split-open and maximize-restore
-  keep deferring the PTY, so their behaviour is unchanged.
+- **Survivors reflow with the close, not after it.** The pane separates "suppress row snapping /
+  follow the live height" from "defer the PTY resize". A vertical close keeps the first and clears
+  the second, so the existing 40 ms debounce applies the row change while the card moves; a
+  horizontal close uses the published target width instead. The closing card itself still freezes
+  its content.
 - **Tab titles are ellipsized with a real measurement.** The old fixed 0.62 em estimate produced
   a string wider than the pill, and the centered overflow clipped the first character and the
   trailing `…`. The label is now shaped through the platform text system and cached per tab by

@@ -23,7 +23,7 @@ use nexus_session::{
     PaneSurface, SessionEvent, SessionHandle, SessionIo, SessionManager, ShellProfile,
     TerminalGridStats, TerminalSurfaceFrame, TerminalSurfaceHandle,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -77,6 +77,10 @@ struct PaneHost {
     /// Last child exit code, retained after `alive` turns false so `nexus wait` can report it even
     /// when it starts after the command already finished.
     last_exit: RwLock<Option<i32>>,
+    /// Exit notification pair: `exit_signal` is notified whenever `alive`/`last_exit` change, so
+    /// `WaitPane` does not poll the pane every 50 ms while holding a worker thread.
+    exit_lock: Mutex<()>,
+    exit_signal: Condvar,
     attached: Mutex<HashSet<u64>>,
     owner: Mutex<Option<u64>>,
 }
@@ -217,6 +221,16 @@ impl std::fmt::Debug for ClientConn {
     }
 }
 
+/// A request that may block for seconds (PTY spawn, pane-exit wait) and therefore runs off the
+/// per-client read thread. Responses carry the request id, so replies may arrive out of order.
+type SlowRequest = (Arc<DaemonState>, Arc<ClientConn>, u64, Request);
+
+/// Requests that can block on shell bootstrap or a long pane wait run on this small pool.
+const SLOW_REQUEST_WORKERS: usize = 8;
+/// Waiting work is queued instead of blocking the read loop; a full queue answers "busy" rather
+/// than stalling every later request on the same connection.
+const SLOW_REQUEST_QUEUE: usize = 128;
+
 struct DaemonState {
     paths: DaemonPaths,
     started_unix_ms: i64,
@@ -228,6 +242,10 @@ struct DaemonState {
     next_client: AtomicU64,
     shutdown: Arc<AtomicBool>,
     layout: Arc<Mutex<layout::LayoutService>>,
+    /// Queue for blocking requests; consumed by the fixed worker pool started with the daemon.
+    slow_requests: Sender<SlowRequest>,
+    /// Serializes `CreateOrAttachPane` so two clients cannot spawn the same pane key concurrently.
+    pane_spawn_lock: Mutex<()>,
 }
 
 impl DaemonState {
@@ -602,6 +620,7 @@ fn run(
     }
 
     let started_unix_ms = now_unix_ms();
+    let (slow_tx, slow_rx) = flume::bounded::<SlowRequest>(SLOW_REQUEST_QUEUE);
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
         started_unix_ms,
@@ -613,7 +632,30 @@ fn run(
         next_client: AtomicU64::new(1),
         shutdown,
         layout: layout::LayoutService::open(&paths.directory),
+        slow_requests: slow_tx,
+        pane_spawn_lock: Mutex::new(()),
     });
+    for index in 0..SLOW_REQUEST_WORKERS {
+        let jobs = slow_rx.clone();
+        let shutdown = Arc::clone(&state.shutdown);
+        std::thread::Builder::new()
+            .name(format!("nexus-daemon-worker-{index}"))
+            .spawn(move || {
+                loop {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let job = match jobs.recv_timeout(Duration::from_secs(1)) {
+                        Ok(job) => job,
+                        Err(flume::RecvTimeoutError::Timeout) => continue,
+                        Err(flume::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let (state, client, id, request) = job;
+                    let response = handle_request(&state, &client, request);
+                    let _ = client.tx.send(ServerMessage::Response { id, response });
+                }
+            })?;
+    }
     paths.write_record(&DaemonRecord {
         pid: std::process::id(),
         endpoint: paths.endpoint.clone(),
@@ -897,8 +939,28 @@ fn dispatch_client_message(
 ) -> bool {
     match message {
         ClientMessage::Request { id, request } => {
-            let response = handle_request(state, client, request);
-            let _ = client.tx.send(ServerMessage::Response { id, response });
+            // A shell bootstrap can take seconds under a real profile, and `WaitPane` can block
+            // until the child exits. Handling either inline in this loop delayed every later
+            // resize/close/layout request on the same socket (head-of-line blocking). Queue them
+            // on the worker pool instead; the id keeps the reply matched.
+            if matches!(
+                request,
+                Request::CreateOrAttachPane { .. } | Request::WaitPane { .. }
+            ) {
+                let job = (Arc::clone(state), Arc::clone(client), id, request);
+                if let Err(error) = state.slow_requests.try_send(job) {
+                    let _ = client.tx.send(ServerMessage::Response {
+                        id,
+                        response: Response::Error {
+                            code: ErrorCode::Io,
+                            message: format!("daemon request queue is full: {error}"),
+                        },
+                    });
+                }
+            } else {
+                let response = handle_request(state, client, request);
+                let _ = client.tx.send(ServerMessage::Response { id, response });
+            }
         }
         ClientMessage::Control { .. } => {
             // Control is only valid as the first message; `handle_client` consumes it before
@@ -1086,7 +1148,20 @@ fn handle_request(
                         alive: true,
                     };
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                // The broadcaster notifies `exit_signal` under the same lock whenever the exit
+                // state changes. Re-check under the lock before sleeping so an exit between the
+                // checks above and this wait cannot be lost. The one-second cap also notices a
+                // pane removed from the map without a notification.
+                let mut exit = pane.exit_lock.lock();
+                if !pane.alive.load(Ordering::Acquire) || pane.last_exit.read().is_some() {
+                    continue;
+                }
+                let wait = deadline.map_or(Duration::from_secs(1), |deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(1))
+                });
+                let _ = pane.exit_signal.wait_for(&mut exit, wait);
             }
         }
         Request::ClosePane { pane_key } => {
@@ -1133,6 +1208,9 @@ fn create_or_attach(
     theme_key: String,
     meta: PaneMeta,
 ) -> Response {
+    // Multiple windows may ask for the same pane key at once. Serialize the check-and-spawn so a
+    // second request attaches to the first pane instead of spawning and leaking a second shell.
+    let _spawn_guard = state.pane_spawn_lock.lock();
     // The read guard must be dropped before `remove_pane` takes the write lock. Keeping
     // `state.panes.read()` in the `if let` scrutinee would hold it for the whole block and
     // self-deadlock a reattach to a pane whose command already exited.
@@ -1402,6 +1480,8 @@ fn spawn_pane(
         restored_snapshot: RwLock::new(restored),
         alive: AtomicBool::new(true),
         last_exit: RwLock::new(None),
+        exit_lock: Mutex::new(()),
+        exit_signal: Condvar::new(),
         attached: Mutex::new(HashSet::new()),
         owner: Mutex::new(None),
     });
@@ -1482,14 +1562,20 @@ fn spawn_event_broadcaster(
             while let Ok(event) = events.recv() {
                 let exit_code = match &event {
                     SessionEvent::ChildExited(code) => {
+                        let exit = pane.exit_lock.lock();
                         pane.alive.store(false, Ordering::Release);
                         *pane.last_exit.write() = *code;
+                        pane.exit_signal.notify_all();
+                        drop(exit);
                         *code
                     }
                     SessionEvent::ReaderClosed
                     | SessionEvent::Fatal(_)
                     | SessionEvent::PaneCrashed(_) => {
+                        let exit = pane.exit_lock.lock();
                         pane.alive.store(false, Ordering::Release);
+                        pane.exit_signal.notify_all();
+                        drop(exit);
                         None
                     }
                     SessionEvent::Warning(_) => None,

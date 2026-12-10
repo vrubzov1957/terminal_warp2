@@ -950,6 +950,85 @@ fn closing_divider_factor(
     if collapsing { remaining } else { 1.0 }
 }
 
+/// Card border on each side of a pane: the pane view starts inside the 1 px border.
+const PANE_CARD_BORDER_SPAN: f32 = 2.0;
+
+/// Settled content width for every leaf under the model's final flexes.
+///
+/// The split tree is the layout truth: the renderer allocates the children area after subtracting
+/// the fixed divider spans and gives each child `flex / total` of it. A split is always an equal
+/// share, so this is known before the first spring frame. Publishing it to the panes lets the PTY
+/// reflow exactly once at the start of the animation; the moving card only clips that final wrap.
+/// This is the Rex `1-step target reflow + fade` contract and removes the late resize stream that
+/// followed the animating pixel bounds (`128 → 85 → 69 → 59`).
+fn target_leaf_content_widths(root: &SplitNode, body_width: Pixels) -> HashMap<PaneId, Pixels> {
+    let mut widths = HashMap::new();
+    if f32::from(body_width).is_finite() && body_width > px(1.0) {
+        collect_target_leaf_widths(root, body_width, &mut widths);
+    }
+    widths
+}
+
+/// Width of every child of a horizontal axis, before the per-card border.
+///
+/// Mirrors the renderer exactly: fixed divider spans are removed first, then the remaining area is
+/// divided by the normalized flexes. Keeping this separate from the tree walk makes the arithmetic
+/// directly testable.
+fn split_axis_child_widths(count: usize, flexes: &[f32], width: Pixels) -> Vec<Pixels> {
+    #[allow(clippy::cast_precision_loss)]
+    let divider_count = count.saturating_sub(1) as f32;
+    let children_width = (width - px(SPLIT_DIVIDER_SPAN * divider_count)).max(px(1.0));
+    let total = flexes
+        .iter()
+        .copied()
+        .filter(|flex| flex.is_finite() && *flex > 0.0)
+        .sum::<f32>();
+    let total = if total > 0.0 { total } else { 1.0 };
+    (0..count)
+        .map(|index| {
+            let weight = flexes
+                .get(index)
+                .copied()
+                .filter(|flex| flex.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+            px(f32::from(children_width) * weight / total)
+        })
+        .collect()
+}
+
+fn collect_target_leaf_widths(
+    node: &SplitNode,
+    width: Pixels,
+    widths: &mut HashMap<PaneId, Pixels>,
+) {
+    match node {
+        SplitNode::Leaf { pane_id, .. } => {
+            widths.insert(*pane_id, (width - px(PANE_CARD_BORDER_SPAN)).max(px(1.0)));
+        }
+        SplitNode::Axis {
+            axis,
+            children,
+            flexes,
+            ..
+        } => {
+            if axis.is_horizontal() {
+                let child_widths = split_axis_child_widths(children.len(), flexes, width);
+                for (child, child_width) in children.iter().zip(child_widths) {
+                    // A zero slot belongs to a closing pane and has no content target.
+                    if child_width > px(1.0) {
+                        collect_target_leaf_widths(child, child_width, widths);
+                    }
+                }
+            } else {
+                for child in children {
+                    collect_target_leaf_widths(child, width, widths);
+                }
+            }
+        }
+    }
+}
+
 fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
     match node {
         SplitNode::Leaf { pane_id: id, .. } => *id == pane_id,
@@ -1368,6 +1447,14 @@ pub struct WorkspaceView {
     layout_base: Option<WorkspaceLayout>,
     layout_revision: u64,
     layout_sync_enabled: bool,
+    /// A layout mirror RPC is running on a background executor.
+    ///
+    /// The GPUI thread must never wait for the daemon here: a slow daemon request would freeze
+    /// input and paint for its full timeout. While this is true, ticks only observe local changes
+    /// and keep the fast cadence; the reply is applied through `update_in`.
+    layout_sync_in_flight: bool,
+    /// Handle of the background mirror task. One at a time; replaced when the previous reply lands.
+    layout_sync_task: Option<Task<()>>,
     /// Session/tab membership signature. Kept separate from the persistence signature so ordinary
     /// output generations do not republish pane metadata to the daemon.
     last_session_meta_signature: u64,
@@ -2647,6 +2734,8 @@ impl WorkspaceView {
             layout_base: layout_result.as_ref().map(|result| result.layout.clone()),
             layout_revision: layout_result.as_ref().map_or(0, |result| result.revision),
             layout_sync_enabled: layout_result.is_some() && !launch.ephemeral,
+            layout_sync_in_flight: false,
+            layout_sync_task: None,
             last_session_meta_signature: 0,
             last_draft_signature: 0,
             last_draft_save_at: None,
@@ -3370,8 +3459,12 @@ impl WorkspaceView {
     /// observed revision as a guard. A CLI change arrives as `LayoutChanged`; when this window has
     /// no unsynced local change it is adopted, so both clients converge without duplicate panes.
     ///
-    /// Returns `true` when the pass did work, so the topology clock can poll at its fast cadence
-    /// until the mirror is quiet again.
+    /// Returns `true` when the mirror still has work (a request is in flight or a change is
+    /// pending), so the topology clock can poll at its fast cadence until the mirror is quiet.
+    ///
+    /// Every daemon call is issued on a background executor and applied through `update_in`.
+    /// A slow or head-of-line-blocked daemon therefore cannot stall input or paint: the UI thread
+    /// only reads the last revision and diffs the local graph.
     fn layout_sync_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.layout_sync_enabled {
             return false;
@@ -3379,6 +3472,11 @@ impl WorkspaceView {
         let Some(client) = self.services.daemon_client() else {
             return false;
         };
+        // Leave queued revision events in the channel while a reply is in flight; the next tick
+        // drains them against the freshly applied base, so an external change is never lost.
+        if self.layout_sync_in_flight {
+            return true;
+        }
 
         let mut latest_event: Option<u64> = None;
         if let Some(receiver) = &self.layout_events {
@@ -3388,7 +3486,7 @@ impl WorkspaceView {
         }
 
         let Some(base) = self.layout_base.clone() else {
-            return self.fetch_and_adopt_layout(window, cx);
+            return self.begin_layout_fetch(client, window, cx);
         };
         let current = self.workspace_layout_snapshot(cx);
         let commands = diff_layouts(&base, &current);
@@ -3396,7 +3494,7 @@ impl WorkspaceView {
 
         if commands.is_empty() {
             if external {
-                return self.fetch_and_adopt_layout(window, cx);
+                return self.begin_layout_fetch(client, window, cx);
             }
             return false;
         }
@@ -3405,54 +3503,115 @@ impl WorkspaceView {
             // A CLI or another window changed the layout before this local change reached the
             // daemon. The daemon stays authoritative: adopt its revision and discard the local
             // topology change rather than issuing commands against a base that no longer exists.
-            let adopted = self.fetch_and_adopt_layout(window, cx);
-            if adopted {
-                self.settings_notice = Some(
-                    "The layout was changed elsewhere; this window adopted the daemon layout."
-                        .to_owned(),
-                );
-            }
-            return adopted;
+            self.settings_notice = Some(
+                "The layout was changed elsewhere; this window adopted the daemon layout."
+                    .to_owned(),
+            );
+            return self.begin_layout_fetch(client, window, cx);
         }
 
-        let key = layout_batch_key(base.revision, &commands);
-        match client.mutate_layout_batch(Some(base.revision), Some(&key), commands) {
+        self.begin_layout_mutation(client, base.revision, commands, window, cx)
+    }
+
+    /// Send one guarded layout batch from a background executor.
+    fn begin_layout_mutation(
+        &mut self,
+        client: nexus_client::DaemonClient,
+        base_revision: u64,
+        commands: Vec<LayoutCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = layout_batch_key(base_revision, &commands);
+        self.layout_sync_in_flight = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.mutate_layout_batch(Some(base_revision), Some(&key), commands)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_layout_mutation(result, window, cx);
+            });
+        });
+        self.layout_sync_task = Some(task);
+        true
+    }
+
+    fn finish_layout_mutation(
+        &mut self,
+        result: Result<LayoutResult, nexus_client::DaemonError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout_sync_in_flight = false;
+        match result {
             Ok(result) => {
                 self.layout_revision = result.revision;
                 self.layout_base = Some(result.layout);
-                true
             }
             Err(nexus_client::DaemonError::Remote {
                 code: nexus_ipc::ErrorCode::Conflict,
                 ..
             }) => {
                 // Another writer landed between our read and write. Re-read and let the next
-                // tick diff against the authoritative layout.
+                // tick diff against the authoritative layout; the fetch is background work too.
                 tracing::warn!("layout mirror conflicted; re-reading the daemon layout");
-                self.fetch_and_adopt_layout(window, cx)
+                if let Some(client) = self.services.daemon_client() {
+                    self.begin_layout_fetch(client, window, cx);
+                }
             }
             Err(error) => {
                 // A rejected command is a mirror bug, not a race. Re-read once so the next diff
                 // starts from reality, then drop back to the idle cadence instead of retrying the
                 // same invalid batch at the fast poll rate.
                 tracing::warn!(%error, "layout mirror rejected; re-reading the daemon layout");
-                let _ = self.fetch_and_adopt_layout(window, cx);
-                false
+                if let Some(client) = self.services.daemon_client() {
+                    self.begin_layout_fetch(client, window, cx);
+                }
             }
         }
+        cx.notify();
     }
 
-    fn fetch_and_adopt_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(client) = self.services.daemon_client() else {
-            return false;
-        };
-        match client.layout() {
-            Ok(result) => self.adopt_daemon_layout(result, window, cx),
+    /// Read and adopt the daemon layout on a background executor.
+    fn begin_layout_fetch(
+        &mut self,
+        client: nexus_client::DaemonClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.layout_sync_in_flight = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.layout() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_layout_fetch(result, window, cx);
+            });
+        });
+        self.layout_sync_task = Some(task);
+        true
+    }
+
+    fn finish_layout_fetch(
+        &mut self,
+        result: Result<LayoutResult, nexus_client::DaemonError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout_sync_in_flight = false;
+        match result {
+            Ok(result) => {
+                self.adopt_daemon_layout(result, window, cx);
+            }
             Err(error) => {
                 tracing::warn!(%error, "daemon layout could not be re-read");
-                false
             }
         }
+        cx.notify();
     }
 
     /// Replace the rendering graph with a daemon layout while reusing every pane entity whose
@@ -8645,6 +8804,11 @@ impl WorkspaceView {
         }
         self.sync_tab_activity(cx);
         if tab_index == self.active_tab {
+            // The split tree already knows the settled width of every leaf. Publish those widths
+            // before the first animated frame so each PTY reflows exactly once; the spring then
+            // only moves/clips the card. A vertical split leaves the widths unchanged, so this is
+            // a no-op there and rows keep their existing deferred path.
+            self.publish_split_target_widths(tab_index, cx);
             self.begin_pane_layout_animation(window, cx, true);
             self.focus_active(window, cx);
         }
@@ -9029,6 +9193,56 @@ impl WorkspaceView {
         }
     }
 
+    /// Publish the settled content widths of the current tree to its panes.
+    ///
+    /// Used for split-open and maximize-restore, where the tree already represents the final
+    /// geometry. Pane close cannot use this directly: its tree still contains the closing zero
+    /// slot, so it computes the widths from a post-removal clone instead.
+    fn publish_split_target_widths(&mut self, tab_index: usize, cx: &mut Context<Self>) {
+        let Some(bounds) = self.tab_group_bounds.get() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return;
+        };
+        // A floating card is rendered outside the tiled slots, so the target math would reserve
+        // width for a leaf that is not in the flex row. Split docks first, but keep the guard so a
+        // future caller cannot publish a wrong width.
+        if tab.floating.is_some() {
+            return;
+        }
+        let root = tab.group.root().clone();
+        let widths = target_leaf_content_widths(&root, bounds.size.width);
+        self.apply_layout_target_widths(tab_index, &widths, None, cx);
+    }
+
+    /// Publish the settled content widths for a split/close animation.
+    ///
+    /// `widths` is computed from the final tree before the first spring frame. The closing pane
+    /// keeps its frozen content and gets no target; every survivor receives its post-motion width
+    /// so it reflows exactly once at the start of the motion. An empty map clears stale targets.
+    fn apply_layout_target_widths(
+        &mut self,
+        tab_index: usize,
+        widths: &HashMap<PaneId, Pixels>,
+        closing: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return;
+        };
+        for (pane_id, pane) in tab.panes() {
+            let target = if closing == Some(pane_id) {
+                None
+            } else {
+                widths.get(&pane_id).copied()
+            };
+            pane.update(cx, |pane, cx| {
+                pane.set_layout_target_content_width(target, cx);
+            });
+        }
+    }
+
     fn begin_pane_layout_animation(
         &mut self,
         window: &mut Window,
@@ -9140,6 +9354,21 @@ impl WorkspaceView {
             spring.set_target(target, false);
             self.split_motion.insert((outcome.split_id, index), spring);
         }
+        // A horizontal close changes every survivor's settled width. The tree still contains the
+        // closing zero slot, so compute the target from a post-removal clone: survivors reflow
+        // once at t=0 and their cards expand into already-final text. The closing pane keeps its
+        // frozen content and gets no target.
+        let horizontal = outcome.axis.is_horizontal();
+        let target_widths = if horizontal && tab.floating.is_none() {
+            let body_width = self.tab_group_bounds.get().map(|bounds| bounds.size.width);
+            let mut settled = tab.group.clone();
+            settled.remove(pane_id);
+            body_width.map_or_else(HashMap::new, |width| {
+                target_leaf_content_widths(settled.root(), width)
+            })
+        } else {
+            HashMap::new()
+        };
         tab.maximized = None;
         // Keep the session alive until the card has faded. Terminating it now clears the terminal,
         // which makes the shrinking card look like an empty gray strip on the right edge.
@@ -9156,9 +9385,13 @@ impl WorkspaceView {
         });
         self.sync_tab_activity(cx);
         self.focus_active(window, cx);
-        // Survivors reflow live with the close spring; the closing card keeps its frozen content
-        // size, so its own PTY stays deferred even if the frozen bounds were unavailable.
-        self.begin_pane_layout_animation(window, cx, false);
+        if horizontal {
+            self.apply_layout_target_widths(self.active_tab, &target_widths, Some(pane_id), cx);
+        }
+        // Horizontal close defers PTY geometry to the published target: the survivor wraps once
+        // while its card grows. A vertical close leaves the columns unchanged and keeps the live,
+        // debounced row reflow, so the composer moves monotonically instead of pinning at settle.
+        self.begin_pane_layout_animation(window, cx, horizontal);
         if let Some(pane) = &pane {
             pane.update(cx, |pane, cx| pane.set_layout_animating(true, true, cx));
         }
@@ -9257,6 +9490,7 @@ impl WorkspaceView {
         };
         tab.maximized = if restoring { None } else { Some(focused) };
         if restoring {
+            self.publish_split_target_widths(self.active_tab, cx);
             self.begin_pane_layout_animation(window, cx, true);
         }
         cx.notify();
@@ -20386,6 +20620,7 @@ fn split_grow_factors(weights: &[f32]) -> Vec<f32> {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::heartbeat::note_ui_frame();
         if let Some((action, frame_ms)) = crate::actions::take_visual_action_probe() {
             tracing::info!(
                 target: "nexus_ui::latency",
@@ -23541,9 +23776,9 @@ mod tests {
         hosts_grid_columns, human_bytes, inferred_ssh_host_platform, layout_batch_key,
         pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout,
         px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, side_panel_visible_for_terminal_surface, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
-        tail_tab_title, vertical_tab_drop_index,
+        settings_section_matches, side_panel_visible_for_terminal_surface, split_axis_child_widths,
+        split_grow_factors, ssh_host_matches_query, ssh_host_platform_from_remote,
+        ssh_presence_status, tab_slot_width, tail_tab_title, vertical_tab_drop_index,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -23692,6 +23927,48 @@ mod tests {
                 }]
             )
         );
+    }
+
+    #[test]
+    fn split_axis_child_widths_match_the_renderer_flex_contract() {
+        // Binary equal split of a 500 px body with one 17 px divider.
+        let body = px(500.0);
+        let widths = split_axis_child_widths(2, &[1.0, 1.0], body);
+        assert_eq!(widths.len(), 2);
+        assert!((f32::from(widths[0]) - 241.5).abs() < 1e-4);
+        assert!((f32::from(widths[1]) - 241.5).abs() < 1e-4);
+
+        // Three children remove two dividers before the equal share.
+        let widths = split_axis_child_widths(3, &[1.0 / 3.0; 3], body);
+        let expected = (500.0 - 2.0 * 17.0) / 3.0;
+        for width in widths {
+            assert!((f32::from(width) - expected).abs() < 1e-4);
+        }
+
+        // Nested horizontal axes: the inner axis divides the already-divided child width.
+        let outer = split_axis_child_widths(2, &[0.5, 0.5], body);
+        let inner = split_axis_child_widths(2, &[0.5, 0.5], outer[1]);
+        let expected = (f32::from(outer[1]) - 17.0) / 2.0;
+        for width in inner {
+            assert!((f32::from(width) - expected).abs() < 1e-4);
+        }
+
+        // A zero slot (closing pane) receives no width and no later arithmetic.
+        let widths = split_axis_child_widths(3, &[0.5, 0.0, 0.5], body);
+        assert!((f32::from(widths[0]) - 0.5 * (500.0 - 34.0)).abs() < 1e-4);
+        assert!(f32::from(widths[1]) <= 1.0);
+        assert!((f32::from(widths[2]) - 0.5 * (500.0 - 34.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn split_axis_child_widths_use_the_post_removal_equal_share() {
+        // Closing the middle of three gives [0.5, 0.0, 0.5] while the card animates; the settled
+        // tree removes the slot and re-divides the survivors as [0.5, 0.5].
+        let body = px(900.0);
+        let widths = split_axis_child_widths(2, &[0.5, 0.5], body);
+        let survivors_width = 900.0 - 17.0;
+        assert!((f32::from(widths[0]) - survivors_width / 2.0).abs() < 1e-4);
+        assert!((f32::from(widths[1]) - survivors_width / 2.0).abs() < 1e-4);
     }
 
     #[test]

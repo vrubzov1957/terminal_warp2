@@ -41,6 +41,7 @@ fn main() -> anyhow::Result<()> {
     });
     init_tracing(&config);
     nexus_i18n::set_language(config.language);
+    nexus_ui::spawn_ui_stall_watchdog();
     cli_path::spawn_install();
     install_signal_watchdog();
 

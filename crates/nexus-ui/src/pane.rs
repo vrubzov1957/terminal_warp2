@@ -5025,6 +5025,13 @@ pub struct PaneView {
     /// pane close clears it so survivors reflow live under the shrinking card, which removes the
     /// vertical-only row step at the end of the close.
     defer_pty_resize: Arc<AtomicBool>,
+    /// Settled terminal content width for the current split/close spring.
+    ///
+    /// The split tree already knows the final flexes, so the PTY can reflow exactly once at the
+    /// start of the animation. While this is set, `sync_pty_dimensions` uses it instead of the
+    /// animating viewport bounds; the card only clips the already-final wrap. This is the Rex
+    /// `1-step target reflow + fade` contract and removes the late multi-resize sequence.
+    layout_target_content_width: Option<Pixels>,
     pending_pty_dimensions: Option<TerminalDimensions>,
     pty_resize_task: Option<Task<()>>,
     last_pty_dimensions: Option<TerminalDimensions>,
@@ -5884,6 +5891,7 @@ impl PaneView {
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             pty_resize_applied_at: Arc::new(Mutex::new(Instant::now())),
             defer_pty_resize: Arc::new(AtomicBool::new(false)),
+            layout_target_content_width: None,
             pending_pty_dimensions: None,
             pty_resize_task: None,
             last_pty_dimensions: None,
@@ -6504,7 +6512,47 @@ impl PaneView {
         // `TerminalSizeElement` contract). Alternate-screen/classic capture replaces the
         // timeline in the element tree, so the ListState viewport keeps a stale last-layout
         // bounds there; the capture measurer canvas is the authority in that mode instead.
-        let (usable_width, usable_height) = if self.capture_surface_active() {
+        // The split tree knows the settled width before the spring moves. While a split/close
+        // animation is running, that target is the geometry authority: reflow once at the start,
+        // then let the card clip the already-final wrap. Using the animating viewport here is what
+        // produced the late `128 → 85 → 69 → 59` resize steps and the reflow of the whole history.
+        let target_width = self
+            .defer_pty_resize
+            .load(Ordering::Relaxed)
+            .then_some(self.layout_target_content_width)
+            .flatten();
+        let vertical_inset = px(8.0);
+        let horizontal_inset =
+            px(timeline_output_horizontal_padding_px(self.config.appearance.zoom) * 2.0);
+        let (usable_width, usable_height) = if let Some(target_width) = target_width {
+            let width = if target_width > horizontal_inset {
+                target_width - horizontal_inset
+            } else {
+                px(160.0)
+            };
+            // Height is not part of the target-width contract and a horizontal split does not
+            // change it. Read the live viewport (or capture surface) so rows stay coherent; rows
+            // for a vertical change keep their existing settle/debounce path for now.
+            let height = if self.capture_surface_active() {
+                self.capture_surface_bounds
+                    .get()
+                    .map_or(px(80.0), |bounds| {
+                        if bounds.size.height > vertical_inset {
+                            bounds.size.height - vertical_inset
+                        } else {
+                            px(80.0)
+                        }
+                    })
+            } else {
+                let viewport_height = self.timeline_list.viewport_bounds().size.height;
+                if viewport_height > vertical_inset {
+                    viewport_height - vertical_inset
+                } else {
+                    px(80.0)
+                }
+            };
+            (width, height)
+        } else if self.capture_surface_active() {
             let Some(capture_bounds) = self.capture_surface_bounds.get() else {
                 // The capture measurer has not painted yet (first frame after the mode
                 // switch). Keep the current geometry for this frame; the measurer schedules
@@ -6517,9 +6565,6 @@ impl PaneView {
             if viewport.width <= px(1.0) || viewport.height <= px(1.0) {
                 return;
             }
-            let horizontal_inset =
-                px(timeline_output_horizontal_padding_px(self.config.appearance.zoom) * 2.0);
-            let vertical_inset = px(8.0);
             let width = if viewport.width > horizontal_inset {
                 viewport.width - horizontal_inset
             } else {
@@ -6558,7 +6603,7 @@ impl PaneView {
             f32::from(usable_width),
             cell_width_px,
         );
-        let dimensions = TerminalDimensions {
+        let mut dimensions = TerminalDimensions {
             cols,
             rows: ((usable_height / cell_height).floor() as usize).clamp(4, u16::MAX as usize)
                 as u16,
@@ -6567,6 +6612,33 @@ impl PaneView {
             pixel_height: ((usable_height / px(1.0)).round() as usize).clamp(1, u16::MAX as usize)
                 as u16,
         };
+        if target_width.is_some() {
+            let previous = self.last_pty_dimensions;
+            if let Some(previous) = previous {
+                // The target contract is about the settled width. Keep the row count and pixel
+                // height stable for the duration of the spring so a height wobble cannot turn
+                // into a second resize stream; rows retain their existing settle path.
+                dimensions.rows = previous.rows;
+                dimensions.pixel_height = previous.pixel_height;
+            }
+            if previous != Some(dimensions) {
+                tracing::debug!(
+                    cols = dimensions.cols,
+                    rows = dimensions.rows,
+                    pixel_width = dimensions.pixel_width,
+                    pixel_height = dimensions.pixel_height,
+                    target_width_px = f32::from(target_width.unwrap_or_default()),
+                    cell_width_px,
+                    "applying one-step split target geometry"
+                );
+                resize.resize(dimensions);
+                *self.pty_dimensions_state.lock() = Some(dimensions);
+                self.last_pty_dimensions = Some(dimensions);
+                *self.pty_resize_applied_at.lock() = Instant::now();
+            }
+            self.pending_pty_dimensions = None;
+            return;
+        }
         let materially_changed = self.last_pty_dimensions.is_none_or(|previous| {
             pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
         });
@@ -6615,19 +6687,63 @@ impl PaneView {
         }
     }
 
+    /// Publish the settled content width for the current split/close spring.
+    ///
+    /// The workspace computes it from the final split tree (final flexes, divider spans and the
+    /// tab body) before the first animated frame. The pane then sends one PTY resize for this
+    /// width and clips the already-final wrap while the card moves. Clearing the target at
+    /// settle must not produce another resize when the computed width was exact.
+    pub fn set_layout_target_content_width(
+        &mut self,
+        width: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout_target_content_width == width {
+            return;
+        }
+        self.layout_target_content_width = width;
+        if width.is_some() {
+            // A debounced resize captured against the moving bounds must never land after the
+            // one-step target; the target is the only legal geometry for this motion.
+            self.pending_pty_dimensions = None;
+        }
+        cx.notify();
+    }
+
     /// Start or finish a layout animation.
     ///
-    /// `defer_pty` keeps PTY geometry queued until the settled frame (split open, maximize
-    /// restore). A pane close passes `false`: the survivors reflow with the normal debounce while
-    /// the card moves, so the vertical row change does not land as a second step after the
-    /// animation. The list itself follows the live height in every case, so there is no
-    /// row-quantized height to restore on the settled frame.
+    /// `defer_pty` keeps PTY geometry on the settled target while the springs move (split open,
+    /// maximize restore, horizontal close). The target width is published separately and is the
+    /// only geometry applied during the motion. A vertical pane close passes `false`: width is
+    /// unchanged there and the survivors keep the normal debounced row reflow, so the vertical
+    /// row change is part of the motion rather than a whole-row pin at the end.
     pub fn set_layout_animating(
         &mut self,
         animating: bool,
         defer_pty: bool,
         cx: &mut Context<Self>,
     ) {
+        if !animating {
+            // Empirical check for the chrome constant used by the target computation. The target
+            // is published from the split tree, not from a settled frame; a real mismatch would
+            // appear as a second resize or a one-cell wrap change at settle. Keep this at debug
+            // level and only when it exceeds half a pixel.
+            if let Some(target) = self.layout_target_content_width {
+                let settled = self.timeline_list.viewport_bounds().size.width;
+                let delta = f32::from(settled) - f32::from(target);
+                if delta.abs() > 0.5 {
+                    tracing::debug!(
+                        target_px = f32::from(target),
+                        settled_px = f32::from(settled),
+                        delta_px = delta,
+                        "split target width differs from settled viewport"
+                    );
+                }
+            }
+        }
+        if !animating || !defer_pty {
+            self.layout_target_content_width = None;
+        }
         self.defer_pty_resize
             .store(animating && defer_pty, Ordering::Relaxed);
         if !animating {

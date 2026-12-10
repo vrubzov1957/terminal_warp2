@@ -3,6 +3,7 @@ mod desktop_notifications;
 mod diagnostics;
 mod font_fallback_map;
 mod font_support;
+mod heartbeat;
 mod launch;
 mod motion;
 mod native_window;
@@ -28,6 +29,7 @@ pub use font_support::{
     resolve_terminal_fallback_font_families, terminal_font_family_name_is_usable,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
 };
+pub use heartbeat::{note_ui_frame, spawn_ui_stall_watchdog};
 pub use launch::LaunchRequest;
 pub use pane::{PaneView, RestoredSessionContext};
 pub use services::AppServices;

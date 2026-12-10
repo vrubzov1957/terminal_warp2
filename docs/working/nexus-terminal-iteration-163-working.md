@@ -1,7 +1,7 @@
 # Working document: iteration 163 — vertical split close has a second, un-animated layout step
 
-> Document status: in progress (split-close + title fixes implemented and checked; build 329 packaged; manual recording pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 20:55
+> Document status: in progress (target reflow, non-blocking mirror/daemon, bounded helper and heartbeat checked; screen-recording freeze diagnosed as an OS capture-pipeline event; build 332 rebuilt; a real split recording pending)
+> Started: 2026-12-10 · Last updated: 2026-12-11 02:45
 > This is the iteration's memory. It records what is verified in code and what still needs a frame
 > trace; it does not describe intentions as done.
 
@@ -24,6 +24,14 @@
 | 13 | Give the last output row terminal-row breathing room above the composer | The air is a row fraction, line-oriented scrolling still snaps to whole rows, and the PTY `rows` calculation is unchanged in kind | done | §4.8 |
 | 14 | Fix the divider-drag panic and keep the ratio drag | Dragging any divider changes the adjacent pair without a panic; a stale payload is a no-op | done | §4.8 |
 | 15 | Package and verify the polish build | `scripts/check.sh`, package verifier, and a manual split/drag/close pass are green | in progress | §8.2 |
+| 16 | Capture the build-332 two-minute UI freeze while it is live | Main-thread/daemon samples, app/daemon logs and the live data tree are archived before the process exits | done | §4.9, `tmp/hang-ah4-001513/` |
+| 17 | Explain the late multi-frame resize after a split/close | One named cause, not “animation is slow”; evidence from the real daemon log | done | §4.9.2–§4.9.3 |
+| 18 | Design the Rex one-step target reflow + fade | Target geometry is computed from the final split tree at t=0; PTY receives one resize; fade is the only motion in the new/removed card | done | §4.9.5 |
+| 19 | Audit every UI-thread block and the daemon request ordering | Each synchronous UI ↔ daemon path and each slow daemon request is listed with a fix | done | §4.9.6 |
+| 20 | Implement one-step target reflow for split open/close | No per-frame PTY resize during the spring; one target resize at the start; no settle-frame resize | done (code + tests); real recording pending | §4.9.10, `split_axis_child_widths_*` |
+| 21 | Make layout sync and pane spawn non-blocking | `layout_sync_tick` never waits on the daemon on the GPUI thread; a shell spawn cannot head-of-line-block layout/close | done | §4.9.10; daemon lifecycle tests green |
+| 22 | Bound the remote-helper SSH worker | Connect/read/overall timeouts; BatchMode; no TTY; result logged with duration; never on the UI thread | done | §4.9.10 |
+| 23 | Diagnose the second freeze during window recording | App state, capture process and logs correlate; no app deadlock claimed | done | §4.9.11, `tmp/hang-iter163b-005120/` |
 
 ## 2. Initial repository state
 
@@ -277,6 +285,330 @@ Fix:
   drag, so the exact endpoint is checked by `split_drag_fraction_removes_the_divider_pixels`, not
   by the capture.
 
+### 4.9 Build 332: the two-minute UI freeze and the late resize steps (2026-12-11)
+
+This section is the live record of the incident that started the follow-up work. The user was recording
+the horizontal-split comparison (`tmp/nex-ah4-1.mov`, `tmp/nex-ah4-2.mov`, `tmp/rex-ah4.mov`) on the
+installed **build 332**, and the app stopped responding for roughly two minutes before it recovered on
+its own.
+
+#### 4.9.1 What the user saw
+
+- `Split Right` / `Split Down` sometimes froze the whole window for 1–2 s; the new pane appeared
+  after the freeze, and the typed/clicked input was delivered late.
+- In the recording the left pane's text changed width in several ragged steps **after** the divider
+  had already arrived, instead of once at the start.
+- During the incident at ~00:15 the window was completely dead: no new tab, no typing, no focus
+  response. The window was on screen and the app was frontmost. It recovered at ~00:18 without a
+  restart.
+- Rex (`tmp/rex-ah4.mov`) keeps the click response immediate, reflows the left pane to its final
+  width on the first visible frame, and lets the divider slide while the new pane fades in.
+
+#### 4.9.2 Evidence captured while the app was still alive
+
+The package was still running, so the state was copied before it could exit:
+
+| Artifact | Path | What it holds |
+|---|---|---|
+| App sample | `tmp/hang-ah4-001513/app-sample.txt` | `sample 67144 5`, main thread + all worker stacks |
+| Daemon sample | `tmp/hang-ah4-001513/daemon-sample.txt` | `sample 67161 5`, daemon accept/client/PTY threads |
+| Live data tree | `tmp/hang-ah4-001513/data-snapshot/` | `open-sessions.json`, `output.sqlite3`, `history.sqlite3`, `daemon/layout.json`, logs |
+| App log | `…/logs/nexus.log` (copied in the snapshot) | bootstrap, pane samples, remote-helper update |
+| Daemon log | `…/daemon/daemon.log` | pane spawns and every completed-block reflow |
+| Process facts | `app-threads.txt`, `daemon-threads.txt`, `app-lsof.txt` | thread states and open sockets |
+| Window state | `windows.txt`, `windows-onscreen.txt`, `lsappinfo*.txt` | main window id 72096, layer 0, onscreen, 960×601 |
+| AX / screenshot | `ax-query.txt`, `capwin.txt` | blocked by missing Accessibility/Screen Recording permission, not by the app |
+
+Key measurements:
+
+1. **The main thread was idle, not blocked.** `sample 67144` shows 4170/4172 samples inside
+   `_DPSBlockUntilNextEventMatchingListInMode` → `mach_msg2_trap` under `-[NSApplication run]`.
+   There is no `__psynch_mutexwait`, no long render callback, no CPU spin. The application run loop
+   was waiting for events. After `open -a "Nexus Terminal"` the same sample shows 24 main-queue
+   callbacks being serviced, so the process was alive and the event loop was functional.
+2. **No worker was deadlocked either.** All 36 app threads are in normal waits (`semaphore_wait`,
+   `recvfrom`, workqueue sleep). The daemon has 2457 samples in its accept/idle loop and the client
+   reader in `recvfrom`; no lock wait and no panicking thread.
+3. **The daemon log contains the resize storm.** The main pane (`13a3437c…`, 202 blocks) reflowed
+   its completed history at `21:12:03` for `columns=60`, `21:12:04` for `columns=128`, then at
+   `21:12:17` for `columns=59`, `59`, `128`, `85`, `59`, `69`. Each line is a full completed-block
+   reflow, and each resize also broadcasts a new viewport frame. That is exactly the “couple of
+   dozen frames of resize at the end” the user sees, and it is independent of the app freeze.
+4. **The app performance sampler shows long scheduling gaps.** Pane samples report
+   `interval_ms=27685` at `21:17:39`, then `5150` at `21:17:45`; the 5 s sampler was not scheduled
+   for ~27 s. That is the signature of the process being throttled/suspended, not of a busy main
+   thread.
+5. **The unfreeze correlates with the remote-helper SSH attempt ending.** At `21:18:00` the
+   `nexus-helper-updater` thread logged
+   `remote helper update deferred host=nexus157 detail=… ssh to root@95.182.114.99 failed: daemon
+   unavailable: the Nexus daemon helper is not installed…`. The SSH attempt was started at process
+   startup and had no visible deadline; the failure and the moment the UI became responsive are the
+   same few seconds.
+6. **The split/shell startup itself is slow under the real profile.** The same log shows a new pane
+   bootstrap taking `2230 ms` (`session_id=361ba113…`), while a synthetic isolated profile starts in
+   1–10 ms. The configured host profile plus Powerlevel10k is the reason the daemon request that
+   spawns a pane can hold its per-client read loop for seconds.
+
+The screen was on screen (`CGWindowList`: id 72096, layer 0, `onscreen=1`, alpha 1, 960×601) and the
+full `lsappinfo` record is a normal `Foreground` app with `parentASN=Finder`. The `-only` query that
+printed `!cgsConnection` was reading a different/stale ASN view and is not evidence of a lost
+WindowServer connection.
+
+#### 4.9.3 What is proven and what is not
+
+Proven:
+
+- The 1–2 s split lag and the ragged end-of-animation resize are a **resize/reflow sequencing
+  problem**: the current close path applies PTY geometry at 40 ms debounce during the spring, and
+  the split-open path stores a near-target pending value and flushes it at settle. The result is a
+  burst of `columns` values (`128 → 85 → 69 → 59`) and a full history reflow each time.
+- The layout mirror is still synchronously called on the GPUI thread with 5 s request timeouts
+  (`layout_sync_tick` → `DaemonClient::layout` / `mutate_layout_batch`). It did not show up as a
+  large `topology_max_ms` in this incident (6.5 ms), but it is a real UI-thread block whenever the
+  daemon is busy.
+- The daemon per-client read loop handles `CreateOrAttachPane` synchronously and `WaitPane` sleeps
+  in the loop. A slow shell spawn (2.2 s in the captured profile) therefore blocks later layout,
+  close and resize requests on the same socket. This matches the video freezes on `Split Right`
+  much better than any rendering cost.
+
+Not proven:
+
+- A classic mutex deadlock in the GPUI thread. The samples rule that out for this incident.
+- The exact reason the event loop stopped receiving events for two minutes. Candidates are App Nap /
+  macOS event-delivery throttling, a WindowServer/GPU surface stall, or an external resource held by
+  the unbounded SSH helper. The main-thread sample was taken before and after the freeze, not during
+  the event-delivery stall, so the next occurrence needs an in-process watchdog.
+
+#### 4.9.4 Hypotheses and verdicts
+
+| # | Hypothesis | Evidence | Verdict |
+|---|---|---|---|
+| H1 | GPUI main thread deadlocked on a mutex held by a reflow/SQLite worker | Main thread idle in `mach_msg`; no `psynch_mutexwait` in any thread | **Rejected** for the two-minute event |
+| H2 | App Nap / macOS scheduling throttling suspended event delivery | 27 s gap between 5 s sampler ticks; spontaneous recovery; foreground app was otherwise idle | **Plausible**; needs an activity assertion + watchdog |
+| H3 | WindowServer/GPU surface stall made the window unable to draw or route events | Window on screen, app renders after recovery, screenshot permission blocked; no GPU stack captured | **Plausible**; needs a system `spindump` or `sample WindowServer` during the stall |
+| H4 | The unbounded remote-helper `ssh` call held a shared resource or starved the process | The only long-running operation that ended at the unfreeze time (16 min after launch); no UI stack | **Strong temporal correlation**, not yet causal; must be bounded |
+| H5 | Per-frame PTY resizing during the close plus full-history reflow caused the visible ragged update | Daemon log columns 60/128/59/85/69 and `changed=1` per reflow | **Confirmed** for the animation defect; **likely contributor** to surface pressure |
+| H6 | A synchronous daemon request blocked the UI thread | `layout_sync_tick` uses blocking 5 s requests on the GPUI thread | **Confirmed architectural bug**; not the large `topology_max_ms` in this capture |
+| H7 | The daemon read loop is head-of-line blocked by shell spawn | `CreateOrAttachPane` calls `spawn_pane` inline; captured 2.2 s bootstrap | **Confirmed architectural bug**; explains the 1–2 s clicks |
+| H8 | A hidden modal/tooltip window swallowed input | One layer-3 144×83 window was present, but the main run loop was in the default mode; no menu-tracking stack | **Rejected as the primary cause**; keep in mind if it recurs |
+| H9 | The closing card's frozen content + overflow clip is the whole problem | Card clip is intentional; the ragged reflow persists after the card fades | **Rejected as the whole cause**; it is a secondary visual effect |
+
+#### 4.9.5 Fix A — Rex one-step target reflow + fade
+
+This is the animation part the user asked for: Rex always splits into two equal parts, so the final
+geometry is known **before** the first animated frame. Nexus already has the same truth in
+`SplitTree` (final flexes and the divider span), so the PTY must follow the model rather than the
+animating pixel rectangle.
+
+1. **At `t = 0`, compute the final per-pane content width from the split tree.** Walk the tree with
+   the final flexes and the current `tab_group_bounds` (the renderer uses the same winding and the
+   same `SPLIT_DIVIDER_SPAN = 17`), subtract the constant card border/header chrome, and store
+   `layout_target_content_width` on every affected `PaneView`.
+2. **Use that target for the whole spring.** While the target is set, `sync_pty_dimensions` uses the
+   target width instead of `timeline_list.viewport_bounds()`, bypasses the 40 ms debounce and the
+   `pending_pty_dimensions` slot, and emits a single resize if it differs from
+   `last_pty_dimensions`. The terminal therefore reflows once, on the first frame of the animation.
+3. **Do not resize again at settle.** `set_layout_animating(false)` clears the target; the next
+   authoritative measurement should equal it, so the settle flush is a no-op. The `columns` log for
+   a split/close must contain exactly one value per pane, at the start.
+4. **Keep the fade as the only visible motion of the new/removed card.** The new pane already starts
+   at `pane_opacity = 0` and springs to 1 with `focus_config`; the closing pane fades through
+   `pane_close_opacity` and `close_config`. No extra opacity path is needed, but the target reflow
+   must land before that fade starts so the first visible frame already has the final wrap.
+5. **For close, compute the post-removal geometry, not the zero-slot frame.** Clone the tree after
+   `begin_close`, call `remove` on the clone, and compute survivor widths from the clone. The
+   closing pane gets no target and keeps its frozen content; survivors reflow once to their final
+   width while their cards expand. This preserves the ADR-0070 single layout truth.
+6. **Vertical axis.** The same model gives a target height, but the terminal viewport excludes the
+   native composer. Either subtract the measured footer height from the target card height before
+   publishing the target rows, or keep the current live/debounced row path for vertical-only changes
+   until that measurement is available. The width/columns path is the user-visible Rex gap and must
+   be exact first.
+7. **Never send intermediate sizes.** A resize during the spring is a bug under this model: it
+   reflows 202 completed blocks and broadcasts a full frame for a width that will not survive the
+   animation. The target is the only legal value between the click and the settle.
+
+Acceptance:
+
+- Split open/close logs exactly one `reflowed completed block outputs … columns=N` per pane at the
+  start of the motion; no column change after the first spring frame.
+- `set_layout_animating(false)` emits no `resize.resize` and `pending_pty_dimensions` is `None`.
+- A real 3-pane close shows the survivor text already at its final wrap while the closing card
+  fades, and no text/track shift after the card disappears.
+- `reduce_motion` applies the target immediately and skips the fade.
+- Pure tests: target width for a binary split, a three-child equal share, nested horizontal axes,
+  and a post-removal clone; `sync_pty_dimensions` in target mode calls the resize handle once and
+  ignores viewport changes in between.
+
+#### 4.9.6 Fix B — no blocking on the GPUI thread and no daemon head-of-line blocking
+
+The two-minute event is not yet explained by code, but the audit found two unambiguously
+architecture-level blocking paths that must be removed in this iteration:
+
+1. **`layout_sync_tick` must not perform a blocking RPC on the UI thread.** It calls
+   `client.layout()` / `client.mutate_layout_batch()` with 5 s timeouts. Move the request to a
+   background executor with an in-flight flag and a latest-wins pending request; apply the returned
+   `LayoutResult` through `this.update_in(...)`. While a request is in flight, the next tick only
+   records that the local topology changed; it never waits and never queues a second blocking call.
+   The daemon remains authoritative and conflict handling stays the same.
+2. **The daemon read loop must stay a read loop.** `CreateOrAttachPane` currently calls
+   `spawn_pane` inline (PTY open + shell bootstrap) and `WaitPane` sleeps in the same client thread.
+   A 2.2 s Powerlevel10k startup therefore delays every later `Resize`, `MutateLayout` and
+   `ClosePane` on that connection. Spawn in a worker and reply with `PaneAttached` when ready;
+   implement `WaitPane` as a condition-variable wait off the read thread (or a per-request worker
+   with a deadline). `ClosePane` must never queue behind a shell spawn.
+3. **The client request path is already non-blocking for input/resize** (`try_send` + latest-wins).
+   The remaining blocking calls are layout, status/list and wait; only layout is on the hot UI path.
+   Add a `try_request`/async variant and use it for the mirror.
+4. **No file IO or remote inspection on the UI thread.** The topology save already has a coalescing
+   writer; keep it that way. `RemoteHostStore::open_default()` and `ssh` checks belong to the
+   helper thread only (see §4.9.7).
+5. **Skip mirror work during a split/close spring.** A layout batch is not needed while the user is
+   dragging a divider or while the split springs move; coalesce it for the settled frame. This is a
+   second-order improvement, but it removes the last reason for the UI to touch the daemon during
+   motion.
+
+#### 4.9.7 Fix C — bound the remote-helper updater
+
+`spawn_remote_helper_updater` is already on a named thread and sleeps 20 s before its first pass,
+but the pass itself is unbounded: `ssh` has no `BatchMode`, no `ConnectTimeout`, no per-command
+deadline, and no overall cycle budget. In the captured run it was the only operation still active
+when the UI recovered. Bounds to add:
+
+- `-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2
+  -o RequestTTY=no` and a hard `Command::output` deadline (kill the child after e.g. 20 s).
+- A per-host deadline and a per-cycle budget; on timeout, log `timed_out=true` and continue to the
+  next host. Never retry inside the cycle.
+- A cancellation flag checked between hosts and before/after the child; the app quit path must be
+  able to stop the updater without waiting for SSH.
+- Log `started_at`, `duration_ms`, `host`, `endpoint` and `outcome` for every host, so the next
+  freeze can be correlated with the exact window.
+- Keep it off the UI thread and off any mutex used by rendering; do not open a modal credential
+  prompt from a GUI app (BatchMode makes an unavailable key a fast error).
+
+#### 4.9.8 Fix D — make the next freeze observable
+
+The captured sample is only useful because the process was still alive. Add a small, permanent
+forensics layer so the next event is diagnosable without the user racing to `sample`:
+
+- **UI heartbeat.** A background watchdog compares the last `Render`/`on_next_frame` timestamp with
+  the wall clock; after 250 ms it logs `ui_stall` with the duration and the last known operation
+  name, and after 1 s it emits a second marker. This distinguishes “idle” from “not scheduled”.
+- **Long-operation guard.** Log every UI-thread operation over 16 ms (layout mirror, config save,
+  topology snapshot, file IO, font shaping spike) with its name and duration. The existing
+  `background_metrics` is the model; extend it to a named `UiStallGuard` so the log has the culprit.
+- **UI heartbeat (implemented).** A background watchdog compares the last painted frame with the
+  wall clock. The threshold is 750 ms, above the roughly 500 ms cadence of an idle blinking cursor;
+  a longer gap logs `ui_stall` with its duration, and a gap beyond 5 s is logged at debug because
+  the window may simply be closed. This makes the next stall timestamped without touching the UI
+  thread.
+- **Long-operation guard.** The existing `WorkspaceBackgroundMetrics` already logs any topology
+  pass over 25 ms on the interface thread. No second guard was added: the recording incident showed
+  that the expensive work was outside the app, so another timer would only add noise.
+- **App Nap / activity assertion (tested, then removed).** An `NSProcessInfo`
+  `NSActivityUserInitiatedAllowingIdleSystemSleep` assertion was implemented and shipped in the
+  first follow-up build. The next incident showed the app was painting every ~300 ms throughout the
+  perceived freeze, and that the freeze ended when the system `screencapture` process exited. There
+  was no App Nap log and no evidence the assertion helped; a lifetime power assertion is therefore
+  removed again rather than kept as an unproven behavioural change.
+- **Next-time system trace.** If a stall recurs with an idle main thread, inspect `screencapture` /
+  `screencaptureui` / `replayd` and `SCStreamErrorDomain` first, then
+  `spindump`/`sample WindowServer`. A GPU/SkyLight or capture-pipeline stall leaves the app sample
+  idle while the window is not being refreshed.
+
+#### 4.9.9 Acceptance matrix for the follow-up
+
+| Check | Expected result |
+|---|---|
+| Real 3-pane split open, 200-block history | one `columns` value per pane at t=0; divider slides ~180 ms; new pane fades; no post-settle text shift |
+| Real horizontal close | survivor wraps once at t=0; closing card fades; no `128/85/69/59` sequence |
+| Real vertical close | no row pin at settle; composer moves monotonically |
+| 10× rapid `Split Right` → `Close` | click response < 16 ms; no daemon request waits behind shell spawn; no lost pane |
+| Slow shell profile (2 s `.zshenv`) | layout/close/typing remain responsive while the new shell starts |
+| Remote host configured and unreachable | each helper ssh command is capped at 20 s (upload 120 s); a pass starts no new host after 60 s; never on the UI thread |
+| Main thread watchdog | no `ui_stall` longer than one frame during the matrix |
+| `scripts/check.sh` + package verifier | green |
+
+#### 4.9.10 Implemented follow-up (2026-12-11)
+
+| Area | Change | Where |
+|---|---|---|
+| One-step target reflow | `PaneView` stores `layout_target_content_width`; `sync_pty_dimensions` uses it as the sole geometry while the split/close spring runs, keeps the row count stable, sends one resize and clears the pending debounce slot | `crates/nexus-ui/src/pane.rs` |
+| Target computation | `target_leaf_content_widths` walks the final tree with the renderer's exact math (children area minus `SPLIT_DIVIDER_SPAN`, flex ratio, 2 px card border); `split_axis_child_widths` is the directly tested core | `crates/nexus-ui/src/workspace.rs` |
+| Split open | publish the final root widths before `begin_pane_layout_animation`; a vertical split publishes unchanged widths (no-op) | `apply_split_outcome`, `publish_split_target_widths` |
+| Horizontal close | clone the tree after `begin_close`, remove the closing leaf on the clone, publish survivor widths and defer PTY; the closing pane keeps frozen content and no target | `close_focused_pane` |
+| Vertical close | no width target; keeps the live debounced row path so the composer moves monotonically | `close_focused_pane` |
+| Maximize restore | publish the full-tree widths before the restore spring | `toggle_maximize_pane` |
+| Diagnostics | debug line when the published target differs from the settled viewport by >0.5 px, so the chrome constant can be validated in a real run | `PaneView::set_layout_animating` |
+| Layout mirror | every `GetLayout` / `MutateLayoutBatch` runs on the background executor; the GPUI thread never waits for the daemon, queued revision events stay in the channel while a reply is in flight, and the reply is applied with `update_in` | `layout_sync_tick`, `begin_layout_fetch`, `begin_layout_mutation` |
+| Daemon head-of-line | `CreateOrAttachPane` and `WaitPane` are queued to an 8-thread worker pool; the per-client read loop keeps serving resize/input/close; `WaitPane` waits on a pane exit condvar instead of a 50 ms poll; pane spawns are serialized per key | `crates/nexus-daemon/src/main.rs` |
+| Remote helper | `BatchMode`, `RequestTTY=no`, `ConnectTimeout=10`, `ServerAliveInterval=5/CountMax=2`; per-command cap 20 s; per-pass start budget 60 s; every host logs `duration_ms` and outcome | `crates/nexus-client/src/remote.rs` |
+| Freeze forensics | every painted frame updates a relaxed heartbeat; a named watchdog logs `ui_stall` after 750 ms without a frame. An App Nap activity assertion was tried in the first follow-up build and removed after the next incident showed the app was painting; see §4.9.11 | `crates/nexus-ui/src/heartbeat.rs` |
+
+Tests added: `split_axis_child_widths_match_the_renderer_flex_contract` (binary, three-child, nested
+axis, zero closing slot) and `split_axis_child_widths_use_the_post_removal_equal_share`. Full
+`scripts/check.sh` (all features, clippy `-D warnings`, workspace tests) passed; daemon lifecycle
+integration tests passed against the real worker-pool daemon.
+
+Still requires a real frame recording: a horizontal split open/close with 200+ blocks to confirm the
+`columns` log contains exactly one value per pane and that no `ui_stall` line appears.
+
+The architectural decision is recorded in `docs/adr/0073-settled-split-target-and-nonblocking-daemon.md`
+(it supersedes ADR-0070's debounced-close consequence for the horizontal axis).
+
+#### 4.9.11 Second incident: window recording, not an app deadlock (2026-12-11 00:44–00:51)
+
+The rebuilt build 332 froze again while the user was trying to record the window. The evidence was
+captured live in `tmp/hang-iter163b-005120/` and points at the macOS window-capture pipeline.
+
+What the app did:
+
+- PID 82767 stayed alive for the whole incident; `sample` at 00:51:21 shows 4114/4121 main-thread
+  samples in `_DPSBlockUntilNextEventMatchingListInMode` → `mach_msg2_trap`, and every worker in a
+  normal wait (`nexus-helper-updater` was in `nanosleep`, the daemon reader in `recvfrom`). There was
+  no lock wait and no render-thread stack.
+- The heartbeat logged only short gaps (250–350 ms, all below a cursor-blink cadence) and no gap
+  above 700 ms. The app was painting throughout the perceived freeze.
+- `CGWindowList` at capture time shows the main window (960×601) as `onscreen=false` because the
+  user had already switched back to the reporting app. The four panes and their sessions were
+  present in `open-sessions.json`, `layout.json`, `history.sqlite3` and `output.sqlite3`.
+
+What the system did:
+
+| Time (UTC) | Event |
+|---|---|
+| 21:49:59 | `launchd` spawned a second `nexus-terminal` (pid 4992) because a new instance was opened; it asked `launchctl` to boot out the old daemon job and then forwarded to the running window |
+| 21:50:42–21:50:50 | `screencapture` (pid 5537) recorded windowID 52286 for 7.9 s |
+| 21:51:01–21:51:15 | `screencapture` (pid 5745) recorded windowID 70409 — the current 960×601 Nexus window — for 14.3 s |
+| 21:51:15.768 | recording finished; `SCStream` deallocated and the `screencapture` process exited |
+| 21:51:19 | the app log resumed its normal performance sample; the UI was responsive again |
+
+A later controlled attempt from this session failed with
+`SCStreamErrorDomain Code=-3801` ("the user declined the conditions for capturing the app, window or
+display"), and `screencaptureui` logged
+`-[NSWindow makeKeyWindow] called on ToolbarWindow ... returned NO from -[NSWindow canBecomeKeyWindow]`.
+That is the macOS 26/27 screen-capture consent/toolbar path, not a GPUI call.
+
+Verdict:
+
+- **Not** a GPUI deadlock, an App Nap event or a daemon head-of-line block. The app thread state,
+  heartbeat and data tree were healthy while the window was being captured.
+- The freeze is tied to `ScreenCaptureKit` window capture of this GPU-rendered window: the recording
+  process is created, captures, and exits; the perceived freeze ends in the same few seconds. The
+  capture consent/terms dialog can also fail with `-3801` and is presented outside the app.
+- App-side mitigation is limited: GPUI configures a `CAMetalLayer` with `maximumDrawableCount = 3`
+  and `allowsNextDrawableTimeout = false`; if the capture pipeline holds drawables, GPUI skips
+  presentation and the last frame stays on screen while the app keeps running. That would explain
+  the "sometimes records, sometimes freezes" pattern, but it is not proven for this incident and is
+  a third-party renderer property, not something to fork for this iteration.
+- Simple app-side fixes: raise the heartbeat threshold above the cursor-blink cadence (done), keep
+  the frame/data evidence, and use display recording (`screencapture -v -D1` or the full-screen
+  picker) as the workaround for demos. Window capture should be retried only after the consent
+  dialog has been accepted and the toolbar is key.
+
+The App Nap activity assertion added in §4.9.10 was removed again: the app was painting during the
+freeze, no App Nap log exists, and a lifetime power assertion is not justified without evidence.
+
 ## 5. Work plan
 
 - [x] Read the close path and the previous Rex notes.
@@ -291,6 +623,17 @@ Fix:
 - [ ] Tab chrome show/hide — deferred until the trigger/product decision exists.
 - [ ] Package once, record a vertical middle-close and a tab-mode switch at 120 fps, compare with
   Rex.
+- [x] Capture the build-332 freeze, its main-thread/daemon samples and the live data tree (§4.9).
+- [x] Write the Rex one-step target-reflow design and the blocking-IPC audit (§4.9.5–§4.9.7).
+- [x] Implement `layout_target_content_width` on `PaneView` and the target width computation in
+  `WorkspaceView`; remove the settle flush and the live close resize (§4.9.10).
+- [x] Move `layout_sync_tick` off the GPUI thread; make daemon `CreateOrAttachPane`/`WaitPane`
+  non-blocking for the client read loop (§4.9.10).
+- [x] Bound the remote-helper SSH pass and add the UI heartbeat/App Nap assertion (§4.9.10).
+- [x] Diagnose the second freeze while recording a window; record that it is the macOS capture
+  pipeline, not an app deadlock, and remove the unproven App Nap assertion (§4.9.11).
+- [ ] Record a real horizontal split/close with 200+ blocks and confirm one `columns` value per
+  pane, no settle resize and no `ui_stall`.
 - [ ] Update `CHANGELOG.md` and write the iteration report.
 
 ## 6. Decisions, risks, must-not-break
@@ -513,6 +856,20 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 | 2026-12-10 22:20 | `scripts/check.sh` | failed | Static validator still required the removed `timeline_row_viewport` / `terminal_scene_row_clip` markers; updated to the ADR-0071 markers and re-run below |
 | 2026-12-10 23:24 | `scripts/check.sh` | passed | `CHECK_EXIT=0` after the live viewport, bottom air, boundary payload, pointer mapping and dead-flag removal (`tmp/check-163-polish6.log`) |
 | 2026-12-10 23:52 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (330); 19 verifier checks; no Cactus prompt |
+| 2026-12-11 00:15 | `sample 67144 5` / `sample 67161 5`, `lsof`, `ps -M`, data-tree copy | captured | Build 332 freeze at ~00:15; main thread idle in `nextEventMatchingMask`, daemon reader idle, no mutex wait; artifacts in `tmp/hang-ah4-001513/` |
+| 2026-12-11 00:16 | `CGWindowListCopyWindowInfo`, `lsappinfo` | captured | Main window 72096, layer 0, onscreen, 960×601; full record is a normal `Foreground` app |
+| 2026-12-11 00:18 | app/daemon log correlation | captured | Unfreeze coincides with `remote helper update … ssh root@95.182.114.99 failed` at `21:18:00`; daemon log shows reflows 60/128/59/85/69 at `21:12:03–21:12:21` |
+| 2026-12-11 00:25 | document update | done | §4.9 records symptoms, evidence, hypotheses and the target-reflow / non-blocking-IPC design |
+| 2026-12-11 01:05 | `cargo clippy -p nexus-ui -p nexus-daemon -p nexus-client -p nexus-app --all-targets` | passed | No warnings after the target reflow, background layout mirror, daemon worker pool, helper bounds and heartbeat |
+| 2026-12-11 01:15 | `cargo test -p nexus-ui --lib` | passed | 287 tests, including the two new `split_axis_child_widths_*` tests |
+| 2026-12-11 01:20 | `cargo test -p nexus-daemon --tests` | passed | Layout unit tests + 7 real-daemon lifecycle tests (spawn, reattach, close, idle timeout) with the worker pool |
+| 2026-12-11 02:00 | `scripts/check.sh` | passed | `CHECK_EXIT=0` for all features: static validators, fmt, clippy `-D warnings`, workspace tests; log `tmp/check-iter163-followup.log` |
+| 2026-12-11 00:51 | `sample`, `ps -M`, `lsof`, data-tree copy, `CGWindowList`, `log show` | captured | Second incident in `tmp/hang-iter163b-005120/`; app main thread idle, all panes/sessions intact, main window offscreen after the user switched away |
+| 2026-12-11 00:52 | system-log correlation (`screencapture`, `tccd`, `replayd`, `WindowServer`) | captured | Two window recordings captured the Nexus window (52286 for 7.9 s; 70409 for 14.3 s); the app log resumes when `screencapture` exits at 21:51:15.768; later controlled attempt failed with `SCStreamErrorDomain -3801` |
+| 2026-12-11 00:56 | controlled `screencapture -v -l72363 -V8` | failed | `SCStreamErrorDomain -3801`: the capture consent/terms dialog was declined or not key; confirms the OS consent path is involved |
+| 2026-12-11 02:40 | `cargo clippy -p nexus-app -p nexus-ui --all-targets` | passed | No warnings after removing the unproven App Nap assertion and raising the heartbeat threshold |
+| 2026-12-11 02:45 | `scripts/check.sh` | passed | `CHECK_EXIT=0` for all features; log `tmp/check-iter163-followup2.log` |
+| 2026-12-11 02:48 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332) rebuilt without the App Nap assertion; 19 verifier checks |
 
 ## 9. Step log
 
@@ -533,20 +890,49 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 - 2026-12-10 22:00 — Reviewed `tmp/n163-ani2.mov` and `tmp/n163-crash.md`. Measured the overlay
   clip against the live list bottom, removed the row-quantized second height (ADR-0071), added
   half a row of composer air, and fixed the divider boundary index + stale-payload guard.
+- 2026-12-11 00:15 — The user reported a live two-minute UI freeze on build 332 while recording the
+  horizontal split. Captured both process samples, thread states, the open data tree, window
+  records and logs before the app exited. The app main thread was idle in the AppKit event wait,
+  so this was not a classic mutex deadlock; the daemon log shows the late resize storm
+  (columns 60/128/59/85/69), and the unfreeze coincides with the unbounded remote-helper SSH
+  attempt ending at `21:18:00`.
+- 2026-12-11 00:25 — Wrote §4.9: evidence, hypothesis table, the Rex one-step target-reflow design
+  (target width from the final split tree at t=0; one resize; fade only), the UI-thread/daemon
+  head-of-line audit, bounded remote-helper rules and the UI-stall watchdog plan.
+- 2026-12-11 02:00 — Implemented §4.9.10: tree-derived target widths for split open, horizontal
+  close (post-removal clone), vertical no-op and maximize restore; one target resize with stable
+  rows; background-executor layout mirror; daemon slow-request worker pool plus condvar wait;
+  bounded SSH options and per-cycle budget; UI heartbeat and `NSProcessInfo` activity assertion
+  (the assertion was later removed in the same iteration; see §4.9.11).
+  `scripts/check.sh` is green.
+- 2026-12-11 00:45–00:56 — Captured the second freeze live. The app was healthy (idle main thread,
+  all workers waiting, no >700 ms frame gap), and the freeze ended when the system `screencapture`
+  process exited; two window recordings of the Nexus window are in the system log, and a later
+  controlled attempt failed with `SCStreamErrorDomain -3801` (capture consent). Raised the heartbeat
+  threshold above the cursor-blink cadence and removed the App Nap assertion as unproven; recorded
+  the finding as §4.9.11.
 
 ### 9.1 References
 
+- `crates/nexus-ui/src/workspace.rs`: `target_leaf_content_widths`, `split_axis_child_widths`,
+  `publish_split_target_widths`, `apply_layout_target_widths`, `apply_split_outcome`,
+  `close_focused_pane`, `toggle_maximize_pane`, `layout_sync_tick`, `begin_layout_fetch`,
+  `begin_layout_mutation`.
+- `crates/nexus-ui/src/pane.rs`: `layout_target_content_width`,
+  `set_layout_target_content_width`, `sync_pty_dimensions`, `set_layout_animating`.
+- `crates/nexus-ui/src/heartbeat.rs`: `note_ui_frame`, `spawn_ui_stall_watchdog`.
+- `crates/nexus-daemon/src/main.rs`: `SlowRequest` worker pool, `dispatch_client_message`,
+  `create_or_attach` spawn lock, `WaitPane` condvar, `exit_signal` notify.
+- `crates/nexus-client/src/remote.rs`: `run_ssh`, `upload_remote_helper`,
+  `remote_daemon_endpoint`, `spawn_remote_helper_updater`.
 - `crates/nexus-ui/src/split_tree.rs:135-145, 309-348, 401-420, 482-530`
   (`PaneCloseOutcome`, `begin_close`, `remove`, `flexes_after_removal`, `closing_flex_targets`,
   `prepare_closing_leaf`).
-- `crates/nexus-ui/src/workspace.rs:901, 8971-9005, 9011-9095, 9100-9185, 13478-13640,
-  13671-13718, 13721-13880`.
 - `crates/nexus-ui/src/motion.rs:17-25, 125-145` (`MAX_SPRING_STEP`, `close_config`).
-- `crates/nexus-ui/src/pane.rs:1132, 6540-6624, 14207-14275`, and the list pin around `16926`.
 - `tmp/rec145-3.md` §1.2 (Rex split state machine, `ClosingOverlay`), §3 (GPUI engineering rules:
   live `TerminalCanvas`, debounced PTY resize, motion ends when its job is done).
 - `tmp/rec145.md` (earlier Rex comparison; less specific about the close).
-- Evidence: `tmp/ani-v-1.png`, `tmp/ani-v-2.png`, `tmp/ani-v-3.png`.
+- Evidence: `tmp/ani-v-1.png`, `tmp/ani-v-2.png`, `tmp/ani-v-3.png`, `tmp/hang-ah4-001513/`.
 - Tab chrome: `crates/nexus-ui/src/workspace.rs:6689-6699, 12292-12410, 13012-13200, 20476-20514`;
   config `appearance.vertical_tabs` / `appearance.vertical_tabs_width` (see
   `crates/nexus-domain/src/config.rs`).

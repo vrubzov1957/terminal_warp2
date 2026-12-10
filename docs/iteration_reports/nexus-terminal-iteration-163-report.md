@@ -15,7 +15,21 @@ terminal-canvas defects: a second, row-quantized height clipped the last row and
 when a spring settled, and the divider drag panicked on a two-pane split. Both are fixed and
 pinned: the list and the direct scene now share one live bottom (ADR-0071), the last row keeps half
 a terminal row of air above the composer, and the divider carries the boundary index with a
-stale-payload guard. The full gate, package and manual install/recording remain.
+stale-payload guard.
+
+Build 332 then froze for roughly two minutes while the user recorded the horizontal split. The
+freeze and the late `128 → 85 → 69 → 59` resize stream were diagnosed from live samples and the
+daemon log. The follow-up is implemented: split/close now publish one tree-derived target width and
+reflow the PTY once at `t = 0`; the layout mirror runs off the GPUI thread; the daemon handles pane
+spawn and wait on a worker pool; helper ssh is bounded; and the UI records frame stalls.
+
+A second freeze while recording the window was captured live. It was **not** an app deadlock: the
+main thread was idle, workers were waiting, panes were still painting, and the perceived freeze
+ended when the system `screencapture` process exited. Two window recordings and a later
+`SCStreamErrorDomain -3801` consent failure are in the system log. The App Nap assertion tried in
+the first follow-up build was therefore removed again; §4.9.11 and the report's "Not done" table
+record the capture-pipeline limitation. The full gate and package are green; a real frame recording
+of the new build remains.
 
 ## What was done
 
@@ -52,18 +66,51 @@ stale-payload guard. The full gate, package and manual install/recording remain.
     the boundary index (`child_index - 1`) and child count; `split_drag_fraction` removes the
     divider pixels so the divider follows the pointer, and `resize_flexes_at_boundary` validates
     both slots and ignores a stale payload. Unit tests and `tmp/visual-163-drag2`.
+15. **Capture and explain the build-332 two-minute freeze** — **done** (diagnosis). Live app and
+    daemon samples, thread states, the data tree and logs are in `tmp/hang-ah4-001513/`. The main
+    thread was idle in the AppKit event wait (no mutex deadlock); the daemon log shows the resize
+    storm; the unfreeze coincides with the unbounded remote-helper ssh attempt ending. Working
+    document §4.9.
+16. **Design and implement one-step target reflow** — **done** (code + tests). Final leaf widths
+    are computed from the split tree before the first spring frame; a horizontal close uses a
+    post-removal clone; vertical close keeps the live row path; `sync_pty_dimensions` applies the
+    target once and ignores the animating viewport. Tests
+    `split_axis_child_widths_match_the_renderer_flex_contract` and
+    `split_axis_child_widths_use_the_post_removal_equal_share`.
+17. **Remove the synchronous layout mirror from the UI thread** — **done**. `layout_sync_tick`
+    issues `GetLayout` / `MutateLayoutBatch` on the background executor, keeps revision events
+    queued while a reply is in flight, and applies the result with `update_in`.
+18. **Remove daemon head-of-line blocking** — **done**. `CreateOrAttachPane` and `WaitPane` run on
+    an 8-thread worker pool; `WaitPane` uses an exit condvar; `create_or_attach` is serialized per
+    key. The real-daemon lifecycle tests pass.
+19. **Bound the remote-helper worker** — **done**. `BatchMode`, `RequestTTY=no`,
+    `ConnectTimeout=10`, server-alive probes, a 20 s per-command cap, a 60 s per-pass start budget
+    and per-host `duration_ms` logging.
+20. **Make the next freeze observable** — **done, then narrowed**. A frame heartbeat and watchdog
+    log `ui_stall` after 750 ms without paint (above the idle cursor-blink cadence). An
+    `NSProcessInfo` App Nap assertion was first added, but the next incident showed the app kept
+    painting during the perceived freeze; the assertion was removed as unproven.
+21. **Diagnose the second freeze while recording a window** — **done** (observation). The app was
+    alive and painting; two system `screencapture` recordings of the Nexus window bracket the
+    event, and the app log resumes when the recorder exits. A later attempt failed with
+    `SCStreamErrorDomain -3801` (capture consent). Recorded in working document §4.9.11.
 
 ## Changed and new files
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/nexus-ui/src/workspace.rs` | modified | Divider rule keeps the survivors' gap; title cache + measured ellipsis; close passes `defer_pty = false` and keeps the closing pane deferred. |
-| `crates/nexus-ui/src/pane.rs` | modified | New `defer_pty_resize` flag, separated from `layout_animating`; PTY queue/prepaint checks use it. |
-| `CHANGELOG.md` | modified | Iteration 163 entry. |
-| `docs/working/nexus-terminal-iteration-163-working.md` | modified | Implementation decision, §4.5–§4.7, verification rows. |
-| `docs/iteration_reports/nexus-terminal-iteration-163-report.md` | new | This report. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Divider rule keeps the survivors' gap; title cache + measured ellipsis; tree-derived target widths for split/close/restore; background layout mirror. |
+| `crates/nexus-ui/src/pane.rs` | modified | `layout_target_content_width`; one target resize with stable rows; settle comparison diagnostic; `defer_pty_resize` remains the queue flag. |
+| `crates/nexus-ui/src/heartbeat.rs` | new | Frame heartbeat + `ui_stall` watchdog (750 ms threshold). |
+| `crates/nexus-app/src/main.rs` | modified | Starts the UI stall watchdog once per process. |
+| `crates/nexus-daemon/src/main.rs` | modified | Slow-request worker pool for spawn/wait; exit condvar; per-key spawn lock. |
+| `crates/nexus-client/src/remote.rs` | modified | Bounded helper ssh options, per-command cap, per-pass budget, duration logging. |
+| `CHANGELOG.md` | modified | Iteration 163 entry, including the follow-up. |
+| `docs/working/nexus-terminal-iteration-163-working.md` | modified | Implementation decision, §4.5–§4.7, §4.9 (freeze + follow-up), verification rows. |
+| `docs/iteration_reports/nexus-terminal-iteration-163-report.md` | modified | This report. |
 | `docs/adr/0070-split-close-single-layout-truth.md` | new | Records the single-layout-truth close decision. |
 | `docs/adr/0071-live-timeline-viewport.md` | new | One live timeline viewport; no row floor in the scene overlay; terminal-row bottom air; divider boundary guard. |
+| `docs/adr/0073-settled-split-target-and-nonblocking-daemon.md` | new | One-step tree-derived PTY target, background layout mirror, daemon worker pool, bounded helper, freeze watchdog. |
 | `scripts/static-validate.py` | modified | The iteration-154 contract now checks the ADR-0071 markers instead of the removed row-viewport names. |
 | `docs/iteration_reports/nexus-terminal-iteration-{156D,156E,156FG,156K,161,162}-report.md` | renamed | Normalized report filenames. |
 | `docs/working/*.md`, report bodies | modified | References to the renamed reports updated. |
@@ -97,6 +144,23 @@ stale-payload guard. The full gate, package and manual install/recording remain.
 - **Divider index is a boundary, not a child.** The old raw child index made a two-pane split read
   `flexes[2]`; the fix passes `index - 1`, removes the divider pixels from the pointer fraction,
   and validates the pair so any stale payload is a no-op.
+- **The PTY follows the split tree during motion, not the animated rectangle.** The final flexes
+  and the fixed divider spans are known before the first frame, so a split/close publishes one
+  target width, reflows once, and clips the already-final wrap while the card moves. This is the
+  Rex contract and removes a full-history reflow per intermediate spring frame. A vertical close
+  stays on the live row path because height is not part of the target contract yet.
+- **No daemon request may run on the GPUI thread.** The layout mirror is the only frequent RPC;
+  it now runs on the background executor with one request in flight and a latest-wins diff on the
+  next tick. The daemon remains authoritative and conflict handling is unchanged.
+- **The per-client daemon loop is a read loop.** Shell bootstrap and pane-exit waits are queued to
+  a fixed worker pool; responses carry the request id. This preserves per-request concurrency while
+  removing the stall that made resize/close wait behind a slow shell.
+- **The watchdog replaces point-in-time guesswork, not the event loop.** A heartbeat plus a
+  750 ms threshold catches a real stall while ignoring the roughly 500 ms cadence of an idle
+  blinking cursor. An App Nap activity assertion was tried and removed: the next incident showed
+  the app was painting while the window was being recorded by system `screencapture`, so a
+  lifetime power assertion would be an unproven behavioural change. The observation is recorded,
+  not hidden.
 
 ## Verification
 
@@ -112,6 +176,17 @@ stale-payload guard. The full gate, package and manual install/recording remain.
 | `python3 scripts/visual_test.py … --input drag:480,282,480,430` | passed | `tmp/visual-163-drag5`: divider moved down, no panic; the exact fraction is unit-tested |
 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-ui --lib split_tree` | passed | 11 tests, including three divider-boundary regressions |
 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (330); 19 verifier checks; no Cactus prompt |
+| `cargo test -p nexus-ui --lib` | passed | 287 tests, including the two new `split_axis_child_widths_*` tests |
+| `cargo test -p nexus-daemon --tests` | passed | Layout unit tests and 7 real-daemon lifecycle tests with the worker pool |
+| `cargo clippy -p nexus-ui -p nexus-daemon -p nexus-client -p nexus-app --all-targets` | passed | No warnings |
+| `scripts/check.sh` | passed | `CHECK_EXIT=0` for all features after the follow-up; log `tmp/check-iter163-followup.log` |
+| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332) rebuilt with the follow-up; 19 verifier checks |
+| live `sample`/`ps`/data capture during the second freeze | captured | `tmp/hang-iter163b-005120/`: main thread idle, workers waiting, panes and sessions intact |
+| system-log correlation (`screencapture`, `tccd`, `replayd`) | captured | Nexus window captured twice (52286, 70409); app log resumes when `screencapture` exits at 21:51:15.768 |
+| controlled `screencapture -v -l72363 -V8` | failed | `SCStreamErrorDomain -3801`: screen-capture consent/terms declined or not key |
+| `cargo clippy -p nexus-app -p nexus-ui --all-targets` | passed | No warnings after removing the App Nap assertion and raising the threshold |
+| `scripts/check.sh` (second run) | passed | `CHECK_EXIT=0`; log `tmp/check-iter163-followup2.log` |
+| `./scripts/package-macos.sh` (second run) | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332) without the App Nap assertion; 19 verifier checks |
 
 **Pre-existing errors:** none observed on the base commit.
 
@@ -131,6 +206,9 @@ stale-payload guard. The full gate, package and manual install/recording remain.
   (`crates/nexus-ui/src/split_tree.rs`).
 - The divider lagged the pointer by the divider pixels — test
   `split_drag_fraction_removes_the_divider_pixels` (`crates/nexus-ui/src/workspace.rs`).
+- A horizontal split/close resized the PTY against every animating spring frame, reflowing the whole
+  history (`128 → 85 → 69 → 59`) — tests `split_axis_child_widths_match_the_renderer_flex_contract`
+  and `split_axis_child_widths_use_the_post_removal_equal_share` (`crates/nexus-ui/src/workspace.rs`).
 
 ## Commands
 
@@ -147,29 +225,46 @@ NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-ui --lib tab_title
 ```
 
 **Manual verification:**
-1. Install build 330 and launch it.
-2. Open one tab, `Split Down` twice, focus the middle pane, close it with the header `×`.
-3. The middle card should shrink once; the two survivors and their gap should move continuously,
+1. Install the follow-up build and launch it.
+2. Open one tab with 200+ completed blocks, `Split Right`, then close one pane. The daemon log must
+   contain exactly one `columns` value per pane at the start of the motion and none after the first
+   spring frame; the window must never log `ui_stall`.
+3. Open one tab, `Split Down` twice, focus the middle pane, close it with the header `×`.
+4. The middle card should shrink once; the two survivors and their gap should move continuously,
    with no second jump after the card disappears. Repeat with `Split Right` for parity. The last
    output row must stay visible during the motion and after it, with a few pixels of air above the
    composer.
-4. Open a tab whose title is longer than the pill: the first character and the trailing `…` must
+5. Open a tab whose title is longer than the pill: the first character and the trailing `…` must
    stay inside the pill.
-5. Drag a divider in a two- and three-pane split: the ratio must follow the pointer, with no
+6. Drag a divider in a two- and three-pane split: the ratio must follow the pointer, with no
    panic; a stale drag after a close must do nothing.
-6. Switch horizontal ↔ vertical tabs and confirm the existing instant switch still works.
+7. Use a 2 s `.zshenv` profile and split repeatedly: typing, resize and close must stay responsive
+   while the shell starts.
 
 ## Not done and limitations
 
 | Item | Reason | Evidence |
 |---|---|---|
-| Frame-by-frame recording of the close | The visual harness could not attach to an on-screen window in this environment; app-render frames were static. | `tmp/visual-163-close/` |
+| Frame-by-frame recording of the close and the new target reflow | The visual harness could not attach to an on-screen window in this environment; app-render frames were static. The target logic is unit-tested, but the one-`columns`-per-pane claim needs a real run. | `tmp/visual-163-close/`, working document §4.9.10 |
 | Animated tab mode switch and show/hide | Product/design follow-up; independent of the close fix. | Working document §6.4 |
 | Real install + manual close check | Requires the user's live session; the package is ready. | `dist/Nexus Terminal.app` |
 | Balance-ratio drag parity with Rex | The boundary drag is fixed and works; exact divider-offset compensation and a snap-to-equal gesture are not implemented. | Working document §4.8 |
+| Height target for vertical splits | Width is the user-visible Rex gap; rows still use the existing deferred/debounced path until the composer footer height is measured exactly. | Working document §4.9.5 step 6 |
+| System window-recording freeze | The app stays alive and painting; the recording is performed by macOS `screencapture`/ScreenCaptureKit, and the later attempt failed with the capture-consent error `-3801`. App-side workaround is display recording; a renderer-level fix would require changing the third-party GPUI Metal layer and is not justified by one incident. | Working document §4.9.11 |
 
 ## Notes for the next iteration
 
+- Install the follow-up build and verify the horizontal split/close at normal speed. If a residual
+  settle shift appears, the debug line `split target width differs from settled viewport` reports
+  the exact pixel delta, which points at the 2 px card-border constant.
+- If the two-minute freeze recurs, the `ui_stall` warning plus `screencapture`/`screencaptureui`/
+  `replayd` and `SCStreamErrorDomain` in the system log will show whether it is the capture pipeline
+  again. A WindowServer/SkyLight stall still needs `spindump` for the same interval.
+- Window recording of this GPU-rendered window is not reliable on macOS 26/27 in this environment.
+  Record the display (`screencapture -v -D1` or the full-screen picker), and accept the capture
+  consent dialog before blaming the app; the app sample and heartbeat stay healthy during capture.
+- The daemon `WaitPane` worker blocks one pool thread per active wait. If many CLI waits ever
+  coexist, replace the condvar wait with a completion callback instead of enlarging the pool.
 - Install build 329 and verify the vertical middle close at normal speed; if a residual step is
   visible, the next measurement is the PTY `rows` value per frame (the resize is now live, so a
   step would point at the debounce boundary, not the divider).
