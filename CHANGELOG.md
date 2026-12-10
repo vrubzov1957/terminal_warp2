@@ -18,6 +18,19 @@
   `start=1 end=3` for a six-row frame, one visible bar. After: `dirty_full=false`, `dirty_rows=6`,
   extent `start=1 end=8`, six bars with counters advancing.
 
+- **Every block keeps its first output row.** The block was anchored at `cursor + 1` after the
+  shell echo had already advanced the cursor, so `seq`, `brew` and the six-row probes started at
+  the second or third row. The anchor now comes from the last trusted `OSC 133;A` prompt row
+  (`prompt + 1`); the `C` marker can still move it down for shells that echo on a separate line.
+  The prompt/echo row stays block chrome, so the Warp-style block layout is unchanged.
+- **App updates replace a stale daemon.** The GUI now compares the daemon's process start time with
+  the installed daemon binary's mtime. A same-version daemon that predates the package is retired
+  and respawned (the CLI only replaces an idle one), so an old daemon can no longer mask session
+  fixes after an update.
+- **Packaging no longer blocks on the optional Cactus runtime.** The Cactus/Needle probe runs only
+  when the `cactus` feature is enabled, and it is non-interactive: a missing cache prints the
+  explicit setup command and the build continues without local command tips.
+
 # Iteration 161 — oh-my-zsh-quality completion and command highlighting
 
 - **Tab is context-aware.** The composer now knows the command word, the argument index and the

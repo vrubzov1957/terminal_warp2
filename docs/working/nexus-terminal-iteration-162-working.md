@@ -1,9 +1,9 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: in progress (wrapper + extent layers shipped; late-anchor fix in the working tree; packaging + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 21:05
+> Document status: in progress (wrapper + extent + late-anchor fixes ready; daemon update + packaging fixes ready; packaging + real brew pending)
+> Started: 2026-12-10 · Last updated: 2026-12-10 21:40
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
-> `git status`. The wrapper fix and the extent rule are shipped; the late-anchor fix is ready to package.
+> `git status`. The wrapper, extent and late-anchor fixes are ready; the daemon update and packaging fixes are in the working tree.
 
 ## 1. Task
 
@@ -524,6 +524,36 @@ protocol, so an old daemon survives an app update and masks the session fixes. T
 stopped for the test; a build-id/started-at staleness check is the follow-up (client-server parity
 with Rex).
 
+### 4.12 Daemon update detection (client/server parity)
+
+The packaged test exposed a second, operational defect: the GUI attached to a daemon process that
+started at 08:52 while the installed daemon binary was from 19:31. `DaemonInspection::is_outdated`
+compared only the protocol and the semver, and both were `4` / `0.1.159`, so the old process
+survived the app update and masked every session fix. Rex avoids this by versioning its server
+bundle and starting the matching build.
+
+Fix: `DaemonInspection` now carries the daemon's `started_at_unix_ms` (already present in
+`Welcome` and `ServerStatus`, so no protocol change). A same-version daemon is outdated when it
+started before the installed daemon binary's mtime. The GUI keeps its `ReplaceOutdated` policy
+(stop and respawn, then restore the daemon-owned layout); the CLI keeps `IdleOnly` and refuses to
+kill a busy daemon. The retirement logs `retiring an outdated daemon (older protocol, version, or binary)` with
+the pid, start time and version. The pure predicate is pinned by
+`daemon_started_before_the_installed_binary_is_outdated`.
+
+This is deliberately the smallest correct check: it cannot downgrade a daemon that started after
+the installed binary, and it does not require a new wire field. A build-id field can replace the
+mtime heuristic later if package installers ever preserve mtimes.
+
+### 4.13 Non-interactive packaging
+
+`scripts/package-macos.sh` called `prepare-cactus-needle.sh` unconditionally, so a default package
+(the `cactus` feature is off) still asked the Cactus license question and could acquire the
+optional runtime. The call is now gated by `bundle_feature_enabled cactus`, and the helper is
+invoked with `NEXUS_CACTUS_NONINTERACTIVE=1` and stdin from `/dev/null`. With the feature off,
+packaging never probes, prompts or stages the runtime; with it on, a missing cache prints the
+explicit `NEXUS_ACCEPT_CACTUS_LICENSE=1` setup command and the build continues without local
+command tips.
+
 ## 5. Work plan
 
 - [x] Map the pipeline and the wakeup/render gates in code.
@@ -542,6 +572,9 @@ with Rex).
   `/Applications/Nexus Terminal.app`.
 - [x] Trace the first-row loss on the packaged daemon backend; anchor the block at the last
   trusted `A` prompt row instead of `cursor + 1`.
+- [x] Retire a same-version daemon that started before the installed binary (GUI
+  `ReplaceOutdated`, CLI `IdleOnly`).
+- [x] Keep packaging non-interactive and skip the Cactus runtime unless the feature is enabled.
 - [ ] Real `brew upgrade` smoke test on the installed build — follow-up.
 - [x] Study libghostty-vt 1.0.2 sources in a temp checkout: `wrap`/`wrap_continuation`,
   `Terminal.linefeed`, render-state FULL-on-scroll, `ghostty_render_state_clean`.
@@ -629,6 +662,8 @@ with Rex).
 | 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | 95 tests, including the two late-anchor regressions |
 | 2026-12-10 | `python3 scripts/visual_test.py --daemon ...` (debug app + daemon, pty 128x31) | passed | `seq 1 40` 40 lines first `1`; `sync 8` 10 lines starting with the Ruby warning |
 | 2026-12-10 | `scripts/check.sh` (final, after the late-anchor fix) | passed | `CHECK_EXIT=0` |
+| 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-client --lib` | passed | 18 tests, including `daemon_started_before_the_installed_binary_is_outdated` |
+| 2026-12-10 | `bash -c ... bundle_feature_enabled cactus` | passed | `cactus` is off by default and on only when `NEXUS_BUNDLE_EXTRA_FEATURES` names it; packaging skips the license probe when off |
 
 ## 9. Step log
 

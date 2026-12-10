@@ -81,6 +81,9 @@ pub struct DaemonInspection {
     pub required_protocol: u32,
     pub product_version: String,
     pub pid: u32,
+    /// Process start time. Compared with the installed daemon binary's mtime so a GUI update
+    /// retires a daemon that was started from the previous package.
+    pub started_at_unix_ms: i64,
     pub panes: usize,
     pub alive_panes: usize,
     /// Connected data clients, excluding the short-lived inspection connection.
@@ -106,8 +109,35 @@ impl DaemonInspection {
     pub fn is_outdated(&self) -> bool {
         self.protocol < self.required_protocol
             || (self.protocol == self.required_protocol
-                && version_is_older(&self.product_version, nexus_ipc::paths::product_version()))
+                && (version_is_older(&self.product_version, nexus_ipc::paths::product_version())
+                    || self.started_before_installed_binary()))
     }
+
+    /// A same-version daemon can still predate the installed package: the app bundle is replaced
+    /// in place while the old process keeps running. The process start time is older than the
+    /// daemon binary's mtime exactly in that case; a daemon started after the install (the normal
+    /// fresh launch) is kept.
+    fn started_before_installed_binary(&self) -> bool {
+        if self.endpoint.starts_with("ssh://") || self.started_at_unix_ms <= 0 {
+            return false;
+        }
+        let Some(binary) = daemon_binary() else {
+            return false;
+        };
+        let Ok(modified) = std::fs::metadata(&binary).and_then(|metadata| metadata.modified())
+        else {
+            return false;
+        };
+        let Ok(modified) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let modified_ms = i64::try_from(modified.as_millis()).unwrap_or(i64::MAX);
+        started_before_binary(self.started_at_unix_ms, modified_ms)
+    }
+}
+
+fn started_before_binary(started_at_unix_ms: i64, binary_modified_unix_ms: i64) -> bool {
+    started_at_unix_ms > 0 && started_at_unix_ms < binary_modified_unix_ms
 }
 
 #[must_use]
@@ -344,6 +374,10 @@ pub fn inspect_daemon(endpoint: &str) -> Result<Option<DaemonInspection>, Daemon
                 pid: status
                     .as_ref()
                     .map_or_else(|| client.inner.welcome.pid, |status| status.pid),
+                started_at_unix_ms: status.as_ref().map_or_else(
+                    || client.inner.welcome.started_at_unix_ms,
+                    |status| status.started_at_unix_ms,
+                ),
                 panes: status.as_ref().map_or(0, |status| status.panes),
                 alive_panes: status.as_ref().map_or(0, |status| status.alive_panes),
                 clients: status
@@ -401,6 +435,7 @@ fn inspect_incompatible(
             required_protocol: nexus_ipc::PROTOCOL_VERSION,
             product_version: status.product_version,
             pid: status.pid,
+            started_at_unix_ms: status.started_at_unix_ms,
             panes: status.panes,
             alive_panes: status.alive_panes,
             clients: status.clients.saturating_sub(1),
@@ -420,6 +455,7 @@ fn inspection_from_control(endpoint: &str, reply: ControlReply) -> DaemonInspect
         required_protocol: nexus_ipc::PROTOCOL_VERSION,
         product_version: reply.product_version,
         pid: reply.pid,
+        started_at_unix_ms: 0,
         panes: reply.panes,
         alive_panes: reply.alive_panes,
         clients: reply.clients,
@@ -547,6 +583,12 @@ fn retire_outdated_daemon(
     if !info.is_outdated() {
         return Ok(());
     }
+    tracing::info!(
+        pid = info.pid,
+        started_at_unix_ms = info.started_at_unix_ms,
+        product_version = %info.product_version,
+        "retiring an outdated daemon (older protocol, version, or binary)"
+    );
     if policy == StalePolicy::IdleOnly {
         // The daemon checks idleness and shuts down under one lock, so a client cannot attach
         // between our inspection and the stop.
@@ -2144,6 +2186,7 @@ mod tests {
             required_protocol: 4,
             product_version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: 1,
+            started_at_unix_ms: 0,
             panes: 1,
             alive_panes: 1,
             clients: 0,
@@ -2221,6 +2264,14 @@ mod tests {
         let daemon = contents.join("MacOS").join("nexus-daemon");
         assert_eq!(server_app_bundle(&daemon), Some(server_app));
         std::fs::remove_dir_all(root).expect("remove helper app");
+    }
+
+    #[test]
+    fn daemon_started_before_the_installed_binary_is_outdated() {
+        assert!(started_before_binary(1_000, 2_000));
+        assert!(!started_before_binary(2_000, 2_000));
+        assert!(!started_before_binary(3_000, 2_000));
+        assert!(!started_before_binary(0, 2_000));
     }
 
     #[test]

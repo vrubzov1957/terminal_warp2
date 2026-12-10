@@ -12,7 +12,10 @@ daemon test then exposed a third, independent defect: every block dropped its fi
 because the block was anchored at `cursor + 1` after the echo had already scrolled the cursor
 down. That is fixed by anchoring at the last trusted `OSC 133;A` prompt row (`prompt + 1`); the
 real `brew upgrade` smoke test remains. The manual follow-up also traced the earlier row loss and
-the unreliable Ctrl+C to the diagnostic probes, not the product (see the follow-up sections).
+the unreliable Ctrl+C to the diagnostic probes, not the product. Two operational fixes are
+included: the GUI now retires a same-version daemon that started before the installed binary, and
+packaging no longer prompts for the optional Cactus runtime unless its feature is enabled (see the
+follow-up sections).
 
 The first defect — a missing render-state acknowledgement in the Ghostty wrapper — explained the
 original one-row freeze and is fixed. The packaged build test then showed a **second layer**: on a
@@ -70,6 +73,8 @@ Details: working document §4.7, §4.10 and §8.1.
 | `crates/nexus-vt-ghostty/src/lib.rs` | modified | FFI binding for `ghostty_render_state_clean`; acknowledge a consumed dirty frame in `dirty()` so FULL does not stick. |
 | `crates/nexus-vt-ghostty/tests/dirty_tracking.rs` | new | Dirty-state consumption and six-row in-place redraw regressions. |
 | `crates/nexus-session/src/ghostty_surface.rs` | modified | Second layer: bottom-row extent on a scroll, truthful scroll accounting in `write_tracked`, the in-place/scrolling-frame regressions, and the late-anchor fix (`last_prompt_absolute_line`; block starts at `prompt + 1`). |
+| `crates/nexus-client/src/lib.rs` | modified | Same-version daemon staleness: compare the daemon's `started_at_unix_ms` with the installed daemon binary's mtime; the GUI retires it (`ReplaceOutdated`), the CLI stays idle-only. |
+| `scripts/package-macos.sh`, `scripts/prepare-cactus-needle.sh` | modified | Packaging is non-interactive and skips the Cactus/Needle probe unless the `cactus` feature is enabled. |
 | `docs/working/nexus-terminal-iteration-162-working.md` | new | Research record, evidence and the verified fix. |
 | `docs/iteration_reports/nexus-terminal-162-report.md` | new | This report. |
 | `CHANGELOG.md` | modified | Iteration 162 entry. |
@@ -260,13 +265,32 @@ daemon binary was from 19:31. The client compares only semver/protocol, so an ol
 an app update and masks the session fixes. The daemon was stopped for the test; a build-id or
 started-at staleness check is the follow-up (Rex-style client/server update).
 
+## Follow-up: daemon update detection and packaging (2026-12-10)
+
+The packaged test attached to a daemon started at 08:52 while the installed daemon binary was
+from 19:31. `is_outdated` compared only protocol and semver, so the old process survived the app
+update and masked the session fixes. `DaemonInspection` now carries the daemon's
+`started_at_unix_ms` (already in `Welcome`/`ServerStatus`, no protocol change); a same-version
+daemon that started before the installed daemon binary is retired. The GUI keeps
+`ReplaceOutdated` (stop, respawn, restore layout), the CLI keeps `IdleOnly`, and the retirement
+logs `retiring an outdated daemon (older protocol, version, or binary)`. Test:
+`daemon_started_before_the_installed_binary_is_outdated`.
+
+Packaging called `prepare-cactus-needle.sh` unconditionally, so a default package still asked the
+Cactus license question and could acquire the optional runtime. The call is now gated by
+`bundle_feature_enabled cactus` and runs with `NEXUS_CACTUS_NONINTERACTIVE=1` and stdin from
+`/dev/null`. With the feature off, packaging never probes or prompts; with it on, a missing cache
+prints the explicit setup command and the build continues without local command tips.
+
+Verification: `nexus-client` lib tests (18) pass; the packaging feature gate was checked in bash.
+
 ## Notes for the next iteration
 
 - Package the late-anchor fix, install it with the daemon stopped, and run
   `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once, capturing the pane performance sample. The
   corrected probes already pass on the daemon backend at `pty=128x31`.
-- Add a build-id (or started-at vs binary mtime) staleness check so a GUI update retires an older
-  daemon automatically; until then, stop the daemon once after installing a new build.
+- The same-version daemon staleness check is implemented (started-at vs binary mtime). A build-id
+  field can replace the mtime heuristic later if package installers ever preserve mtimes.
 - If a genuine FULL report (resize, reflow, `clear`) is ever observed mid-block in the field, the
   cursor-bounded extent is still correct for it; only consider a defensive "unknown damage"
   fallback if a real reproducer appears — do not add it speculatively.

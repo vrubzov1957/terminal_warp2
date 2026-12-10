@@ -61,8 +61,14 @@ command -v python3 >/dev/null 2>&1 ||
   fail "python3 is required for the post-package verifier" "install Python 3 and make sure 'python3' resolves"
 
 cd "$ROOT"
-if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
-  echo "[nexus-cactus] packaging without local command tips" >&2
+# The Cactus/Needle runtime is only relevant when the `cactus` feature is compiled in. The
+# default package has it off, so do not probe, prompt for a license, or acquire anything.
+# When it is enabled, packaging stays non-interactive: the helper prints the explicit setup
+# command and the build continues without local command tips.
+if bundle_feature_enabled cactus; then
+  if ! NEXUS_CACTUS_NONINTERACTIVE=1 "$ROOT/scripts/prepare-cactus-needle.sh" < /dev/null; then
+    echo "[nexus-cactus] packaging without local command tips" >&2
+  fi
 fi
 # Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.

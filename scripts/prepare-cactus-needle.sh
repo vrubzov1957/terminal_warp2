@@ -116,7 +116,7 @@ fi
 # NEXUS_ACCEPT_CACTUS_LICENSE=1, that is the explicit consent. Otherwise ask only on an interactive
 # terminal; CI and noninteractive runs never accept legal terms implicitly.
 if [[ "${NEXUS_ACCEPT_CACTUS_LICENSE:-0}" != "1" ]]; then
-  if [[ ! -t 0 ]]; then
+  if [[ "${NEXUS_CACTUS_NONINTERACTIVE:-0}" == "1" || ! -t 0 ]]; then
     cat >&2 <<MSG
 [nexus-cactus] optional runtime/model are not cached.
 Review third_party/cactus/LICENSE-CACTUS, then run:
