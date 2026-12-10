@@ -53,9 +53,13 @@ packaged apps launch. The branch is merged into `main`.
 11. **Packaged app launch** — **done**. The macOS bundle and Windows portable folder both launch,
     start their own daemon, and report `0.1.159`. The Windows close/relaunch acceptance reuses the
     same daemon and pane topology.
-12. **Documentation** — **done**. The working document records the transport, measurements, pipe
-    hang, package gating and final evidence. ADR-0067 and ADR-0068 record the remote transport and
-    version decisions. The changelog has a 156K entry.
+12. **Windows composer and block polish** — **done**. A trailing backslash in a Windows path is no
+    longer a warning; block diagnostics moved from a separate yellow row into the compact status
+    header; PowerShell and cmd.exe builtins keep `cd ` green; the GUI spawns `ssh` without a
+    console window; and settings toggles no longer animate from off when a page is opened.
+13. **Documentation** — **done**. The working document records the transport, measurements, pipe
+    hang, package gating, Windows polish and final evidence. ADR-0067 and ADR-0068 record the
+    remote transport and version decisions. The changelog has a 156K entry.
 
 ## Changed and new files
 
@@ -63,18 +67,20 @@ packaged apps launch. The branch is merged into `main`.
 |---|---|---|
 | `crates/nexus-ipc/src/platform.rs` | modified | `LocalStream::{Unix,Tcp}`, TCP connect, shared timeout/shutdown contract. |
 | `crates/nexus-ipc/src/lib.rs` | modified | Protocol fixtures use `CARGO_PKG_VERSION`; transport tests. |
-| `crates/nexus-client/src/remote.rs` | modified | Per-host forward selection, `capture_command`, tunnel retry, endpoint discovery. |
+| `crates/nexus-client/src/remote.rs` | modified | Per-host forward selection, `capture_command`, tunnel retry, silent `ssh`. |
 | `crates/nexus-client/src/lib.rs` | modified | `DaemonClient::from_stream`, remote inspection, version comparison tests. |
 | `crates/nexus-cli/src/commands/layout.rs` | modified | Remote `new`/`run`/`split`, remote shell/home and endpoint. |
 | `crates/nexus-cli/src/context.rs` | modified | `is_remote`, `remote_host_id`, `tcp://` and `ssh://` resolution. |
-| `crates/nexus-cli/src/commands/server.rs` | modified | Remote install/update through `capture_command`. |
+| `crates/nexus-cli/src/commands/server.rs` | modified | Remote install/update through `capture_command` and silent `ssh`. |
 | `crates/nexus-daemon/tests/daemon_client.rs` | modified | Cross-platform daemon e2e and backticked `AF_UNIX` doc. |
 | `crates/nexus-cli/tests/cli_daemon.rs` | modified | Cross-platform CLI e2e and socket-readiness wait. |
 | `crates/nexus-vt-ghostty/src/lib.rs` | modified | Associated style/color helpers so all-features clippy is clean. |
-| `crates/nexus-ui/src/workspace.rs` | modified | Removed dead theme/duplicate helpers left by iteration 159; `map_or_default`. |
-| `crates/nexus-ui/src/pane.rs` | modified | `inspect` instead of `map`, explicit semicolon. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Removed dead theme/duplicate helpers; static settings toggles; `map_or_default`. |
+| `crates/nexus-ui/src/pane.rs` | modified | `inspect` instead of `map`; diagnostics in the header; no diagnostics row. |
 | `crates/nexus-app/src/main.rs` | modified | Backticked `AppKit` in the quit-path comment. |
+| `crates/nexus-domain/src/command.rs` | modified | Windows trailing-backslash advisory suppressed; shorter message. |
 | `crates/nexus-domain/Cargo.toml` | modified | Dropped the unused `smallvec` dependency. |
+| `crates/nexus-ergonomics/src/lib.rs` | modified | PowerShell/cmd builtins so `cd ` stays valid; regression tests. |
 | `crates/nexus-ergonomics/Cargo.toml` | modified | Dropped the unused `nexus-picker` dependency. |
 | `crates/nexus-intelligence/Cargo.toml` | modified | Dropped the unused `percent-encoding` dependency. |
 | `crates/nexus-picker/Cargo.toml` | modified | Dropped the unused `nexus-domain` dependency. |
@@ -153,6 +159,10 @@ packaged apps launch. The branch is merged into `main`.
   stateless invocation.
 - The temporary real server was left clean: helper and user service removed, `prod-linux` host
   entry deleted.
+- Windows polish: `nexus-domain` and `nexus-ergonomics` suites passed (102 and 36 tests), including
+  the Windows trailing-backslash and `cd ` builtin regressions; the 0.1.159 composer screenshot
+  shows `cd ` green; the settings page renders with static toggles; the close/relaunch acceptance
+  still reports `daemon_pid_reused=true` and `matches_run1=true`.
 
 ## Commands
 
@@ -173,8 +183,8 @@ scripts/windows-check.sh --mode package --ref feature/156k-remote-parity --force
 
 # Windows suites
 "C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && \
-  scripts/cargo-nexus.sh test -p nexus-ipc && \
-  scripts/cargo-nexus.sh test -p nexus-client && \
+  scripts/cargo-nexus.sh test -p nexus-domain -p nexus-ergonomics && \
+  scripts/cargo-nexus.sh test -p nexus-ipc -p nexus-client && \
   scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client && \
   scripts/cargo-nexus.sh test -p nexus-cli --test cli_daemon"
 

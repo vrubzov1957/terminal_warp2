@@ -21,6 +21,15 @@
   ships a surface the binary cannot load.
 - **The Linux helper build provisions its own tools.** `cargo-zigbuild` and a repo-local Zig are
   installed on demand, so `package-windows` no longer stops with a manual-install hint.
+- **Windows block chrome is quieter and more compact.** A trailing backslash in a Windows path is
+  no longer a warning, and block diagnostics live in the one-line status header instead of a
+  separate yellow row that shifted the terminal grid.
+- **Windows command highlighting knows its shells.** PowerShell and cmd.exe builtins/aliases keep
+  `cd ` green after the argument separator instead of flipping to red.
+- **Background SSH probes stay invisible.** The GUI spawns `ssh` with `CREATE_NO_WINDOW`, so host
+  checks no longer flash empty console windows on Windows 11.
+- **Settings toggles are static on page open.** The knob renders at its final position, so
+  navigating between settings pages cannot animate an enabled toggle from off.
 
 # Iteration 156FG — Multiplatform local daemon
 
