@@ -140,7 +140,8 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   (`tmp/visual-161-qo4/`), and `path_matching_normalizes_separators_in_query_and_path` covers the
   Windows separator fix. `quick_open_local_filter_answers_typing_immediately` covers the matcher and
   the result cap.
-- macOS package: `scripts/package-macos.sh` passed and `verify-package.py` reported 19 checks plus
+- macOS package at `32943b1`: build 317; `scripts/package-macos.sh` passed and `verify-package.py`
+  reported 19 checks plus
   the archive; `0.1.159 (312)` and `Resources/completions` are present.
 - Windows bench at `aaa7dbb`: `cargo test -p nexus-ergonomics` passed 45 tests (the Unix-only
   PATH scan is skipped); `scripts/windows-check.sh --mode app` built the Ghostty app in 76 s.
@@ -149,8 +150,9 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   the native parameters through `TabExpansion2`, `docker compose ` matched the macOS list, `cd `
   and `touch ` listed directories with the `\\` separator in accent semibold and descended on a
   single match, and `zznotacmd` was red. Screenshots: `tmp/win161-{cd,touch,docker,compose,sleep,unknown,gci,git}/`.
-- Windows package: `scripts/windows-check.sh --mode package` passed `verify-package.py` with 16
-  checks plus the archive; `Resources/completions` and `ghostty-vt.dll` are in the portable folder.
+- Windows package at `32943b1`: `scripts/windows-check.sh --mode package` passed `verify-package.py`
+  with 16 checks plus the archive; `Resources/completions` and `ghostty-vt.dll` are in the portable
+  folder.
 
 ## Lessons
 

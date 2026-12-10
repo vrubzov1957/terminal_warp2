@@ -163,9 +163,14 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | Windows visual (`tmp/win161-*`) | passed | `sleep` green via the PowerShell alias catalog; `Get-ChildItem -` lists native parameters; `docker compose ` nested; `cd `/`touch ` directories with `\\`, accent + semibold; unknown red |
 | 2026-12-10 | macOS visual: Cmd+T untouched and `crates/ne` (`tmp/visual-161-qo5`, `-qo6`) | passed | no panel until a query exists; `/` narrows paths and rows answer at once |
 | 2026-12-10 | macOS visual: Cmd+T `zzqqnope` (`tmp/visual-161-qo4`) | passed | `No matching files`, the panel stays visible |
-| 2026-12-10 | Windows: Quick Open `crates/ne`, `zzqqnope`, untouched (`tmp/win161c-qo-*`) | passed | `/` finds `crates\\…` rows; an untouched Cmd+T shows no panel, no-match shows `No matching files`; tests 45 + 279 + 6 |
-| 2026-12-10 | Windows `nexus-ui` | passed | 279 tests after porting the git-watch signature test to an enclosing repository (the bench home is a repo) |
+| 2026-12-10 | Windows: Quick Open `crates/ne`, `zzqqnope`, untouched (`tmp/win161c-qo-*`) | passed | `/` finds `crates\\…` rows; an untouched Cmd+T shows no panel, no-match shows `No matching files`; tests 45 + 280 + 6 |
+| 2026-12-10 | Windows `nexus-ui` | passed | 280 tests after porting the git-watch signature test to an enclosing repository (the bench home is a repo) |
 | 2026-12-10 | `nexus-ui` `composer_caret_shape_maps_every_configured_style` | passed | beam/block/underline map onto the patched gpui-base caret shape; the painter inverts only a lit block |
+| 2026-12-10 | `scripts/check.sh` at `32943b1` | passed | `CHECK_EXIT=0`; fmt, clippy, tests, all features and the dictionary validator |
+| 2026-12-10 | macOS package build 317 (`verify-package.py`) | passed | 19 checks, `dist/Nexus Terminal.app` and the unsigned zip |
+| 2026-12-10 | Windows `nexus-ergonomics` + `nexus-ui` + `nexus-workspace-search` at `32943b1` | passed | 45 + 280 + 6 tests |
+| 2026-12-10 | Windows visual at `32943b1` (`tmp/win161d-*`) | passed | Quick Open `/` rows and `Get-ChildItem -` parameters unchanged |
+| 2026-12-10 | Windows package at `32943b1` | passed | `verify-package.py` 16 checks, runnable folder + portable zip |
 | 2026-12-10 | `nexus-workspace-search` `path_matching_normalizes_separators_in_query_and_path` | passed | `crates/ne` and `crates\\ne` both score a `crates\\nexus-app\\src\\main.rs` path |
 
 ## 9. Step log
