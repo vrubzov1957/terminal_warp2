@@ -1206,7 +1206,7 @@ fn normalize_terminal_row_height(font_size: f32, line_height: f32, scale: f32) -
 }
 
 /// Zero or more whole terminal rows as pixels. Chrome that is *by design* a number of rows
-/// (the block status band, the command/output gap, the diagnostics pill) must use this instead
+/// (the block status band and the command/output gap) must use this instead
 /// of a raw `pt_/pb_/py_` value: a few stray pixels above each body would shift every following
 /// block off the row grid and reintroduce the clipped rows line scrolling exists to remove.
 fn timeline_row_span(rows: u32, row: Pixels) -> Pixels {
@@ -34705,9 +34705,9 @@ mod tests {
 
     #[test]
     fn iteration_154_chrome_rows_and_gaps_are_exact_row_multiples() {
-        // The status band and diagnostics pill are one whole row; the explicit command/output
-        // gap is zero. The visible command breathing room is half a row of padding above and
-        // below, whose two halves add up to exactly one row.
+        // The status band is one whole row and the explicit command/output gap is zero. The
+        // visible command breathing room is half a row of padding above and below, whose two
+        // halves add up to exactly one row.
         for row in [8.0, 10.0, 12.0, 12.5, 14.0, 16.0, 20.0] {
             let row_px = px(row);
             assert_eq!(

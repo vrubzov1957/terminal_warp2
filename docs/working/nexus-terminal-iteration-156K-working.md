@@ -295,3 +295,32 @@ staged artifact, so release jobs that download the helper do not pay the build c
   `status` 830 ms, `ls` 879 ms, `new` 858 ms, `capture` 845 ms. The GUI keeps one tunnel per host.
 - **Cleanup.** The helper and user service were removed from the temporary real Linux server and
   the `prod-linux` host entry was deleted. The WSL helper remains installed for the bench tests.
+
+## 16. Windows composer and block polish
+
+Four Windows reports were reproduced or traced after the first merge:
+
+1. **Trailing backslash false positive.** `PreparedCommand` treated the final `\` of a Windows
+   path (`cd terminal_warp2\`) as a line continuation. The advisory is now emitted only on
+   non-Windows hosts; the shell remains authoritative. The message was shortened to
+   `trailing backslash`.
+2. **Yellow diagnostics band.** Block diagnostics (unclosed quote, unbalanced brace, and the
+   trailing backslash above) were rendered as a separate warning row under the command. That row
+   shifted the terminal grid and made the first output row appear to flicker. Diagnostics now
+   append compactly to the one-line status header (`cwd · duration · exit · ⚠ …`), and the
+   separate row and its layout constant are gone.
+3. **`cd ` turned red after the space.** PowerShell and cmd.exe had an empty builtin list, so a
+   live prefix (`cd`) was green while typing and became `Missing` once a space followed. Both
+   shells now expose their builtins and aliases (`cd`, `dir`, `echo`, `set`, …); the Windows
+   regression test keeps `cd ` classified as `KnownBuiltin`.
+4. **Empty console windows on host checks.** The GUI's remote transport spawned `ssh.exe` with a
+   plain `Command`, which allocates a console window on Windows 11. The client and CLI now use
+   `nexus_process::silent_command("ssh")`, matching the other background probes.
+5. **Settings toggles flipped on navigation.** The toggle knob used `with_animation` keyed by the
+   element id; remounting a settings page restarted the 160 ms slide from the off position even
+   when the value was already on. The knob now renders at its final position immediately, so page
+   navigation cannot animate a value change.
+
+Verified on the Windows bench with the 0.1.159 build: the composer screenshot shows `cd ` green,
+the block header carries no separate yellow row, the settings page renders with static toggles, and
+the close/relaunch acceptance still reports `daemon_pid_reused=true` and `matches_run1=true`.
