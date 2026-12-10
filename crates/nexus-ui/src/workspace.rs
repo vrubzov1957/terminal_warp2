@@ -1489,6 +1489,10 @@ pub struct WorkspaceView {
     /// the motion instead of a delayed second jump.
     split_layout_animating: bool,
     pane_opacity: HashMap<PaneId, SpringValue>,
+    /// Header-control fade per pane. The right-side buttons are part of the focused pane chrome,
+    /// so they follow focus (and hover) with the same spring instead of popping when a split or
+    /// close moves focus to another pane.
+    pane_controls_opacity: HashMap<PaneId, SpringValue>,
     /// Whole-card fade for a closing pane, including its border and background. Kept separate
     /// from `pane_opacity` so the inactive dim does not leak into the close and the fade uses the
     /// snappier `close_config` rather than the slower focus spring.
@@ -2760,6 +2764,7 @@ impl WorkspaceView {
             split_motion: HashMap::new(),
             split_layout_animating: false,
             pane_opacity: HashMap::new(),
+            pane_controls_opacity: HashMap::new(),
             pane_close_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
             hovered_pane: None,
@@ -9334,6 +9339,7 @@ impl WorkspaceView {
                 pane.update(cx, |pane, _| pane.close_session());
             }
             self.pane_opacity.remove(&pane_id);
+            self.pane_controls_opacity.remove(&pane_id);
             self.pane_bounds.borrow_mut().remove(&pane_id);
             self.sync_tab_activity(cx);
             self.focus_active(window, cx);
@@ -9432,6 +9438,7 @@ impl WorkspaceView {
                 }
             }
             self.pane_opacity.remove(&transition.pane_id);
+            self.pane_controls_opacity.remove(&transition.pane_id);
             self.pane_close_opacity.remove(&transition.pane_id);
             self.pane_bounds.borrow_mut().remove(&transition.pane_id);
             self.split_motion
@@ -14100,6 +14107,21 @@ impl WorkspaceView {
         let index = self.active_tab;
         let bounds_map = Rc::clone(&self.pane_bounds);
         let hovered = self.hovered_pane == Some(pane_id);
+        // The right-side header controls are focused-pane chrome: a split dims the pane that
+        // shifts away and a close lights up the survivor. Drive them with a spring instead of a
+        // boolean so the buttons fade in and out with the same focus rhythm as the title.
+        let show_controls = (active || hovered) && closing.is_none();
+        let controls_target = if show_controls { 1.0 } else { 0.0 };
+        let controls = self
+            .pane_controls_opacity
+            .entry(pane_id)
+            .or_insert_with(|| SpringValue::new(controls_target, focus_config()));
+        controls.set_target(controls_target, reduce_motion);
+        moving |= controls.step(reduce_motion);
+        let controls_opacity = controls.position().clamp(0.0, 1.0);
+        if moving {
+            window.request_animation_frame();
+        }
         // The header slot always exists, so revealing the controls on hover never reflows the
         // terminal (a height change here would resize the PTY on every pointer move). The left
         // title is always present and dimmed with the inactive content; the right-side controls
@@ -14117,7 +14139,7 @@ impl WorkspaceView {
                 pane_id,
                 &pane,
                 active,
-                (active || hovered) && closing.is_none(),
+                controls_opacity,
                 if closing.is_some() {
                     1.0
                 } else {
@@ -14299,7 +14321,7 @@ impl WorkspaceView {
         pane_id: PaneId,
         pane: &Entity<PaneView>,
         active: bool,
-        show_controls: bool,
+        controls_opacity: f32,
         content_opacity: f32,
         frozen_width: Option<Pixels>,
         floating: bool,
@@ -14390,7 +14412,7 @@ impl WorkspaceView {
             .tabs
             .get(self.active_tab)
             .is_some_and(|tab| tab.maximized == Some(pane_id));
-        let button_opacity = if active { 0.82 } else { 0.52 };
+        let button_opacity = (if active { 0.82 } else { 0.52 }) * controls_opacity;
         let icon = |data: &'static [u8],
                     id: (&'static str, usize),
                     action: PaneHeaderAction,
@@ -14578,7 +14600,7 @@ impl WorkspaceView {
                         )
                     }),
             )
-            .when(show_controls, |this| {
+            .when(controls_opacity > 0.001, |this| {
                 this.child(
                     div()
                         .flex()

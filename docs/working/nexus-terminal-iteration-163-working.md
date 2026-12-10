@@ -1,7 +1,7 @@
 # Working document: iteration 163 — vertical split close has a second, un-animated layout step
 
-> Document status: in progress (target reflow, non-blocking mirror/daemon, bounded helper and heartbeat checked; screen-recording freeze diagnosed as an OS capture-pipeline event; build 332 rebuilt; a real split recording pending)
-> Started: 2026-12-10 · Last updated: 2026-12-11 02:45
+> Document status: in progress (target reflow, non-blocking mirror/daemon, bounded helper and heartbeat checked; screen-recording freeze diagnosed as an OS capture-pipeline event; build 332 rebuilt; header controls now fade with focus; a real split recording pending)
+> Started: 2026-12-10 · Last updated: 2026-12-11 04:20
 > This is the iteration's memory. It records what is verified in code and what still needs a frame
 > trace; it does not describe intentions as done.
 
@@ -32,6 +32,7 @@
 | 21 | Make layout sync and pane spawn non-blocking | `layout_sync_tick` never waits on the daemon on the GPUI thread; a shell spawn cannot head-of-line-block layout/close | done | §4.9.10; daemon lifecycle tests green |
 | 22 | Bound the remote-helper SSH worker | Connect/read/overall timeouts; BatchMode; no TTY; result logged with duration; never on the UI thread | done | §4.9.10 |
 | 23 | Diagnose the second freeze during window recording | App state, capture process and logs correlate; no app deadlock claimed | done | §4.9.11, `tmp/hang-iter163b-005120/` |
+| 24 | Fade pane header controls with focus | Split/close fades the buttons of the pane losing or gaining focus instead of popping the whole block | done | §4.9.12 |
 
 ## 2. Initial repository state
 
@@ -609,6 +610,24 @@ Verdict:
 The App Nap activity assertion added in §4.9.10 was removed again: the app was painting during the
 freeze, no App Nap log exists, and a lifetime power assertion is not justified without evidence.
 
+#### 4.9.12 Header controls fade with focus (2026-12-11 04:20)
+
+A Rex comparison found one remaining chrome pop in the split/close flow: the right-side pane header
+controls (split right/down, float, maximize, close) switched between their active and inactive
+opacity in one frame, and the whole block was mounted/unmounted by a boolean. The left title already
+dimmed through `pane_opacity`, so the controls visually disagreed with it.
+
+The controls now own a per-pane `SpringValue` (`pane_controls_opacity`) with target `1.0` while the
+pane is active or hovered and `0.0` otherwise, using the same `focus_config` as the title. The block
+stays mounted while the spring is above `0.001`, so:
+
+- a split that moves focus to the new leaf fades the old pane's buttons out instead of popping them;
+- a close that gives focus to a survivor fades that survivor's buttons in;
+- ordinary hover still reveals the buttons, but through the same fade.
+
+The state is dropped with `pane_opacity` when a close finalizes or a lone leaf closes. No layout or
+PTY contract changes: the header slot keeps its height, only paint opacity animates.
+
 ## 5. Work plan
 
 - [x] Read the close path and the previous Rex notes.
@@ -870,6 +889,7 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 | 2026-12-11 02:40 | `cargo clippy -p nexus-app -p nexus-ui --all-targets` | passed | No warnings after removing the unproven App Nap assertion and raising the heartbeat threshold |
 | 2026-12-11 02:45 | `scripts/check.sh` | passed | `CHECK_EXIT=0` for all features; log `tmp/check-iter163-followup2.log` |
 | 2026-12-11 02:48 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332) rebuilt without the App Nap assertion; 19 verifier checks |
+| 2026-12-11 04:25 | `scripts/check.sh` | passed | `CHECK_EXIT=0` after the header-control fade; log `tmp/check-iter163-followup3.log` |
 
 ## 9. Step log
 
@@ -911,6 +931,10 @@ and a frame timestamp. Then compare the last animated frame with the next one.
   controlled attempt failed with `SCStreamErrorDomain -3801` (capture consent). Raised the heartbeat
   threshold above the cursor-blink cadence and removed the App Nap assertion as unproven; recorded
   the finding as §4.9.11.
+- 2026-12-11 04:20 — Added the header-control fade (§4.9.12): `pane_controls_opacity` springs the
+  right-side buttons to zero when a split moves focus away and back to full when a close gives
+  focus to a survivor; hover uses the same fade. The block is mounted while opacity is non-zero.
+  Recorded as item 24 of the report follow-up.
 
 ### 9.1 References
 

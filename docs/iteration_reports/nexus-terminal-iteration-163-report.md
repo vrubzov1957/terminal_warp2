@@ -94,12 +94,17 @@ of the new build remains.
     alive and painting; two system `screencapture` recordings of the Nexus window bracket the
     event, and the app log resumes when the recorder exits. A later attempt failed with
     `SCStreamErrorDomain -3801` (capture consent). Recorded in working document §4.9.11.
+22. **Fade the pane header controls with focus** — **done** (follow-up correction). A per-pane
+    `pane_controls_opacity` spring drives split/float/maximize/close buttons to zero when a split
+    moves focus away and back to full when a close gives focus to a survivor; the block stays
+    mounted while the opacity is above `0.001`, so the buttons fade instead of popping. Hover uses
+    the same fade. Recorded in working document §4.9.12.
 
 ## Changed and new files
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/nexus-ui/src/workspace.rs` | modified | Divider rule keeps the survivors' gap; title cache + measured ellipsis; tree-derived target widths for split/close/restore; background layout mirror. |
+| `crates/nexus-ui/src/workspace.rs` | modified | Divider rule keeps the survivors' gap; title cache + measured ellipsis; tree-derived target widths for split/close/restore; background layout mirror; header-control focus fade. |
 | `crates/nexus-ui/src/pane.rs` | modified | `layout_target_content_width`; one target resize with stable rows; settle comparison diagnostic; `defer_pty_resize` remains the queue flag. |
 | `crates/nexus-ui/src/heartbeat.rs` | new | Frame heartbeat + `ui_stall` watchdog (750 ms threshold). |
 | `crates/nexus-app/src/main.rs` | modified | Starts the UI stall watchdog once per process. |
@@ -187,6 +192,7 @@ of the new build remains.
 | `cargo clippy -p nexus-app -p nexus-ui --all-targets` | passed | No warnings after removing the App Nap assertion and raising the threshold |
 | `scripts/check.sh` (second run) | passed | `CHECK_EXIT=0`; log `tmp/check-iter163-followup2.log` |
 | `./scripts/package-macos.sh` (second run) | passed | `PACKAGE_EXIT=0`; build 0.1.159 (332) without the App Nap assertion; 19 verifier checks |
+| `scripts/check.sh` (header-control fade) | passed | `CHECK_EXIT=0`; log `tmp/check-iter163-followup3.log`; static contract keeps `show_controls`/`active \\|\\| hovered` |
 
 **Pre-existing errors:** none observed on the base commit.
 

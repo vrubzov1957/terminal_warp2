@@ -70,6 +70,12 @@
   `confirmed_boundary_drops_the_transient_prompt_from_a_multi_line_prompt` and
   `unix_marker_can_move_above_the_submit_anchor`.
 
+- **The pane header buttons now fade with focus.** The split/float/maximize/close controls used a
+  boolean mount and a static active/inactive opacity, so a split popped the shifted pane's buttons
+  away and a close popped the survivor's buttons in. A per-pane `pane_controls_opacity` spring
+  (same `focus_config` as the title) now fades the block to zero and back, and the block stays
+  mounted while its opacity is above `0.001`. Hover reveals the same controls through the fade.
+
 # Iteration 162 — live multi-row progress bars on the Ghostty backend
 
 - **Homebrew's download bars update live again.** Brew 7 redraws its download block with
