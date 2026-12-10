@@ -7,6 +7,7 @@ set -euo pipefail
 # 156K (ADR-0066); they remain in scripts/ for history but are not a gate.
 python3 scripts/static-validate.py
 python3 scripts/validate-current.py
+python3 tools/completion/check-dictionaries.py
 python3 tools/intent-training/evaluate_router.py
 python3 tools/intent-training/evaluate_action_router.py
 python3 tools/intent-training/evaluate_tip_gate.py

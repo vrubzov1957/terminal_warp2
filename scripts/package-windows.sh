@@ -58,7 +58,7 @@ for size in 16 32 64 128 256; do
   require_file "assets/icons/nexus-terminal-$size.png" \
     "app icon sources are generated artifacts; regenerate with \`just icons\`"
 done
-for asset in assets/themes assets/shell-integration; do
+for asset in assets/themes assets/shell-integration assets/completions; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
 done
 for feature in skills mascot; do
@@ -139,6 +139,7 @@ cp "$GHOSTTY_VT_DLL" "$STAGE/ghostty-vt.dll"
 # folder never advertises a catalog the binary cannot load.
 cp -R assets/themes "$RESOURCES/themes"
 cp -R assets/shell-integration "$RESOURCES/shell-integration"
+cp -R assets/completions "$RESOURCES/completions"
 for feature in skills mascot; do
   if bundle_feature_enabled "$feature"; then
     cp -R "assets/$feature" "$RESOURCES/$feature"
@@ -250,6 +251,7 @@ Layout
   Resources/skills          optional skill catalog (only with the `skills` feature)
   Resources/themes          themes
   Resources/shell-integration  shell integration scripts
+  Resources/completions    command completion dictionaries
   Resources/mascot          optional mascot frames (only with the `mascot` feature)
   Resources/models          optional command-tip model (only with the `cactus` feature)
   Resources/cactus          optional Cactus runtime (only with the `cactus` feature)

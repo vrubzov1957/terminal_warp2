@@ -184,8 +184,10 @@ class Verifier:
         self.file("Contents/Resources/licenses/Cactus-Engine-LICENSE.txt")
         self.file("Contents/Resources/licenses/Needle-LICENSE.txt")
         self.file("Contents/_CodeSignature/CodeResources")
-        for directory in ("themes", "shell-integration"):
+        for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Contents/Resources/{directory}")
+        self.file("Contents/Resources/completions/commands.toml")
+        self.file("Contents/Resources/completions/vendor/fig.toml")
         self.gated_directory("Contents/Resources/skills", "skills")
         self.gated_directory("Contents/Resources/mascot", "mascot")
 
@@ -203,8 +205,10 @@ class Verifier:
         )
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
-        for directory in ("themes", "shell-integration"):
+        for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Resources/{directory}")
+        self.file("Resources/completions/commands.toml")
+        self.file("Resources/completions/vendor/fig.toml")
         self.gated_directory("Resources/skills", "skills")
         self.gated_directory("Resources/mascot", "mascot")
 
@@ -222,8 +226,10 @@ class Verifier:
         self.file("share/icons/hicolor/256x256/apps/nexus-terminal.png")
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
-        for directory in ("themes", "shell-integration"):
+        for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Resources/{directory}")
+        self.file("Resources/completions/commands.toml")
+        self.file("Resources/completions/vendor/fig.toml")
         self.gated_directory("Resources/skills", "skills")
         self.gated_directory("Resources/mascot", "mascot")
 

@@ -30,6 +30,8 @@ $global:__NexusState = @{
     OriginalReadLine = $function:PSConsoleHostReadLine
     SessionId        = $env:NEXUS_SESSION_ID
     CommandActive    = $false
+    CatalogSent      = $false
+    PromptCount      = 0
     Esc              = [char]27
     Bel              = [char]7
 }
@@ -43,7 +45,7 @@ function global:__NexusOsc([string]$payload) {
 
 # The authorising private marker followed by the public marker it authorises.
 function global:__NexusMarker([string]$marker, [string]$suffix) {
-    $private = "633;Nexus;session=$($global:__NexusState.SessionId);version=2;shell=powershell;event=$marker;caps=osc133,osc7"
+    $private = "633;Nexus;session=$($global:__NexusState.SessionId);version=2;shell=powershell;event=$marker;caps=osc133,osc7,catalog"
     $public = if ($suffix) { "133;$marker;$suffix" } else { "133;$marker" }
     (__NexusOsc $private) + (__NexusOsc $public)
 }
@@ -69,6 +71,47 @@ function global:__NexusCwd {
     __NexusOsc "7;file://localhost/$(__NexusEscapePath $path)"
 }
 
+# PowerShell exposes aliases and cmdlets only at runtime. Publishing them through the same
+# catalog protocol as bash/zsh keeps `sleep`, `gci`, `ni`, `where` and every other alias from
+# being classified as a missing executable. Aliases commit immediately (one small batch); the
+# larger function/cmdlet/environment batch commits on its final env frame.
+function global:__NexusCatalogChunk([string]$kind, [string[]]$values, [bool]$batchFinal) {
+    $items = @($values | Where-Object {
+        $_ -and $_.Length -le 128 -and $_ -notmatch '[\x00-\x1f;,=]'
+    })
+    $batch = if ($batchFinal) { 1 } else { 0 }
+    if ($items.Count -eq 0) {
+        [Console]::Write((__NexusOsc "633;Nexus;session=$($global:__NexusState.SessionId);version=2;shell=powershell;catalog=$kind;mode=replace;final=1;batch=1;batch_final=$batch;values="))
+        return
+    }
+    $mode = 'replace'
+    for ($i = 0; $i -lt $items.Count; $i += 128) {
+        $end = [Math]::Min($i + 127, $items.Count - 1)
+        $chunk = $items[$i..$end]
+        $payload = $chunk -join ','
+        $final = if ($end -ge $items.Count - 1) { 1 } else { 0 }
+        [Console]::Write((__NexusOsc "633;Nexus;session=$($global:__NexusState.SessionId);version=2;shell=powershell;catalog=$kind;mode=$mode;final=$final;batch=1;batch_final=$batch;values=$payload"))
+        $mode = 'append'
+    }
+}
+
+function global:__NexusEmitCatalog {
+    try {
+        $aliases = @(Get-Alias | ForEach-Object { $_.Name })
+        __NexusCatalogChunk 'aliases' $aliases $true
+        $functions = @(Get-ChildItem Function: | ForEach-Object { $_.Name } |
+            Where-Object { $_ -notlike '__Nexus*' })
+        __NexusCatalogChunk 'functions' $functions $false
+        $builtins = @(Get-Command -CommandType Cmdlet -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name })
+        __NexusCatalogChunk 'builtins' $builtins $false
+        $envNames = @(Get-ChildItem Env: | ForEach-Object { $_.Name })
+        __NexusCatalogChunk 'env' $envNames $true
+    } catch {
+        # Catalog discovery is advisory: a failing module must never break the prompt.
+    }
+}
+
 # `D` must be emitted before the next `A`, and only after a command actually ran: an empty
 # Enter must not close a block that was never opened.
 function global:prompt {
@@ -86,6 +129,11 @@ function global:prompt {
     }
     $markers += __NexusMarker 'A' ''
     $markers += __NexusCwd
+    $global:__NexusState.PromptCount = [int]$global:__NexusState.PromptCount + 1
+    if ($global:__NexusState.PromptCount -ge 2 -and -not $global:__NexusState.CatalogSent) {
+        $global:__NexusState.CatalogSent = $true
+        __NexusEmitCatalog
+    }
     $original = ''
     if ($global:__NexusState.OriginalPrompt) {
         $original = [string](& $global:__NexusState.OriginalPrompt)
@@ -100,6 +148,10 @@ function global:prompt {
 # PSReadLine there is no line reader to hook and the pane simply stays on `A`/`B`/`D`.
 if ($global:__NexusState.OriginalReadLine) {
     function global:PSConsoleHostReadLine {
+        if (-not $global:__NexusState.CatalogSent) {
+            $global:__NexusState.CatalogSent = $true
+            __NexusEmitCatalog
+        }
         $line = $global:__NexusState.OriginalReadLine.Invoke()
         if ($line -and $line.Trim().Length -gt 0) {
             $global:__NexusState.CommandActive = $true

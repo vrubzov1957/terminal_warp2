@@ -1,3 +1,36 @@
+# Iteration 161 — oh-my-zsh-quality completion and command highlighting
+
+- **Tab is context-aware.** The composer now knows the command word, the argument index and the
+  words already typed. Command position lists commands; `cd ` lists directories only; `touch `
+  lists files and directories; `git ` lists git subcommands and refs; nothing else falls back to
+  arbitrary repository files.
+- **The dictionary is data, not Rust strings.** A path-based TOML tree is built at startup from a
+  vendored, MIT-licensed Fig package (2735 nodes) plus a small curated layer for argument policies,
+  platform filters and commands Fig lacks (ADR-0069). Users can drop their own `.toml` files into
+  `<config-dir>/completions` or point `NEXUS_COMPLETIONS_DIR` at a folder.
+- **Nested subcommands resolve like a shell.** `docker ` → `docker compose ` → `docker compose up `
+  each show the next slot's words, and options remain available anywhere. Resolution stops at the
+  first word the node does not own, so `docker compose -f x up` does not silently become `docker`.
+- **Native shells are queried when they can answer.** Bash uses its registered `bash-completion`
+  function through `COMPREPLY`; PowerShell uses `TabExpansion2` for cmdlets and parameters.
+  Results are cached for five minutes and bounded by a deadline; a failure falls back to the
+  static tree. zsh keeps the static tree, filesystem and git refs because its completion functions
+  require ZLE context.
+- **Commands are highlighted by real availability.** A command that is on PATH stays green, a
+  prefix of a known command is a known prefix, and a command that exists only in the dictionary is
+  neutral instead of red. PowerShell aliases, functions and cmdlets are catalogued on the first
+  prompt, so `sleep` on Windows is recognized as an alias.
+- **Directories read as directories.** Completion rows for directories carry the platform
+  separator and an accent, semibold style, and Tab sorts by class then name instead of grouping
+  every file ahead of every directory.
+- **One command refreshes the dictionary.** `scripts/update-completion-dictionaries.sh` pins the
+  Fig version and SHA256, downloads, converts, writes the license/source metadata and validates
+  the result; Node is required only for that developer task and fails fast with a clear message.
+  `tools/completion/check-dictionaries.py` fails the gate when the curated layer starts repeating
+  vendored data.
+- **Packages ship the dictionary.** macOS, Windows and Linux bundles include
+  `Resources/completions` and the package verifier checks both TOML files.
+
 # Iteration 156K — Remote parity, one product version and a green gate
 
 - **A desktop client can drive a remote Linux daemon over the user's SSH.** `nexus -S ssh://host`

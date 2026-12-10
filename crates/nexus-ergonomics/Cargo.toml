@@ -9,6 +9,7 @@ license.workspace = true
 nexus-domain = { path = "../nexus-domain" }
 nexus-history = { path = "../nexus-history" }
 nexus-intelligence = { path = "../nexus-intelligence" }
+nexus-process = { path = "../nexus-process" }
 flume.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
@@ -17,7 +18,9 @@ uuid.workspace = true
 time.workspace = true
 unicode-segmentation.workspace = true
 thiserror.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

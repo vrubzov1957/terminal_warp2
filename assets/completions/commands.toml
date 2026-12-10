@@ -1,0 +1,653 @@
+# Nexus curated completion layer.
+#
+# The broad command tree (subcommands and options) is generated into vendor/fig.toml.
+# This file adds only what that tree cannot express:
+#
+#   policy = "none" | "entries" | "directories"  - what the first argument means
+#   platforms / distros / exclude                 - where the command exists
+#   subcommands / options                         - commands Fig does not cover, or a delta
+#
+# A list here is merged into the vendor tree. Do not repeat entries that fig.toml already
+# has; use replace = true only to correct vendor data deliberately.
+
+version = 1
+
+[[command]]
+path = "uv"
+options = ["--frozen"]
+
+[[command]]
+path = "git"
+subcommands = ["am", "bundle", "describe", "format-patch", "fsck", "gc", "notes", "shortlog"]
+
+[[command]]
+path = "cargo"
+subcommands = ["build", "check", "clippy", "doc", "fmt", "remove", "run", "test"]
+options = ["--release", "--workspace", "--all-features", "--features", "--package"]
+
+[[command]]
+path = "docker"
+subcommands = ["manifest"]
+options = ["--help", "--version", "--context", "--config", "--log-level"]
+
+[[command]]
+path = "docker-compose"
+subcommands = ["config"]
+options = ["--help", "--version"]
+
+[[command]]
+path = "podman"
+options = ["--remote"]
+
+[[command]]
+path = "kubectl"
+options = ["--context", "--kubeconfig", "--output", "--selector", "--all-namespaces"]
+
+[[command]]
+path = "helm"
+subcommands = ["dependency", "history", "list", "show", "uninstall"]
+options = ["--values", "--set", "--atomic"]
+
+[[command]]
+path = "npm"
+subcommands = ["ci", "config", "dedupe", "diff", "docs", "exec", "explain", "find-dupes", "install", "login", "ls", "owner", "query", "rebuild", "run", "search", "test", "update", "view"]
+options = ["--workspace", "--global", "--save-dev", "--silent", "--prefix"]
+
+[[command]]
+path = "pnpm"
+subcommands = ["build", "deploy", "install", "licenses", "link", "list", "pack", "rebuild", "remove", "run", "test", "update"]
+options = ["--filter", "--recursive", "--offline"]
+
+[[command]]
+path = "yarn"
+subcommands = ["test", "up"]
+options = ["--immutable"]
+
+[[command]]
+path = "bun"
+subcommands = ["add", "build", "create", "install", "remove"]
+options = ["--cwd", "--filter", "--production"]
+
+[[command]]
+path = "deno"
+options = ["--allow-all", "--allow-read", "--allow-write", "--allow-net", "--watch"]
+
+[[command]]
+path = "node"
+policy = "entries"
+
+[[command]]
+path = "python"
+policy = "entries"
+
+[[command]]
+path = "python3"
+policy = "entries"
+
+[[command]]
+path = "pip"
+subcommands = ["index"]
+options = ["--requirement", "--upgrade", "--user", "--no-cache-dir"]
+
+[[command]]
+path = "pip3"
+subcommands = ["index"]
+options = ["--requirement", "--upgrade", "--user", "--no-cache-dir"]
+
+[[command]]
+path = "poetry"
+subcommands = ["export"]
+
+[[command]]
+path = "go"
+options = ["-C", "-mod", "-race", "-v"]
+
+[[command]]
+path = "make"
+policy = "entries"
+options = ["-n", "-s"]
+
+[[command]]
+path = "just"
+subcommands = ["--list", "--dump", "--choose", "--show"]
+options = ["--justfile", "--working-directory", "--dry-run", "--unsorted"]
+
+[[command]]
+path = "cmake"
+policy = "entries"
+options = ["-DCMAKE_BUILD_TYPE", "--build", "--install", "--workflow"]
+
+[[command]]
+path = "ninja"
+options = ["-C", "-f", "-j", "-v", "-t", "-d"]
+
+[[command]]
+path = "systemctl"
+platforms = ["linux"]
+exclude = ["alpine"]
+subcommands = ["is-enabled"]
+
+[[command]]
+path = "journalctl"
+platforms = ["linux"]
+exclude = ["alpine"]
+options = ["--boot", "--follow", "--no-pager", "--priority", "--since", "--unit", "--until", "--user-unit"]
+
+[[command]]
+path = "brew"
+platforms = ["macos"]
+subcommands = ["bundle", "deps", "info", "uninstall"]
+options = ["--cask", "--formula", "--quiet", "--verbose"]
+
+[[command]]
+path = "apt"
+platforms = ["linux"]
+distros = ["ubuntu", "debian"]
+subcommands = ["autoremove"]
+options = ["--fix-broken", "--no-install-recommends", "--reinstall", "-y"]
+
+[[command]]
+path = "apt-get"
+platforms = ["linux"]
+distros = ["ubuntu", "debian"]
+subcommands = ["autoremove", "clean", "dist-upgrade", "download", "install", "purge", "remove", "source", "update", "upgrade"]
+options = ["--download-only", "--fix-broken", "--no-install-recommends", "-y"]
+
+[[command]]
+path = "apt-cache"
+platforms = ["linux"]
+distros = ["ubuntu", "debian"]
+subcommands = ["depends", "madison", "policy", "rdepends", "search", "show"]
+options = ["--installed-names", "--names-only"]
+
+[[command]]
+path = "dpkg"
+platforms = ["linux"]
+distros = ["ubuntu", "debian"]
+options = ["--configure", "--install", "--list", "--purge", "--remove", "--status"]
+
+[[command]]
+path = "dnf"
+platforms = ["linux"]
+distros = ["fedora", "rhel", "centos", "rocky", "alma"]
+subcommands = ["check-update", "clean", "info", "install", "list", "makecache", "remove", "repolist", "search", "update", "upgrade"]
+options = ["-y", "--best", "--refresh", "--nogpgcheck"]
+
+[[command]]
+path = "yum"
+platforms = ["linux"]
+distros = ["fedora", "rhel", "centos", "rocky", "alma"]
+subcommands = ["check-update", "clean", "info", "install", "list", "makecache", "remove", "repolist", "search", "update", "upgrade"]
+options = ["-y", "--nogpgcheck", "--enablerepo", "--disablerepo"]
+
+[[command]]
+path = "pacman"
+platforms = ["linux"]
+distros = ["arch"]
+subcommands = ["-Q", "-R", "-S", "-Ss", "-Syu", "-U", "-Qi", "-Ql"]
+options = ["--noconfirm", "--needed", "--overwrite", "--root"]
+
+[[command]]
+path = "zypper"
+platforms = ["linux"]
+distros = ["suse"]
+subcommands = ["clean", "info", "install", "list-updates", "refresh", "remove", "search", "update"]
+options = ["--non-interactive", "--no-refresh", "--from"]
+
+[[command]]
+path = "snap"
+platforms = ["linux"]
+subcommands = ["connect", "disconnect", "find", "info", "install", "list", "refresh", "remove", "services"]
+options = ["--classic", "--channel", "--edge", "--beta"]
+
+[[command]]
+path = "flatpak"
+platforms = ["linux"]
+subcommands = ["install", "list", "remote-add", "remote-list", "run", "search", "uninstall", "update"]
+options = ["--user", "--system", "--assumeyes"]
+
+[[command]]
+path = "gh"
+subcommands = ["cache", "codespace", "extension", "label", "org", "search", "status"]
+options = ["--hostname", "--repo"]
+
+[[command]]
+path = "aws"
+options = ["--region", "--output", "--query"]
+
+[[command]]
+path = "az"
+subcommands = ["account", "acr", "aks", "config", "container", "cosmosdb", "deployment", "group", "identity", "keyvault", "login", "logout", "network", "storage", "vm", "webapp"]
+options = ["--subscription", "--output", "--query", "--resource-group"]
+
+[[command]]
+path = "gcloud"
+subcommands = ["storage"]
+options = ["--project", "--zone", "--region", "--format", "--quiet"]
+
+[[command]]
+path = "terraform"
+subcommands = ["version"]
+options = ["-var", "-var-file", "-auto-approve", "-parallelism"]
+
+[[command]]
+path = "ansible"
+subcommands = ["all"]
+
+[[command]]
+path = "ssh"
+options = ["-J"]
+
+[[command]]
+path = "ssh-keygen"
+options = ["-t", "-b", "-C", "-f", "-N", "-R", "-y"]
+
+[[command]]
+path = "scp"
+policy = "entries"
+
+[[command]]
+path = "rsync"
+policy = "entries"
+
+[[command]]
+path = "sftp"
+options = ["-F", "-i", "-J", "-P", "-r", "-v"]
+
+[[command]]
+path = "tar"
+policy = "entries"
+options = ["-c", "-x", "-t", "-z", "-j", "-f"]
+
+[[command]]
+path = "ffmpeg"
+policy = "entries"
+options = ["-c:v", "-c:a"]
+
+[[command]]
+path = "magick"
+policy = "entries"
+options = ["convert", "identify", "mogrify", "montage", "composite"]
+
+[[command]]
+path = "code"
+policy = "entries"
+
+[[command]]
+path = "open"
+policy = "entries"
+
+[[command]]
+path = "xdg-open"
+policy = "entries"
+
+[[command]]
+path = "vim"
+policy = "entries"
+
+[[command]]
+path = "nvim"
+policy = "entries"
+
+[[command]]
+path = "nano"
+policy = "entries"
+options = ["-l", "-w", "-v", "-c", "-m"]
+
+[[command]]
+path = "emacs"
+policy = "entries"
+options = ["-nw", "-l", "-f", "-e"]
+
+[[command]]
+path = "subl"
+policy = "entries"
+options = ["-n", "-w", "-b"]
+
+[[command]]
+path = "less"
+policy = "entries"
+
+[[command]]
+path = "more"
+policy = "entries"
+
+[[command]]
+path = "cat"
+policy = "entries"
+
+[[command]]
+path = "head"
+policy = "entries"
+
+[[command]]
+path = "tail"
+policy = "entries"
+options = ["-n", "-c", "-q", "-v"]
+
+[[command]]
+path = "touch"
+policy = "entries"
+
+[[command]]
+path = "cp"
+policy = "entries"
+options = ["-r", "-p"]
+
+[[command]]
+path = "mv"
+policy = "entries"
+
+[[command]]
+path = "rm"
+policy = "entries"
+
+[[command]]
+path = "rmdir"
+policy = "entries"
+options = ["-v"]
+
+[[command]]
+path = "ls"
+policy = "entries"
+
+[[command]]
+path = "dir"
+policy = "entries"
+options = ["/a", "/b", "/s", "/w", "/o"]
+
+[[command]]
+path = "stat"
+policy = "entries"
+options = ["-c"]
+
+[[command]]
+path = "file"
+policy = "entries"
+
+[[command]]
+path = "du"
+policy = "entries"
+
+[[command]]
+path = "df"
+policy = "entries"
+
+[[command]]
+path = "find"
+policy = "entries"
+options = ["-name", "-type", "-maxdepth", "-exec", "-delete", "-print"]
+
+[[command]]
+path = "rg"
+policy = "entries"
+
+[[command]]
+path = "grep"
+policy = "entries"
+
+[[command]]
+path = "sed"
+policy = "entries"
+
+[[command]]
+path = "awk"
+policy = "entries"
+options = ["-F", "-v", "-f"]
+
+[[command]]
+path = "ln"
+policy = "entries"
+
+[[command]]
+path = "chmod"
+policy = "entries"
+
+[[command]]
+path = "chown"
+policy = "entries"
+
+[[command]]
+path = "unzip"
+policy = "entries"
+options = ["-o", "-q"]
+
+[[command]]
+path = "zip"
+policy = "entries"
+options = ["-q", "-x"]
+
+[[command]]
+path = "jq"
+policy = "entries"
+
+[[command]]
+path = "yq"
+policy = "entries"
+options = ["eval", "eval-all", "get", "set", "delete", "merge"]
+
+[[command]]
+path = "sqlite3"
+policy = "entries"
+options = ["-json"]
+
+[[command]]
+path = "tmux"
+subcommands = ["attach", "attach-session", "detach", "kill-pane", "kill-session", "kill-window", "list-panes", "list-sessions", "list-windows", "new-session", "new-window", "rename-session", "rename-window", "select-pane", "select-window", "send-keys", "set-option", "show-options", "source-file", "split-window"]
+options = ["-L", "-S", "-f", "-2", "-u"]
+
+[[command]]
+path = "screen"
+options = ["-r", "-d"]
+
+[[command]]
+path = "winget"
+platforms = ["windows"]
+subcommands = ["configure", "export", "import", "install", "list", "pin", "search", "show", "source", "uninstall", "upgrade"]
+options = ["--id", "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements"]
+
+[[command]]
+path = "choco"
+platforms = ["windows"]
+subcommands = ["apikey", "config", "export", "features", "info", "install", "list", "outdated", "pack", "pin", "push", "search", "source", "uninstall", "upgrade"]
+options = ["-y", "--version", "--source", "--pre", "--force"]
+
+[[command]]
+path = "scoop"
+platforms = ["windows"]
+subcommands = ["bucket", "cache", "cat", "checkup", "cleanup", "config", "export", "help", "hold", "import", "info", "install", "list", "reset", "search", "status", "uninstall", "unhold", "update"]
+options = ["--global", "--independent", "--quiet"]
+
+[[command]]
+path = "dotnet"
+subcommands = ["watch", "workload"]
+options = ["--configuration", "--framework", "--output", "--no-restore"]
+
+[[command]]
+path = "nuget"
+subcommands = ["config", "delete", "install", "list", "locals", "pack", "push", "restore", "sources", "spec", "update"]
+options = ["-Source", "-OutputDirectory", "-Version", "-NonInteractive"]
+
+[[command]]
+path = "msbuild"
+policy = "entries"
+options = ["-p", "-t", "-c", "-o", "-v", "-m", "-restore"]
+
+[[command]]
+path = "powershell"
+policy = "entries"
+platforms = ["windows"]
+options = ["-NoProfile", "-NonInteractive", "-Command", "-File", "-ExecutionPolicy"]
+
+[[command]]
+path = "pwsh"
+policy = "entries"
+options = ["-NoProfile", "-NonInteractive", "-Command", "-File", "-ExecutionPolicy"]
+
+[[command]]
+path = "gpg"
+subcommands = ["--list-keys", "--list-secret-keys", "--export", "--import", "--encrypt", "--decrypt", "--sign", "--verify", "--gen-key", "--edit-key", "--recv-keys"]
+options = ["--armor"]
+
+[[command]]
+path = "openssl"
+subcommands = ["dgst", "enc", "genrsa", "pkcs12", "req", "rsa", "s_client", "s_server", "verify", "version", "x509"]
+options = ["-in", "-out", "-keyout", "-days", "-nodes", "-newkey"]
+
+[[command]]
+path = "redis-cli"
+options = ["-h", "-p", "-a", "-n", "--scan", "--raw"]
+
+[[command]]
+path = "cd"
+policy = "directories"
+
+[[command]]
+path = "chdir"
+policy = "directories"
+
+[[command]]
+path = "pushd"
+policy = "directories"
+
+[[command]]
+path = "popd"
+policy = "directories"
+
+[[command]]
+path = "set-location"
+policy = "directories"
+platforms = ["windows"]
+options = ["-Path", "-PassThru", "-ErrorAction"]
+
+[[command]]
+path = "sl"
+policy = "directories"
+platforms = ["windows"]
+options = ["-Path", "-PassThru", "-ErrorAction"]
+
+[[command]]
+path = "new-item"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Name", "-ItemType", "-Value", "-Force"]
+
+[[command]]
+path = "ni"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Name", "-ItemType", "-Value", "-Force"]
+
+[[command]]
+path = "get-childitem"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Filter", "-Recurse", "-Force", "-Name", "-File", "-Directory"]
+
+[[command]]
+path = "gci"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Filter", "-Recurse", "-Force", "-Name", "-File", "-Directory"]
+
+[[command]]
+path = "remove-item"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Recurse", "-Force", "-WhatIf", "-Confirm"]
+
+[[command]]
+path = "ri"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Recurse", "-Force", "-WhatIf", "-Confirm"]
+
+[[command]]
+path = "copy-item"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Destination", "-Recurse", "-Force"]
+
+[[command]]
+path = "cpi"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Destination", "-Recurse", "-Force"]
+
+[[command]]
+path = "move-item"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Destination", "-Force"]
+
+[[command]]
+path = "mi"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Destination", "-Force"]
+
+[[command]]
+path = "get-content"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Raw", "-Tail", "-TotalCount", "-Encoding"]
+
+[[command]]
+path = "gc"
+policy = "entries"
+platforms = ["windows"]
+options = ["-Path", "-Raw", "-Tail", "-TotalCount", "-Encoding"]
+
+[[command]]
+path = "type"
+policy = "entries"
+
+[[command]]
+path = "copy"
+policy = "entries"
+options = ["/y", "/v", "/b"]
+
+[[command]]
+path = "move"
+policy = "entries"
+options = ["/y", "/v"]
+
+[[command]]
+path = "del"
+policy = "entries"
+options = ["/f", "/q", "/s"]
+
+[[command]]
+path = "erase"
+policy = "entries"
+platforms = ["windows"]
+options = ["/f", "/q", "/s"]
+
+[[command]]
+path = "md"
+policy = "directories"
+platforms = ["windows"]
+
+[[command]]
+path = "mkdir"
+policy = "directories"
+
+[[command]]
+path = "rd"
+policy = "directories"
+platforms = ["windows"]
+
+[[command]]
+path = "notepad"
+policy = "entries"
+platforms = ["windows"]
+
+[[command]]
+path = "explorer"
+policy = "entries"
+platforms = ["windows"]
+
+[[command]]
+path = "start"
+policy = "entries"
+platforms = ["windows"]

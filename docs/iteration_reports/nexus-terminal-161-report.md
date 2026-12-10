@@ -1,0 +1,111 @@
+# Iteration 161 report: oh-my-zsh-quality completion and command highlighting
+
+**Project:** Nexus Terminal · **Date:** 2026-12-10 · **Working document:**
+`docs/working/nexus-terminal-iteration-161-working.md`
+
+## Status
+
+**SUCCESS**
+
+The composer's Tab completion is now context-aware on every platform. Command position lists
+commands, `cd ` lists directories, `touch ` lists entries, and a known command offers its own
+subcommands down a nested path (`docker `, `docker compose `, `docker compose up `). The command
+dictionary is data: a vendored, MIT-licensed Fig tree (2735 nodes) merged with a small curated
+layer, refreshed by one script. Command highlighting distinguishes on-PATH commands, known
+prefixes and dictionary-only commands, and PowerShell aliases/cmdlets are catalogued so `sleep`
+and `gci` are not treated as missing. `scripts/check.sh` is green.
+
+## What was done
+
+1. **Context-aware completion** — **done**. `TokenContext` now carries the command word, the
+   argument index and all completed words. History is no longer a completion source (Ctrl+R keeps
+   it); filesystem candidates appear only for path-like tokens and a curated file-taking set;
+   git refs appear only under `git`; `cd` is directories-only.
+2. **Path-based dictionary tree** — **done**. Entries are `path = "docker compose up"`; the loader
+   builds nested nodes, offers a node's subcommands at its next slot and its options anywhere, and
+   resolves a chain until the first word the node does not own. ADR-0069.
+3. **Vendored Fig dictionary plus a curated delta** — **done**. `assets/completions/vendor/fig.toml`
+   is generated from `@withfig/autocomplete@2.692.3` (SHA256 pinned); `assets/completions/commands.toml`
+   has 130 entries limited to argument policies, platform/distribution filters and commands Fig
+   lacks. `tools/completion/check-dictionaries.py` fails the gate on duplicate paths or curated
+   values that repeat vendor data.
+4. **One-command vendoring pipeline** — **done**. `scripts/update-completion-dictionaries.sh`
+   downloads the pinned package, verifies its checksum, converts it, writes the license/source
+   metadata, validates and optionally runs the crate tests. Node is required only here and a
+   missing Node fails immediately with a clear message.
+5. **Native shell bridges** — **done**. Bash sources `bash-completion`, resolves the registered
+   `complete -F` function and reads `COMPREPLY`; PowerShell runs `TabExpansion2` for cmdlets and
+   parameters. Both are cached for five minutes and bounded by a deadline, and both fall back to
+   the static tree on any error. zsh keeps the static tree, filesystem and git refs (see Lessons).
+6. **Command highlighting** — **done**. A PATH executable is `KnownExecutable`, a prefix of a known
+   command is `KnownPrefix`, a dictionary-only command is neutral `Unknown` instead of red, and a
+   genuinely unknown command stays red. Nested subcommands are marked as subcommands.
+7. **Directory presentation** — **done**. Directory rows carry the platform separator and an
+   accent, semibold style; Tab orders by class then name, so files and directories interleave
+   alphabetically.
+8. **Packaging** — **done**. macOS, Windows and Linux bundles ship `Resources/completions`;
+   `verify-package.py` requires `commands.toml` and `vendor/fig.toml`.
+9. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
+
+## Changed and new files
+
+| Path | Type | What changed and why |
+|---|---|---|
+| `crates/nexus-ergonomics/src/lib.rs` | modified | Token context, nested resolution, provider gating, ordering, shell bridge, highlighting. |
+| `crates/nexus-ergonomics/src/specs.rs` | new | TOML loader, path-based tree builder, additive merge, user overrides. |
+| `crates/nexus-ergonomics/Cargo.toml` | modified | `serde`, `toml` and `nexus-process` dependencies. |
+| `assets/completions/commands.toml` | new | Curated delta: policies, platform filters, missing commands. |
+| `assets/completions/vendor/fig.toml` | new | Generated Fig tree, 2735 nodes. |
+| `assets/completions/vendor/FIG-LICENSE.txt`, `FIG-SOURCE.txt` | new | MIT attribution and pinned source metadata. |
+| `assets/completions/shell/bash-bridge.sh` | new | Bash native completion query. |
+| `assets/completions/shell/powershell-bridge.ps1` | new | PowerShell `TabExpansion2` query. |
+| `assets/shell-integration/nexus-powershell-integration.ps1` | modified | Emits the alias/function/cmdlet/env catalog on the first prompt. |
+| `crates/nexus-ui/src/pane.rs` | modified | Accent/semibold directory rows; file fallback gated by the batch. |
+| `tools/completion/fig-import.mjs` | new | Fig package to TOML converter. |
+| `tools/completion/check-dictionaries.py` | new | Drift/duplication validator used by the gate. |
+| `scripts/update-completion-dictionaries.sh` | new | Pinned download, conversion, metadata and validation in one command. |
+| `scripts/check.sh` | modified | Runs the dictionary validator. |
+| `scripts/package-macos.sh`, `package-windows.sh`, `package-linux.sh` | modified | Ship `Resources/completions`. |
+| `scripts/verify-package.py` | modified | Requires the dictionary in every package. |
+| `Cargo.lock` | modified | Added `nexus-process`, `serde` and `toml` to `nexus-ergonomics`. |
+| `docs/adr/0069-completion-dictionary-data.md` | new | Dictionary data, vendoring and loading decision. |
+| `docs/working/nexus-terminal-iteration-161-working.md` | modified | Task table, hypotheses, evidence, decisions. |
+| `CHANGELOG.md` | modified | Iteration 161 entry. |
+
+## Key decisions
+
+- **The dictionary is data** (ADR-0069). The broad tree is generated and committed with its
+  license; the curated file stays small and the validator prevents the two from drifting.
+- **Embedded plus user overrides.** The binary embeds both TOML files so a stripped package still
+  completes; `<config-dir>/completions` and `NEXUS_COMPLETIONS_DIR` extend it without a rebuild.
+- **No runtime JavaScript and no man-page index.** Conversion happens once, offline. Fig's
+  generators are intentionally dropped; git refs are a dedicated provider.
+- **Native shells answer only when they can.** Bash needs `bash-completion`; PowerShell answers for
+  cmdlets and parameters. Both are advisory, cached and deadline-bounded.
+- **Dictionary-only commands are neutral, not red.** The dictionary is broader than any single
+  machine, so claiming "missing" would be a false negative.
+
+## Verification
+
+- `scripts/check.sh` passed on macOS (`CHECK_EXIT=0`): static validation, current-contract
+  validation, intent-training evaluators, the dictionary validator, `cargo fmt --check`,
+  `cargo check`/`clippy -D warnings`/`test` for the workspace with all features, and shell syntax.
+- `cargo test -p nexus-ergonomics`: 45 passed, covering token context, nested subcommands, `cd`
+  directories-only, file-command entries, provider gating, the bridge parsers, ordering and
+  highlighting.
+- `python3 tools/completion/check-dictionaries.py`: 130 curated entries, 2735 vendored nodes, no
+  duplicates and no curated values repeating vendor data.
+
+## Lessons
+
+- **oh-my-zsh does not index man pages.** `compinit` compiles 966 `_command` functions (5.2 MB on
+  this machine) into `zcompdump` and Tab lazily calls the one function for the current command.
+  Bulk collection means a curated library plus lazy evaluation, which is exactly the shape of the
+  Fig tree and the shell bridges.
+- **zsh completion cannot be called out of band.** `_git` and `_docker` require ZLE context and
+  return nothing from a plain script, so the honest options are a pty `compadd` bridge (future
+  work) or the static tree (shipped).
+- **`compgen -F` is not a substitute for the real function.** It ignores the current prefix for
+  git, which is why the bash bridge calls the registered function and reads `COMPREPLY`.
+- **Curated data rots silently.** A validator that fails when the curated file repeats vendor
+  values keeps the delta honest as the vendored tree changes.

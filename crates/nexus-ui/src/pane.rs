@@ -12775,7 +12775,7 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (complete, tab_intent, single_match) = {
+        let (complete, fallback_to_files, tab_intent, single_match) = {
             let Some(overlay) = self.overlay.as_mut() else {
                 return false;
             };
@@ -12785,6 +12785,7 @@ impl PaneView {
                 return false;
             }
             let complete = batch.complete;
+            let fallback_to_files = batch.fallback_to_files;
             overlay
                 .picker
                 .append_items(batch.candidates.into_iter().map(completion_item));
@@ -12795,7 +12796,12 @@ impl PaneView {
                 && overlay.tab_completion.is_some()
                 && overlay.picker.query.is_empty()
                 && overlay.picker.ranked.len() == 1;
-            (complete, overlay.tab_completion, single_match)
+            (
+                complete,
+                fallback_to_files,
+                overlay.tab_completion,
+                single_match,
+            )
         };
         if single_match {
             let intent = tab_intent.unwrap_or(TabCompletionIntent { descend_depth: 0 });
@@ -12806,6 +12812,7 @@ impl PaneView {
             return false;
         }
         complete
+            && fallback_to_files
             && self
                 .overlay
                 .as_ref()
@@ -20751,6 +20758,13 @@ impl PaneView {
                             &row.item.payload,
                             OverlayPayload::History(_) | OverlayPayload::ShellHistory(_)
                         );
+                        // Directories carry a trailing separator in their insert text; the accent
+                        // and weight make them read as places to enter, not as commands to run.
+                        let is_completion_directory = matches!(
+                            &row.item.payload,
+                            OverlayPayload::Completion(candidate)
+                                if candidate.kind == CompletionKind::Directory
+                        );
                         let primary = row.item.primary.clone();
                         let workspace_search_presentation = match &row.item.payload {
                             OverlayPayload::WorkspaceSearch(found) => {
@@ -20811,7 +20825,14 @@ impl PaneView {
                                         div()
                                             .font_family(font_family.clone())
                                             .text_size(px(row_text_size))
-                                            .text_color(Palette::foreground())
+                                            .text_color(if is_completion_directory {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::foreground()
+                                            })
+                                            .when(is_completion_directory, |this| {
+                                                this.font_weight(FontWeight::SEMIBOLD)
+                                            })
                                             .when_some(
                                                 workspace_search_presentation.clone(),
                                                 |this, presentation| {

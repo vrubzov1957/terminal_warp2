@@ -4,6 +4,7 @@
 //! return immutable, generation-bound suggestions and replacement ranges.
 
 pub mod next_command;
+mod specs;
 
 use flume::{Receiver, Sender};
 use next_command::{
@@ -13,14 +14,14 @@ use next_command::{
 use nexus_domain::{
     ByteRange, CandidateId, CompletionConfig, InteractionMode, RequestId, SessionId, ShellFamily,
 };
-use nexus_history::{HistoryEntry, HistoryService, HistoryTransitionResult};
+use nexus_history::{HistoryService, HistoryTransitionResult};
 use nexus_intelligence::{
     CancellationToken, CommandTokenState, FileCandidate, FileScanOptions, FileScanRequest,
     FileScanner, GitContext, GitContextService, GitRefRequest, QuoteContext, ShellCatalog,
     ShellSymbolKind, SyntaxAnalysis, analyze_shell, command_segments, command_tokens,
     extract_path_highlight_tokens, quoter_for,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
@@ -263,6 +264,9 @@ pub enum CompletionSource {
     Environment,
     Git,
     Project,
+    /// A candidate computed by the user's own shell completion system (bash-completion,
+    /// PowerShell `TabExpansion2`). This is the native, per-command layer.
+    ShellBridge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -333,6 +337,10 @@ pub struct CompletionBatch {
     pub generation: u64,
     pub candidates: Vec<CompletionCandidate>,
     pub complete: bool,
+    /// The context has no completion provider of its own, so the UI may offer the full
+    /// file browser instead. Command positions and commands that take no paths keep this
+    /// false: a file browser there is noise, not a fallback.
+    pub fallback_to_files: bool,
     pub degraded_providers: Vec<CompletionSource>,
 }
 
@@ -344,11 +352,40 @@ pub enum CompletionError {
     Unavailable,
 }
 
+/// How a command consumes its first non-option argument. The completion worker uses this to
+/// choose a filesystem provider instead of dumping files after every command.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ArgumentPolicy {
+    /// No filesystem arguments worth completing.
+    #[default]
+    None,
+    /// Existing files and directories.
+    Entries,
+    /// Existing directories only (`cd`, `pushd`).
+    Directories,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StaticCommandSpec {
     pub command: String,
     pub options: Vec<(String, String)>,
     pub subcommands: Vec<(String, String)>,
+    pub argument_policy: ArgumentPolicy,
+    /// Platforms where the command exists (`linux`, `macos`, `windows`). Empty means all.
+    pub platforms: Vec<String>,
+    /// Linux distributions for package managers. Empty means every distribution.
+    pub distros: Vec<String>,
+    /// Platform names that must hide the command (for example `alpine` for systemctl).
+    pub exclude_platforms: Vec<String>,
+    /// Nested subcommand nodes (`docker compose up`).
+    pub children: Vec<StaticCommandSpec>,
+}
+
+impl StaticCommandSpec {
+    #[must_use]
+    pub fn child(&self, name: &str) -> Option<&Self> {
+        self.children.iter().find(|child| child.command == name)
+    }
 }
 
 type EnvironmentPathCatalog = Option<Vec<String>>;
@@ -376,7 +413,6 @@ struct CompletionJob {
 }
 
 struct ProviderContext {
-    history: HistoryService,
     filesystem: FileScanner,
     git: GitContextService,
     catalog: Arc<RwLock<ShellCatalog>>,
@@ -386,14 +422,13 @@ struct ProviderContext {
 
 impl CompletionBroker {
     #[must_use]
-    pub fn new(history: HistoryService, filesystem: FileScanner, git: GitContextService) -> Self {
+    pub fn new(_history: HistoryService, filesystem: FileScanner, git: GitContextService) -> Self {
         let (sender, receiver) = flume::bounded::<CompletionJob>(COMPLETION_QUEUE_CAPACITY);
         let catalog = Arc::new(RwLock::new(ShellCatalog::default()));
         let path_cache = Arc::new(RwLock::new(Vec::new()));
         spawn_path_cache_refresh(&path_cache);
-        let specs = Arc::new(default_specs());
+        let specs = Arc::new(specs::load_specs());
         let context = Arc::new(ProviderContext {
-            history,
             filesystem,
             git,
             catalog: Arc::clone(&catalog),
@@ -601,7 +636,11 @@ impl CompletionBroker {
                     || builtins
                         .iter()
                         .any(|candidate| candidate.starts_with(command))
-                    || sorted_catalog_has_prefix(executables, command);
+                    || sorted_catalog_has_prefix(executables, command)
+                    || self
+                        .specs
+                        .iter()
+                        .any(|spec| spec.command.starts_with(command));
                 let (state, detail) = if command.contains('/') || command.starts_with('~') {
                     (
                         CommandValidityState::Unknown,
@@ -628,6 +667,13 @@ impl CompletionBroker {
                     (
                         CommandValidityState::KnownExecutable,
                         Some(Arc::from("Executable from current PATH")),
+                    )
+                } else if self.specs.iter().any(|spec| spec.command == command) {
+                    (
+                        CommandValidityState::Unknown,
+                        Some(Arc::from(
+                            "Known completion command; executable not detected in the current environment",
+                        )),
                     )
                 } else if prefix_known && command_prefix_is_live(&snapshot.text, token.range) {
                     (
@@ -731,31 +777,33 @@ impl CompletionBroker {
                             | CommandValidityState::ExistingExecutablePath
                     )
             });
-            let spec = if command_is_resolved {
-                self.specs.iter().find(|spec| spec.command == command)
-            } else {
-                None
-            };
-            let mut semantic_subcommand = None;
-            if let (Some(spec), Some(argument)) = (spec, segment.arguments.first())
-                && let Some(raw_argument) = snapshot.text.get(argument.start..argument.end)
+            // Walk the nested dictionary and mark every exact subcommand token. This is what
+            // makes `docker compose up` read as three known words instead of one command and two
+            // anonymous arguments.
+            let mut subcommands = Vec::new();
+            if command_is_resolved
+                && let Some(mut node) = self.specs.iter().find(|spec| spec.command == command)
             {
-                let argument_text = strip_command_quotes(raw_argument);
-                if !argument_text.is_empty()
-                    && !argument_text.starts_with('-')
-                    && spec
-                        .subcommands
-                        .iter()
-                        .any(|(candidate, _)| candidate.starts_with(argument_text))
-                {
-                    semantic_subcommand = Some(*argument);
+                for argument in &segment.arguments {
+                    let Some(raw_argument) = snapshot.text.get(argument.start..argument.end) else {
+                        break;
+                    };
+                    let argument_text = strip_command_quotes(raw_argument);
+                    if argument_text.is_empty() || argument_text.starts_with('-') {
+                        continue;
+                    }
+                    let Some(child) = node.child(argument_text) else {
+                        break;
+                    };
+                    subcommands.push(*argument);
+                    node = child;
                 }
             }
 
             for argument in segment.arguments {
                 spans.push(InputSemanticSpan {
                     range: argument,
-                    kind: if Some(argument) == semantic_subcommand {
+                    kind: if subcommands.contains(&argument) {
                         InputSemanticKind::Subcommand
                     } else {
                         InputSemanticKind::PlainText
@@ -876,7 +924,11 @@ fn static_builtins(shell: ShellFamily) -> &'static [&'static str] {
             "rmdir",
             "set",
             "set-location",
+            "sleep",
             "start",
+            "start-process",
+            "stop-process",
+            "test-connection",
             "test-path",
             "type",
             "where",
@@ -1386,10 +1438,12 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             continue;
         }
         let token = token_context(&job.request.buffer, job.request.cursor_byte);
+        let fallback_to_files = token.wants_filesystem(context.specs.as_slice());
+        let directories_only =
+            token.argument_policy(context.specs.as_slice()) == ArgumentPolicy::Directories;
         let mut candidates = Vec::new();
         let mut degraded = Vec::new();
 
-        candidates.extend(history_candidates(context, &job.request, &token));
         candidates.extend(executable_candidates(context, &job.request, &token));
         candidates.extend(catalog_candidates(context, &job.request, &token));
         candidates.extend(static_command_candidates(context, &job.request, &token));
@@ -1398,17 +1452,31 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(project_task_candidates(&job.request, &token));
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
+        if !send_completion_batch(
+            &job,
+            candidates.clone(),
+            false,
+            fallback_to_files,
+            degraded.clone(),
+        ) {
             continue;
         }
 
-        if Instant::now() < job.request.deadline && !job.request.remote_context {
-            match filesystem_candidates(context, &job.request, &token) {
+        if Instant::now() < job.request.deadline && !job.request.remote_context && fallback_to_files
+        {
+            match filesystem_candidates(context, &job.request, &token, directories_only) {
                 Ok(mut values) => candidates.append(&mut values),
                 Err(()) => degraded.push(CompletionSource::Filesystem),
             }
         }
-        if Instant::now() < job.request.deadline && !token.command_position {
+        candidates.extend(shell_bridge_candidates(context, &job.request, &token));
+        let git_refs = token.command_word.as_deref() == Some("git")
+            && token.argument_index >= 2
+            && token
+                .subcommand
+                .as_deref()
+                .is_some_and(git_subcommand_takes_refs);
+        if Instant::now() < job.request.deadline && git_refs {
             match git_candidates(context, &job.request, &token) {
                 Ok(mut values) => candidates.append(&mut values),
                 Err(()) => degraded.push(CompletionSource::Git),
@@ -1416,7 +1484,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         }
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        let _ = send_completion_batch(&job, candidates, true, degraded);
+        let _ = send_completion_batch(&job, candidates, true, fallback_to_files, degraded);
     }
 }
 
@@ -1424,6 +1492,7 @@ fn send_completion_batch(
     job: &CompletionJob,
     candidates: Vec<CompletionCandidate>,
     complete: bool,
+    fallback_to_files: bool,
     degraded: Vec<CompletionSource>,
 ) -> bool {
     if job.request.cancellation.is_cancelled() {
@@ -1435,6 +1504,7 @@ fn send_completion_batch(
             generation: job.request.generation,
             candidates,
             complete,
+            fallback_to_files,
             degraded_providers: degraded,
         })
         .is_ok()
@@ -1446,6 +1516,40 @@ struct TokenContext {
     query: String,
     command_position: bool,
     path_context: bool,
+    /// First word of the line: the command being invoked.
+    command_word: Option<String>,
+    /// Complete words before the token. Zero means the token is the command itself.
+    argument_index: usize,
+    /// Completed words before the token, in order.
+    words: Vec<String>,
+    /// Second word of the line, when present.
+    subcommand: Option<String>,
+}
+
+impl TokenContext {
+    /// Deepest static node matched by the completed words, plus the number of matched
+    /// subcommands. `docker compose ` resolves to the `docker compose` node at depth 1.
+    fn resolved_spec<'a>(
+        &self,
+        specs: &'a [StaticCommandSpec],
+    ) -> Option<(&'a StaticCommandSpec, usize)> {
+        let words = self.words.iter().map(String::as_str).collect::<Vec<_>>();
+        resolve_spec_chain(specs, &words)
+    }
+
+    /// Policy of the command currently being typed. Unknown commands are quiet: completion is a
+    /// navigation surface, and an unrelated file list is worse than no list.
+    fn argument_policy(&self, specs: &[StaticCommandSpec]) -> ArgumentPolicy {
+        self.resolved_spec(specs)
+            .map_or(ArgumentPolicy::None, |(node, _)| node.argument_policy)
+    }
+
+    /// True when the token can name a filesystem entry: a path-like token, or an argument of a
+    /// command whose policy reads paths.
+    fn wants_filesystem(&self, specs: &[StaticCommandSpec]) -> bool {
+        self.path_context
+            || (!self.command_position && self.argument_policy(specs) != ArgumentPolicy::None)
+    }
 }
 
 fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
@@ -1462,6 +1566,10 @@ fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
         .unwrap_or(0);
     let query = prefix[start..].to_owned();
     let before = prefix[..start].trim();
+    let words = before
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     TokenContext {
         replacement: ByteRange::new(start, cursor),
         path_context: query.contains('/')
@@ -1472,86 +1580,12 @@ fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
             || before.ends_with('|')
             || before.ends_with("&&")
             || before.ends_with(';'),
+        command_word: words.first().cloned(),
+        argument_index: words.len(),
+        subcommand: words.get(1).cloned(),
+        words,
         query,
     }
-}
-
-fn history_candidates(
-    context: &ProviderContext,
-    request: &CompletionRequest,
-    token: &TokenContext,
-) -> Vec<CompletionCandidate> {
-    let typed_prefix = request
-        .buffer
-        .get(..request.cursor_byte.min(request.buffer.len()))
-        .unwrap_or_default();
-    let history_query = if request.trigger == CompletionTrigger::Tab {
-        typed_prefix
-    } else {
-        &token.query
-    };
-    context
-        .history
-        .hot_candidates_scoped(history_query, 100, Some(request.remote_context))
-        .into_iter()
-        .filter(|entry| {
-            request.trigger != CompletionTrigger::Tab
-                || completion_prefix_matches(&entry.command, typed_prefix)
-        })
-        // A history row that glues or repeats the whole draft is the residue of an earlier
-        // full-line acceptance on top of an unchanged buffer. Replacing the draft with it would
-        // turn `sleep 20` into `sleep 20sleep 20`; never offer it, whichever trigger opened the
-        // overlay. The internal-duplication check also catches the row when the draft is only a
-        // prefix (`sleep`).
-        .filter(|entry| {
-            nexus_domain::collapsed_repeated_command(&entry.command).is_none()
-                && !command_reintroduces_draft(typed_prefix, &entry.command)
-        })
-        .filter_map(|entry| candidate_from_history(request, token, &entry))
-        .collect()
-}
-
-fn candidate_from_history(
-    request: &CompletionRequest,
-    _token: &TokenContext,
-    entry: &HistoryEntry,
-) -> Option<CompletionCandidate> {
-    if entry.command.chars().any(char::is_control) {
-        return None;
-    }
-    let typed_prefix = request
-        .buffer
-        .get(..request.cursor_byte.min(request.buffer.len()))
-        .unwrap_or_default();
-    if nexus_domain::collapsed_repeated_command(&entry.command).is_some()
-        || command_reintroduces_draft(typed_prefix, &entry.command)
-    {
-        return None;
-    }
-    // History candidates represent complete command lines. Replacing only the
-    // current token would turn `git ch` into `git git checkout ...`.
-    let replacement = ByteRange::new(0, request.cursor_byte.min(request.buffer.len()));
-    let failure_penalty = entry
-        .exit_code
-        .filter(|code| *code != 0)
-        .map_or(0.0, |_| 15.0);
-    let repetition_bonus = f32::from(u16::try_from(entry.repeated_count.min(20)).unwrap_or(20));
-    Some(make_candidate(
-        replacement,
-        &entry.command,
-        Some("command history"),
-        CompletionKind::History,
-        CompletionGroup::History,
-        CompletionSource::History,
-        45.0 + repetition_bonus - failure_penalty,
-        false,
-        false,
-        None,
-        request
-            .buffer
-            .get(..request.cursor_byte)
-            .unwrap_or_default(),
-    ))
 }
 
 fn executable_candidates(
@@ -1669,19 +1703,16 @@ fn environment_candidates(
 }
 
 fn static_invocation_is_known(specs: &[StaticCommandSpec], buffer: &str) -> bool {
-    let mut words = buffer.split_ascii_whitespace();
-    let Some(command) = words.next() else {
+    let words = buffer.split_ascii_whitespace().collect::<Vec<_>>();
+    let Some((node, depth)) = resolve_spec_chain(specs, &words) else {
         return false;
     };
-    let Some(spec) = specs.iter().find(|spec| spec.command == command) else {
-        return false;
-    };
-    let Some(argument) = words.next() else {
+    let Some(argument) = words.get(depth + 1) else {
         return true;
     };
     argument.starts_with('-')
-        || spec.subcommands.iter().any(|(value, _)| value == argument)
-        || spec.options.iter().any(|(value, _)| value == argument)
+        || node.subcommands.iter().any(|(value, _)| value == argument)
+        || node.options.iter().any(|(value, _)| value == argument)
 }
 
 fn static_command_candidates(
@@ -1715,30 +1746,87 @@ fn static_command_candidates(
         .collect()
 }
 
+/// Platform filtering belongs to the command root (`apt` is Linux-only) and applies to every
+/// nested node below it.
+fn root_spec_available(
+    specs: &[StaticCommandSpec],
+    words: &[String],
+    request: &CompletionRequest,
+) -> bool {
+    words
+        .first()
+        .and_then(|word| specs.iter().find(|spec| &spec.command == word))
+        .is_none_or(|spec| static_spec_available(spec, request))
+}
+
+/// Walk the completed words through the nested dictionary. Matching stops at the first word
+/// that is not a child node (an option or an argument value), so `docker compose -f x up`
+/// resolves to `docker compose`, while `docker compose up` resolves to the `up` node.
+fn resolve_spec_chain<'a>(
+    specs: &'a [StaticCommandSpec],
+    words: &[&str],
+) -> Option<(&'a StaticCommandSpec, usize)> {
+    let mut node = specs
+        .iter()
+        .find(|spec| Some(spec.command.as_str()) == words.first().copied())?;
+    let mut depth = 0;
+    for word in &words[1..] {
+        if word.starts_with('-') {
+            break;
+        }
+        let Some(child) = node.child(word) else {
+            break;
+        };
+        node = child;
+        depth += 1;
+    }
+    Some((node, depth))
+}
+
 fn static_spec_available(spec: &StaticCommandSpec, request: &CompletionRequest) -> bool {
-    if !request.remote_context {
+    let platform = if request.remote_context {
+        request
+            .remote_platform
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    } else {
+        std::env::consts::OS.to_owned()
+    };
+    let matches = |candidate: &str| platform_matches(&platform, candidate);
+    if !spec.platforms.is_empty() && !spec.platforms.iter().any(|value| matches(value)) {
+        return false;
+    }
+    if spec.exclude_platforms.iter().any(|value| matches(value)) {
+        return false;
+    }
+    if !spec.distros.is_empty() {
+        // The local distro is not known without reading `/etc/os-release`; the platform filter
+        // above is the honest gate there. A remote platform string names the distro directly.
+        if !request.remote_context {
+            return true;
+        }
+        return spec.distros.iter().any(|value| matches(value));
+    }
+    true
+}
+
+/// Map a platform string to a coarse family. Remote platforms are distro names (`ubuntu`,
+/// `fedora`, ...), while local platforms are `std::env::consts::OS` values.
+fn platform_matches(platform: &str, candidate: &str) -> bool {
+    if platform.contains(candidate) {
         return true;
     }
-    let platform = request
-        .remote_platform
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match spec.command.as_str() {
-        "apt" | "apt-get" | "apt-cache" | "dpkg" => {
-            platform.contains("ubuntu") || platform.contains("debian")
-        }
-        "dnf" | "yum" => {
-            platform.contains("fedora")
-                || platform.contains("rhel")
-                || platform.contains("centos")
-                || platform.contains("rocky")
-                || platform.contains("alma")
-        }
-        "pacman" => platform.contains("arch"),
-        "zypper" => platform.contains("suse"),
-        "systemctl" | "journalctl" => !platform.contains("alpine"),
-        _ => true,
+    match candidate {
+        "linux" => [
+            "ubuntu", "debian", "fedora", "rhel", "centos", "rocky", "alma", "arch", "suse",
+            "alpine",
+        ]
+        .iter()
+        .any(|distro| platform.contains(distro)),
+        "macos" => platform.contains("darwin"),
+        "windows" => platform.contains("windows"),
+        _ => false,
     }
 }
 
@@ -1747,17 +1835,21 @@ fn static_candidates(
     request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
-    let command = request
-        .buffer
-        .split_ascii_whitespace()
-        .next()
-        .unwrap_or_default();
-    let Some(spec) = context
-        .specs
-        .iter()
-        .find(|spec| spec.command == command && static_spec_available(spec, request))
-    else {
+    if token.argument_index == 0 {
         return Vec::new();
+    }
+    let Some((spec, depth)) = token.resolved_spec(&context.specs) else {
+        return Vec::new();
+    };
+    if !root_spec_available(&context.specs, &token.words, request) {
+        return Vec::new();
+    }
+    // Subcommands belong to the next slot of the deepest resolved node: `docker ` offers the
+    // top-level verbs, `docker compose ` offers compose verbs, `docker compose up ` offers flags.
+    let subcommands = if token.argument_index == depth + 1 {
+        spec.subcommands.as_slice()
+    } else {
+        &[]
     };
     let mut values = Vec::new();
     for (value, description) in &spec.options {
@@ -1777,7 +1869,7 @@ fn static_candidates(
             ));
         }
     }
-    for (value, description) in &spec.subcommands {
+    for (value, description) in subcommands {
         if completion_query_matches(request.trigger, value, &token.query) {
             values.push(make_candidate(
                 token.replacement,
@@ -1937,6 +2029,7 @@ fn filesystem_candidates(
     context: &ProviderContext,
     request: &CompletionRequest,
     token: &TokenContext,
+    directories_only: bool,
 ) -> Result<Vec<CompletionCandidate>, ()> {
     if !(token.path_context
         || matches!(
@@ -1979,7 +2072,8 @@ fn filesystem_candidates(
                 .candidates
                 .into_iter()
                 .filter(|candidate| {
-                    !tab_completion || tab_file_candidate_matches(candidate, &typed_prefix)
+                    (!directories_only || candidate.is_directory)
+                        && (!tab_completion || tab_file_candidate_matches(candidate, &typed_prefix))
                 })
                 .map(|candidate| {
                     candidate_from_file(request.shell_family, token, candidate, &root)
@@ -2059,6 +2153,32 @@ fn candidate_from_file(
     )
 }
 
+/// Git subcommands whose next argument may be a branch, tag or revision. `git add ` must not
+/// list branches: the useful argument there is a file.
+fn git_subcommand_takes_refs(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "branch"
+            | "checkout"
+            | "cherry-pick"
+            | "describe"
+            | "diff"
+            | "fetch"
+            | "log"
+            | "merge"
+            | "pull"
+            | "push"
+            | "rebase"
+            | "reset"
+            | "restore"
+            | "revert"
+            | "show"
+            | "switch"
+            | "tag"
+            | "worktree"
+    )
+}
+
 fn git_candidates(
     context: &ProviderContext,
     request: &CompletionRequest,
@@ -2091,6 +2211,235 @@ fn git_candidates(
             )
         })
         .collect())
+}
+
+/// Native shell completion is the per-command layer that oh-my-zsh gets from zsh's
+/// `compinit`: bash-completion registers a function per command (`complete -F _docker docker`)
+/// and PowerShell exposes `TabExpansion2`. Both can be queried on demand in a short-lived
+/// process, so Nexus does not need to index man pages or reimplement every tool.
+///
+/// Results are cached per (shell, command, token, cwd) for a few minutes. The probe is bounded
+/// by a deadline and never runs for remote sessions, path commands, or commands whose first
+/// argument the static dictionary already owns.
+const SHELL_BRIDGE_TIMEOUT: Duration = Duration::from_millis(1_200);
+const SHELL_BRIDGE_TTL: Duration = Duration::from_secs(300);
+const SHELL_BRIDGE_CACHE_CAPACITY: usize = 256;
+const SHELL_BRIDGE_MAX_VALUES: usize = 300;
+
+const BASH_BRIDGE_SCRIPT: &str = include_str!("../../../assets/completions/shell/bash-bridge.sh");
+
+const POWERSHELL_BRIDGE_SCRIPT: &str =
+    include_str!("../../../assets/completions/shell/powershell-bridge.ps1");
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ShellBridgeKey {
+    shell: ShellFamily,
+    command: String,
+    query: String,
+    cwd: PathBuf,
+}
+
+#[derive(Clone)]
+struct ShellBridgeEntry {
+    created: Instant,
+    values: Arc<[String]>,
+}
+
+fn shell_bridge_cache() -> &'static Mutex<HashMap<ShellBridgeKey, ShellBridgeEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<ShellBridgeKey, ShellBridgeEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shell_bridge_candidates(
+    context: &ProviderContext,
+    request: &CompletionRequest,
+    token: &TokenContext,
+) -> Vec<CompletionCandidate> {
+    if request.remote_context || token.argument_index == 0 || request.cancellation.is_cancelled() {
+        return Vec::new();
+    }
+    let Some(command) = token.command_word.as_deref() else {
+        return Vec::new();
+    };
+    if !root_spec_available(&context.specs, &token.words, request) {
+        return Vec::new();
+    }
+    if let Some((spec, depth)) = token.resolved_spec(&context.specs) {
+        // The shell bridge is a fallback, not a second opinion. Once the static dictionary owns a
+        // command, its subcommands and file policy are authoritative; bash-completion falls back
+        // to the current directory for arguments it does not know, which is the noise this
+        // iteration removes. PowerShell parameters are the exception: the dictionary lists paths
+        // for a cmdlet, but only `TabExpansion2` knows `-Path`, `-Recurse` and the rest.
+        let powershell_parameter =
+            request.shell_family == ShellFamily::PowerShell && token.query.starts_with('-');
+        if !powershell_parameter {
+            if spec.argument_policy != ArgumentPolicy::None {
+                return Vec::new();
+            }
+            if !(spec.subcommands.is_empty() && token.argument_index == depth + 1) {
+                return Vec::new();
+            }
+        }
+    }
+    match request.shell_family {
+        ShellFamily::Bash => {}
+        ShellFamily::PowerShell => {
+            // `TabExpansion2` knows cmdlets and parameters. For a native command it falls back to
+            // the current directory, which is exactly the noise this iteration removes.
+            if !(token.query.starts_with('-') || command.contains('-')) {
+                return Vec::new();
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let values = shell_bridge_values(request, token);
+    values
+        .into_iter()
+        .filter(|value| completion_query_matches(request.trigger, value, &token.query))
+        .map(|value| {
+            let parameter = value.starts_with('-');
+            make_candidate(
+                token.replacement,
+                &value,
+                Some("shell completion"),
+                if parameter {
+                    CompletionKind::Option
+                } else {
+                    CompletionKind::Argument
+                },
+                if parameter {
+                    CompletionGroup::Options
+                } else {
+                    CompletionGroup::Arguments
+                },
+                CompletionSource::ShellBridge,
+                85.0,
+                !parameter,
+                false,
+                None,
+                &token.query,
+            )
+        })
+        .collect()
+}
+
+fn shell_bridge_values(request: &CompletionRequest, token: &TokenContext) -> Vec<String> {
+    let Some(command) = token.command_word.as_deref() else {
+        return Vec::new();
+    };
+    let key = ShellBridgeKey {
+        shell: request.shell_family,
+        command: command.to_owned(),
+        query: token.query.clone(),
+        cwd: request.cwd.as_ref().clone(),
+    };
+    {
+        let mut cache = shell_bridge_cache().lock();
+        if let Some(entry) = cache.get(&key) {
+            if entry.created.elapsed() < SHELL_BRIDGE_TTL {
+                return entry.values.to_vec();
+            }
+            cache.remove(&key);
+        }
+    }
+    let line = request
+        .buffer
+        .get(..request.cursor_byte.min(request.buffer.len()))
+        .unwrap_or_default();
+    let values = match request.shell_family {
+        ShellFamily::Bash => run_bash_bridge(line, &request.cwd),
+        ShellFamily::PowerShell => run_powershell_bridge(line, &request.cwd),
+        _ => Vec::new(),
+    };
+    let values = Arc::<[String]>::from(values);
+    let mut cache = shell_bridge_cache().lock();
+    if cache.len() >= SHELL_BRIDGE_CACHE_CAPACITY {
+        cache.retain(|_, entry| entry.created.elapsed() < SHELL_BRIDGE_TTL);
+        if cache.len() >= SHELL_BRIDGE_CACHE_CAPACITY {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        key,
+        ShellBridgeEntry {
+            created: Instant::now(),
+            values: values.clone(),
+        },
+    );
+    values.to_vec()
+}
+
+fn run_bash_bridge(line: &str, cwd: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    let mut command = nexus_process::silent_command("bash");
+    #[cfg(not(windows))]
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(BASH_BRIDGE_SCRIPT)
+        .current_dir(cwd)
+        .env("NEXUS_COMPLETION_LINE", line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    run_bridge_command(command).map_or_default(|text| parse_bridge_lines(&text))
+}
+
+fn run_powershell_bridge(line: &str, cwd: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    let mut command = nexus_process::silent_command("powershell");
+    #[cfg(not(windows))]
+    let mut command = Command::new("pwsh");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(POWERSHELL_BRIDGE_SCRIPT)
+        .current_dir(cwd)
+        .env("NEXUS_COMPLETION_LINE", line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    run_bridge_command(command).map_or_default(|text| parse_bridge_lines(&text))
+}
+
+fn run_bridge_command(mut command: Command) -> Option<String> {
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + SHELL_BRIDGE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_bridge_lines(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && line.len() <= 512
+                && !line.starts_with("bash:")
+                && !line.starts_with("compgen:")
+                && !line.chars().any(char::is_control)
+        })
+        .filter(|line| seen.insert((*line).to_owned()))
+        .take(SHELL_BRIDGE_MAX_VALUES)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn stable_candidate_id(
@@ -2192,33 +2541,53 @@ fn rank_and_dedupe(
     values
 }
 
+/// Class of a completion group for Tab navigation. Files and directories share a class so the
+/// listing is one alphabetical column, like `ls`, instead of all files followed by all folders.
+fn tab_group_rank(group: CompletionGroup) -> u8 {
+    match group {
+        CompletionGroup::Commands => 0,
+        CompletionGroup::AliasesAndFunctions => 1,
+        CompletionGroup::Subcommands => 2,
+        CompletionGroup::Options => 3,
+        CompletionGroup::Arguments => 4,
+        CompletionGroup::Files | CompletionGroup::Directories => 5,
+        CompletionGroup::GitBranchesAndTags => 6,
+        CompletionGroup::History => 7,
+        CompletionGroup::Environment => 8,
+    }
+}
+
 /// Order two candidates for the trigger that produced them.
 ///
 /// Every trigger except `Tab` keeps the historical relevance-first order: the best textual match
 /// wins regardless of which provider produced it, and the completion group is only a tie-breaker.
 ///
-/// `Tab` is a *navigation* gesture rather than a "best match" lookup, so it ranks by source class
-/// first: commands, then the entries of the directory currently being browsed, then providers that
-/// can only offer results from elsewhere (history lines, git refs, environment). Without that,
-/// a long historical command line or a distant path can outrank the folder sitting in the current
-/// directory, which makes `cd <prefix><Tab>` jump past the entry the user is looking at.
-/// Relevance still decides *within* a class, so typing more characters keeps narrowing one list.
+/// `Tab` is a *navigation* gesture rather than a "best match" lookup: entries are sorted strictly
+/// by name inside their class. Commands come first, then the entries of the directory currently
+/// being browsed (files and folders interleaved alphabetically), then providers that can only
+/// offer results from elsewhere. Without the class gate a long historical command line or a
+/// distant path can outrank the folder the user is looking at.
 fn compare_candidates(
     left: &CompletionCandidate,
     right: &CompletionCandidate,
     trigger: CompletionTrigger,
 ) -> Ordering {
     let by_relevance = || right.score.total_cmp(&left.score);
-    let by_text = || left.display_text.cmp(&right.display_text);
+    let by_name = || {
+        left.display_text
+            .to_lowercase()
+            .cmp(&right.display_text.to_lowercase())
+            .then_with(|| left.display_text.cmp(&right.display_text))
+    };
     if trigger == CompletionTrigger::Tab {
-        left.group
-            .cmp(&right.group)
+        tab_group_rank(left.group)
+            .cmp(&tab_group_rank(right.group))
+            .then_with(by_name)
             .then_with(by_relevance)
-            .then_with(by_text)
     } else {
         by_relevance()
             .then_with(|| left.group.cmp(&right.group))
-            .then_with(by_text)
+            .then_with(by_name)
     }
 }
 
@@ -2515,431 +2884,6 @@ fn metadata_is_executable(_metadata: &std::fs::Metadata) -> bool {
     true
 }
 
-fn default_specs() -> Vec<StaticCommandSpec> {
-    fn spec(command: &str, subcommands: &[&str], options: &[&str]) -> StaticCommandSpec {
-        StaticCommandSpec {
-            command: command.to_owned(),
-            options: options
-                .iter()
-                .map(|value| ((*value).to_owned(), format!("{command} option {value}")))
-                .collect(),
-            subcommands: subcommands
-                .iter()
-                .map(|value| ((*value).to_owned(), format!("{command} {value}")))
-                .collect(),
-        }
-    }
-    vec![
-        spec("uv", &["run"], &["--help", "--version"]),
-        spec(
-            "git",
-            &[
-                "add", "branch", "checkout", "clone", "commit", "diff", "fetch", "log", "merge",
-                "pull", "push", "rebase", "restore", "status", "switch", "tag", "worktree",
-            ],
-            &["--help", "--version", "-C"],
-        ),
-        spec(
-            "cargo",
-            &[
-                "add",
-                "bench",
-                "build",
-                "check",
-                "clean",
-                "clippy",
-                "doc",
-                "fetch",
-                "fix",
-                "fmt",
-                "generate-lockfile",
-                "install",
-                "metadata",
-                "publish",
-                "remove",
-                "run",
-                "search",
-                "test",
-                "tree",
-                "update",
-            ],
-            &[
-                "--locked",
-                "--offline",
-                "--release",
-                "--workspace",
-                "--all-features",
-            ],
-        ),
-        spec(
-            "docker",
-            &[
-                "build",
-                "compose",
-                "container",
-                "exec",
-                "image",
-                "images",
-                "inspect",
-                "logs",
-                "network",
-                "ps",
-                "pull",
-                "push",
-                "rm",
-                "run",
-                "start",
-                "stats",
-                "stop",
-                "system",
-                "volume",
-            ],
-            &["--help", "--version", "--context", "--config"],
-        ),
-        spec(
-            "kubectl",
-            &[
-                "apply",
-                "config",
-                "create",
-                "delete",
-                "describe",
-                "edit",
-                "exec",
-                "explain",
-                "get",
-                "logs",
-                "port-forward",
-                "rollout",
-                "scale",
-                "top",
-                "version",
-            ],
-            &[
-                "--namespace",
-                "--context",
-                "--kubeconfig",
-                "--output",
-                "--selector",
-            ],
-        ),
-        spec(
-            "npm",
-            &[
-                "ci",
-                "exec",
-                "install",
-                "outdated",
-                "publish",
-                "run",
-                "start",
-                "test",
-                "uninstall",
-                "update",
-                "version",
-            ],
-            &["--workspace", "--global", "--save-dev", "--silent"],
-        ),
-        spec(
-            "pnpm",
-            &[
-                "add", "build", "deploy", "exec", "install", "list", "outdated", "publish",
-                "remove", "run", "test", "update",
-            ],
-            &["--filter", "--recursive", "--workspace-root", "--offline"],
-        ),
-        spec(
-            "yarn",
-            &[
-                "add", "build", "config", "exec", "install", "remove", "run", "set", "test", "up",
-                "why",
-            ],
-            &["--cwd", "--immutable", "--silent"],
-        ),
-        spec(
-            "bun",
-            &[
-                "add", "build", "create", "install", "link", "remove", "run", "test", "update", "x",
-            ],
-            &["--cwd", "--filter", "--production"],
-        ),
-        spec(
-            "gh",
-            &[
-                "api", "auth", "browse", "issue", "pr", "release", "repo", "run", "search",
-                "workflow",
-            ],
-            &["--help", "--hostname", "--repo"],
-        ),
-        spec(
-            "brew",
-            &[
-                "bundle",
-                "cleanup",
-                "doctor",
-                "info",
-                "install",
-                "list",
-                "services",
-                "tap",
-                "uninstall",
-                "update",
-                "upgrade",
-            ],
-            &["--cask", "--formula", "--quiet"],
-        ),
-        spec(
-            "go",
-            &[
-                "build", "clean", "env", "fmt", "generate", "get", "install", "list", "mod", "run",
-                "test", "tool", "version", "vet", "work",
-            ],
-            &["-C", "-mod", "-race", "-v"],
-        ),
-        spec("python", &["-m"], &["--version", "-c", "-m", "-O"]),
-        spec(
-            "pip",
-            &[
-                "cache",
-                "check",
-                "download",
-                "freeze",
-                "install",
-                "list",
-                "show",
-                "uninstall",
-                "wheel",
-            ],
-            &["--requirement", "--upgrade", "--user", "--no-cache-dir"],
-        ),
-        spec(
-            "terraform",
-            &[
-                "apply",
-                "destroy",
-                "fmt",
-                "force-unlock",
-                "get",
-                "graph",
-                "import",
-                "init",
-                "output",
-                "plan",
-                "providers",
-                "refresh",
-                "show",
-                "state",
-                "validate",
-                "workspace",
-            ],
-            &["-chdir", "-var", "-var-file", "-auto-approve"],
-        ),
-        spec(
-            "ansible",
-            &["all"],
-            &[
-                "--inventory",
-                "--module-name",
-                "--args",
-                "--limit",
-                "--check",
-            ],
-        ),
-        spec(
-            "ansible-playbook",
-            &[],
-            &[
-                "--inventory",
-                "--limit",
-                "--tags",
-                "--skip-tags",
-                "--check",
-                "--diff",
-            ],
-        ),
-        spec(
-            "helm",
-            &[
-                "create",
-                "dependency",
-                "get",
-                "history",
-                "install",
-                "lint",
-                "list",
-                "package",
-                "plugin",
-                "repo",
-                "rollback",
-                "search",
-                "show",
-                "status",
-                "template",
-                "test",
-                "uninstall",
-                "upgrade",
-            ],
-            &["--namespace", "--kube-context", "--values", "--set"],
-        ),
-        spec(
-            "just",
-            &["--list", "--dump", "--choose"],
-            &[
-                "--justfile",
-                "--working-directory",
-                "--dry-run",
-                "--unsorted",
-            ],
-        ),
-        spec("make", &[], &["-C", "-f", "-j", "-n", "-s"]),
-        spec(
-            "jq",
-            &[],
-            &[
-                "--raw-output",
-                "--compact-output",
-                "--slurp",
-                "--arg",
-                "--argjson",
-            ],
-        ),
-        spec(
-            "rg",
-            &[],
-            &[
-                "--hidden",
-                "--glob",
-                "--type",
-                "--type-not",
-                "--files",
-                "--json",
-                "--fixed-strings",
-            ],
-        ),
-        spec(
-            "ssh",
-            &[],
-            &["-F", "-i", "-J", "-L", "-R", "-D", "-p", "-t", "-v"],
-        ),
-        spec("scp", &[], &["-F", "-i", "-J", "-P", "-r", "-v"]),
-        spec(
-            "rsync",
-            &[],
-            &[
-                "--archive",
-                "--delete",
-                "--dry-run",
-                "--exclude",
-                "--progress",
-                "--recursive",
-            ],
-        ),
-        spec(
-            "apt",
-            &[
-                "autoremove",
-                "install",
-                "list",
-                "remove",
-                "search",
-                "show",
-                "update",
-                "upgrade",
-            ],
-            &[
-                "--fix-broken",
-                "--no-install-recommends",
-                "--reinstall",
-                "-y",
-            ],
-        ),
-        spec(
-            "apt-get",
-            &[
-                "autoremove",
-                "dist-upgrade",
-                "download",
-                "install",
-                "remove",
-                "source",
-                "update",
-                "upgrade",
-            ],
-            &[
-                "--download-only",
-                "--fix-broken",
-                "--no-install-recommends",
-                "-y",
-            ],
-        ),
-        spec(
-            "apt-cache",
-            &["depends", "madison", "policy", "rdepends", "search", "show"],
-            &["--installed-names", "--names-only"],
-        ),
-        spec(
-            "dpkg",
-            &[],
-            &[
-                "--configure",
-                "--install",
-                "--list",
-                "--purge",
-                "--remove",
-                "--status",
-            ],
-        ),
-        spec(
-            "journalctl",
-            &[],
-            &[
-                "--boot",
-                "--follow",
-                "--no-pager",
-                "--priority",
-                "--since",
-                "--unit",
-                "--until",
-                "--user-unit",
-            ],
-        ),
-        spec(
-            "systemctl",
-            &[
-                "daemon-reload",
-                "disable",
-                "enable",
-                "is-active",
-                "list-units",
-                "reload",
-                "restart",
-                "show",
-                "start",
-                "status",
-                "stop",
-            ],
-            &["--user", "--system", "--now", "--no-pager"],
-        ),
-        spec(
-            "rustup",
-            &[
-                "component",
-                "default",
-                "doc",
-                "override",
-                "run",
-                "self",
-                "show",
-                "target",
-                "toolchain",
-                "update",
-                "which",
-            ],
-            &["--help", "--version"],
-        ),
-    ]
-}
-
 fn apply_replacement(buffer: &str, range: ByteRange, insertion: &str) -> Option<String> {
     if range.start > range.end
         || range.end > buffer.len()
@@ -3057,6 +3001,58 @@ mod tests {
             Some("semantic-test"),
         );
         assert_eq!(missing[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    fn dictionary_commands_are_neutral_instead_of_red() {
+        let broker = semantic_test_broker(&[]);
+        let mut snapshot = semantic_test_snapshot("docker-compose ");
+        snapshot.shell_family = ShellFamily::PowerShell;
+        let decorations =
+            broker.command_decorations_for_environment(&snapshot, Some("semantic-test"));
+        assert_eq!(
+            decorations[0].state,
+            CommandValidityState::Unknown,
+            "a dictionary command that is not on PATH must stay neutral"
+        );
+
+        let prefix = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("docke"),
+            Some("semantic-test"),
+        );
+        assert_eq!(prefix[0].state, CommandValidityState::KnownPrefix);
+    }
+
+    #[test]
+    fn nested_subcommands_follow_the_tree() {
+        let context = completion_test_context();
+        let values = |buffer: &str| {
+            let request = completion_test_request(buffer, Path::new("/tmp"));
+            let token = token_context(&request.buffer, request.cursor_byte);
+            static_candidates(&context, &request, &token)
+                .into_iter()
+                .map(|candidate| candidate.display_text.to_string())
+                .collect::<Vec<_>>()
+        };
+        let top = values("docker ");
+        assert!(top.contains(&"compose".to_owned()), "{top:?}");
+        let compose = values("docker compose ");
+        assert!(compose.contains(&"up".to_owned()), "{compose:?}");
+        assert!(compose.contains(&"down".to_owned()), "{compose:?}");
+        let up = values("docker compose up ");
+        assert!(
+            up.contains(&"-d".to_owned()) || up.contains(&"--detach".to_owned()),
+            "{up:?}"
+        );
+        // A node without nested children must not repeat its parent's subcommand list.
+        let git_add = values("git add ");
+        assert!(!git_add.contains(&"checkout".to_owned()), "{git_add:?}");
+
+        let specs = specs::builtin_specs();
+        let words = ["docker", "compose", "-f", "x", "up"];
+        let (node, depth) = resolve_spec_chain(&specs, &words).expect("chain");
+        assert_eq!(depth, 1);
+        assert_eq!(node.command, "compose");
     }
 
     #[test]
@@ -3354,7 +3350,6 @@ mod tests {
     #[test]
     fn tab_shell_catalog_completion_rejects_inner_matches() {
         let context = ProviderContext {
-            history: HistoryService::open(HistoryConfig::default()),
             filesystem: FileScanner::new(1),
             git: GitContextService::new(1),
             catalog: Arc::new(RwLock::new(ShellCatalog::from_lists(
@@ -3367,7 +3362,7 @@ mod tests {
                 Vec::<String>::new(),
             ))),
             path_cache: Arc::new(RwLock::new(Vec::new())),
-            specs: Arc::new(default_specs()),
+            specs: Arc::new(specs::builtin_specs()),
         };
         let request = CompletionRequest {
             request_id: RequestId::new(),
@@ -3398,18 +3393,19 @@ mod tests {
     #[test]
     fn tab_static_argument_completion_rejects_inner_matches() {
         let context = ProviderContext {
-            history: HistoryService::open(HistoryConfig::default()),
             filesystem: FileScanner::new(1),
             git: GitContextService::new(1),
             catalog: Arc::new(RwLock::new(ShellCatalog::default())),
             path_cache: Arc::new(RwLock::new(Vec::new())),
             specs: Arc::new(vec![StaticCommandSpec {
                 command: "demo".to_owned(),
-                options: Vec::new(),
+                options: vec![("--help".to_owned(), "demo help".to_owned())],
+                argument_policy: ArgumentPolicy::None,
                 subcommands: vec![
                     ("checkout".to_owned(), "prefix match".to_owned()),
                     ("feature-checkout".to_owned(), "inner match".to_owned()),
                 ],
+                ..StaticCommandSpec::default()
             }]),
         };
         let request = CompletionRequest {
@@ -3452,12 +3448,11 @@ mod tests {
         .expect("nested file");
 
         let context = ProviderContext {
-            history: HistoryService::open(HistoryConfig::default()),
             filesystem: FileScanner::new(1),
             git: GitContextService::new(1),
             catalog: Arc::new(RwLock::new(ShellCatalog::default())),
             path_cache: Arc::new(RwLock::new(Vec::new())),
-            specs: Arc::new(default_specs()),
+            specs: Arc::new(specs::builtin_specs()),
         };
         let request = CompletionRequest {
             request_id: RequestId::new(),
@@ -3475,7 +3470,8 @@ mod tests {
             cancellation: CancellationToken::new(),
         };
         let token = token_context(&request.buffer, request.cursor_byte);
-        let candidates = filesystem_candidates(&context, &request, &token).expect("filesystem");
+        let candidates =
+            filesystem_candidates(&context, &request, &token, false).expect("filesystem");
         let paths = candidates
             .iter()
             .filter_map(|candidate| candidate.path_metadata.as_ref())
@@ -3502,12 +3498,11 @@ mod tests {
             .expect("beta file");
 
         let context = ProviderContext {
-            history: HistoryService::open(HistoryConfig::default()),
             filesystem: FileScanner::new(1),
             git: GitContextService::new(1),
             catalog: Arc::new(RwLock::new(ShellCatalog::default())),
             path_cache: Arc::new(RwLock::new(Vec::new())),
-            specs: Arc::new(default_specs()),
+            specs: Arc::new(specs::builtin_specs()),
         };
         let request_for = |buffer: &str, cursor: usize| CompletionRequest {
             request_id: RequestId::new(),
@@ -3526,7 +3521,7 @@ mod tests {
         };
         let collect = |request: &CompletionRequest| -> Vec<String> {
             let token = token_context(&request.buffer, request.cursor_byte);
-            filesystem_candidates(&context, request, &token)
+            filesystem_candidates(&context, request, &token, false)
                 .expect("filesystem")
                 .into_iter()
                 .map(|candidate| candidate.insert_text.to_string())
@@ -3578,118 +3573,16 @@ mod tests {
         assert!(controller.suggestion.is_none());
     }
     #[test]
-    fn history_completion_replaces_the_command_prefix() {
-        let request = CompletionRequest {
-            request_id: RequestId::new(),
-            generation: 1,
-            session_id: SessionId::new(),
-            shell_family: ShellFamily::Zsh,
-            buffer: Arc::from("git ch"),
-            cursor_byte: 6,
-            cwd: Arc::new(PathBuf::from("/tmp")),
-            git_root: None,
-            trigger: CompletionTrigger::Explicit,
-            deadline: Instant::now() + Duration::from_secs(1),
-            remote_context: false,
-            remote_platform: None,
-            cancellation: CancellationToken::new(),
-        };
-        let token = token_context(&request.buffer, request.cursor_byte);
-        let now = time::OffsetDateTime::now_utc();
-        let entry = HistoryEntry {
-            id: nexus_domain::HistoryEntryId::new(),
-            command: "git checkout feature".to_owned(),
-            normalized_command: "git checkout feature".to_owned(),
-            shell_family: "zsh".to_owned(),
-            profile_id: None,
-            session_id: Some(request.session_id),
-            tab_lineage_id: None,
-            block_id: None,
-            source: nexus_domain::CommandSource::History,
-            cwd: Some(PathBuf::from("/tmp")),
-            git_root: None,
-            git_branch: None,
-            project_workspace_id: None,
-            session_template_id: None,
-            workspace_generation: None,
-            remote_context: false,
-            started_at: now,
-            duration_ms: Some(10),
-            exit_code: Some(0),
-            signal: None,
-            repeated_count: 1,
-            first_seen_at: now,
-            last_seen_at: now,
-            privacy_class: nexus_history::HistoryPrivacyClass::Normal,
-        };
-        let candidate = candidate_from_history(&request, &token, &entry).expect("candidate");
-        assert_eq!(candidate.replacement, ByteRange::new(0, 6));
-        assert_eq!(
-            candidate.apply("git ch"),
-            Some("git checkout feature".to_owned())
-        );
-    }
-
-    #[test]
-    fn history_candidate_rejects_a_repeated_draft() {
-        let request = CompletionRequest {
-            request_id: RequestId::new(),
-            generation: 1,
-            session_id: SessionId::new(),
-            shell_family: ShellFamily::Zsh,
-            buffer: Arc::from("sleep 20"),
-            cursor_byte: 8,
-            cwd: Arc::new(PathBuf::from("/tmp")),
-            git_root: None,
-            trigger: CompletionTrigger::Tab,
-            deadline: Instant::now() + Duration::from_secs(1),
-            remote_context: false,
-            remote_platform: None,
-            cancellation: CancellationToken::new(),
-        };
-        let token = token_context(&request.buffer, request.cursor_byte);
-        let now = time::OffsetDateTime::now_utc();
-        for command in ["sleep 20sleep 20", "sleep 20 sleep 20"] {
-            let entry = HistoryEntry {
-                id: nexus_domain::HistoryEntryId::new(),
-                command: command.to_owned(),
-                normalized_command: command.to_lowercase(),
-                shell_family: "zsh".to_owned(),
-                profile_id: None,
-                session_id: Some(request.session_id),
-                tab_lineage_id: None,
-                block_id: None,
-                source: nexus_domain::CommandSource::History,
-                cwd: Some(PathBuf::from("/tmp")),
-                git_root: None,
-                git_branch: None,
-                project_workspace_id: None,
-                session_template_id: None,
-                workspace_generation: None,
-                remote_context: false,
-                started_at: now,
-                duration_ms: Some(10),
-                exit_code: Some(0),
-                signal: None,
-                repeated_count: 1,
-                first_seen_at: now,
-                last_seen_at: now,
-                privacy_class: nexus_history::HistoryPrivacyClass::Normal,
-            };
-            assert!(
-                candidate_from_history(&request, &token, &entry).is_none(),
-                "duplicated history row {command:?} must not be offered"
-            );
-        }
-    }
-
-    #[test]
     fn filesystem_candidate_preserves_typed_directory_prefix() {
         let token = TokenContext {
             replacement: ByteRange::new(4, 12),
             query: "./src/ut".to_owned(),
             command_position: false,
             path_context: true,
+            command_word: Some("cat".to_owned()),
+            argument_index: 1,
+            words: vec!["cat".to_owned()],
+            subcommand: None,
         };
         let candidate = FileCandidate {
             absolute_path: PathBuf::from("/repo/src/utils.rs"),
@@ -3763,7 +3656,7 @@ mod tests {
 
     #[test]
     fn static_invocation_classifier_does_not_confuse_product_nouns_with_subcommands() {
-        let specs = default_specs();
+        let specs = specs::builtin_specs();
         assert!(static_invocation_is_known(&specs, "docker ps"));
         assert!(static_invocation_is_known(&specs, "git status"));
         assert!(static_invocation_is_known(&specs, "cargo check"));
@@ -3773,7 +3666,7 @@ mod tests {
 
     #[test]
     fn static_completion_pack_contains_high_value_cli_specs() {
-        let commands = default_specs()
+        let commands = specs::builtin_specs()
             .into_iter()
             .map(|spec| spec.command)
             .collect::<HashSet<_>>();
@@ -3800,7 +3693,7 @@ mod tests {
             remote_platform: Some(Arc::from("ubuntu")),
             cancellation: CancellationToken::new(),
         };
-        let apt = default_specs()
+        let apt = specs::builtin_specs()
             .into_iter()
             .find(|spec| spec.command == "apt")
             .expect("apt static spec");
@@ -3810,5 +3703,188 @@ mod tests {
             ..request
         };
         assert!(!static_spec_available(&apt, &fedora));
+    }
+
+    fn completion_test_context() -> ProviderContext {
+        ProviderContext {
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::default())),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(specs::builtin_specs()),
+        }
+    }
+
+    fn completion_test_request(buffer: &str, cwd: &Path) -> CompletionRequest {
+        CompletionRequest {
+            request_id: RequestId::new(),
+            generation: 1,
+            session_id: SessionId::new(),
+            shell_family: ShellFamily::Zsh,
+            buffer: Arc::from(buffer),
+            cursor_byte: buffer.len(),
+            cwd: Arc::new(cwd.to_path_buf()),
+            git_root: None,
+            trigger: CompletionTrigger::Tab,
+            deadline: Instant::now() + Duration::from_secs(2),
+            remote_context: false,
+            remote_platform: None,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn token_context_tracks_command_words_and_argument_slots() {
+        let cd = token_context("cd ", 3);
+        assert!(!cd.command_position);
+        assert_eq!(cd.command_word.as_deref(), Some("cd"));
+        assert_eq!(cd.argument_index, 1);
+        assert_eq!(cd.query, "");
+
+        let add = token_context("git add ", 8);
+        assert_eq!(add.command_word.as_deref(), Some("git"));
+        assert_eq!(add.subcommand.as_deref(), Some("add"));
+        assert_eq!(add.argument_index, 2);
+
+        let command = token_context("docker", 6);
+        assert!(command.command_position);
+        assert_eq!(command.argument_index, 0);
+    }
+
+    #[test]
+    fn command_policy_selects_the_filesystem_provider() {
+        let specs = specs::builtin_specs();
+        let policy = |buffer: &str| {
+            let token = token_context(buffer, buffer.len());
+            (
+                token.argument_policy(&specs),
+                token.wants_filesystem(&specs),
+            )
+        };
+        assert_eq!(policy("cd "), (ArgumentPolicy::Directories, true));
+        assert_eq!(policy("pushd "), (ArgumentPolicy::Directories, true));
+        assert_eq!(policy("touch "), (ArgumentPolicy::Entries, true));
+        assert_eq!(policy("git "), (ArgumentPolicy::None, false));
+        assert_eq!(policy("pwd "), (ArgumentPolicy::None, false));
+        assert_eq!(policy("al"), (ArgumentPolicy::None, false));
+        assert_eq!(policy("./"), (ArgumentPolicy::None, true));
+        assert_eq!(policy("cat src/"), (ArgumentPolicy::Entries, true));
+    }
+
+    #[test]
+    fn static_subcommands_are_offered_only_before_a_subcommand_is_typed() {
+        let context = ProviderContext {
+            filesystem: FileScanner::new(1),
+            git: GitContextService::new(1),
+            catalog: Arc::new(RwLock::new(ShellCatalog::default())),
+            path_cache: Arc::new(RwLock::new(Vec::new())),
+            specs: Arc::new(vec![StaticCommandSpec {
+                command: "demo".to_owned(),
+                options: vec![("--help".to_owned(), "demo help".to_owned())],
+                argument_policy: ArgumentPolicy::None,
+                subcommands: vec![
+                    ("checkout".to_owned(), "demo checkout".to_owned()),
+                    ("status".to_owned(), "demo status".to_owned()),
+                ],
+                ..StaticCommandSpec::default()
+            }]),
+        };
+        let values = |buffer: &str| {
+            let request = completion_test_request(buffer, Path::new("/tmp"));
+            let token = token_context(&request.buffer, request.cursor_byte);
+            static_candidates(&context, &request, &token)
+                .into_iter()
+                .map(|candidate| candidate.display_text.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("demo "), vec!["--help", "checkout", "status"]);
+        assert_eq!(values("demo checkout "), vec!["--help"]);
+    }
+
+    #[test]
+    fn tab_orders_files_and_directories_by_name() {
+        let candidate = |value: &str, kind, group| {
+            make_candidate(
+                ByteRange::new(0, 0),
+                value,
+                None,
+                kind,
+                group,
+                CompletionSource::Filesystem,
+                50.0,
+                false,
+                false,
+                None,
+                "",
+            )
+        };
+        let ordered = rank_and_dedupe(
+            vec![
+                candidate("zeta.txt", CompletionKind::File, CompletionGroup::Files),
+                candidate(
+                    "alpha/",
+                    CompletionKind::Directory,
+                    CompletionGroup::Directories,
+                ),
+                candidate("beta.txt", CompletionKind::File, CompletionGroup::Files),
+            ],
+            "",
+            CompletionTrigger::Tab,
+        )
+        .into_iter()
+        .map(|candidate| candidate.display_text.to_string())
+        .collect::<Vec<_>>();
+        assert_eq!(ordered, vec!["alpha/", "beta.txt", "zeta.txt"]);
+    }
+
+    #[test]
+    fn cd_completion_lists_only_directories() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("alpha.txt"), "alpha").expect("alpha file");
+        std::fs::create_dir_all(directory.path().join("alpha-dir")).expect("alpha dir");
+        let context = completion_test_context();
+        let request = completion_test_request("cd ", directory.path());
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let values = filesystem_candidates(&context, &request, &token, true)
+            .expect("filesystem")
+            .into_iter()
+            .map(|candidate| candidate.insert_text.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["alpha-dir/".to_owned()]);
+    }
+
+    #[test]
+    fn shell_bridge_respects_the_static_dictionary_and_remote_context() {
+        let context = completion_test_context();
+        let candidates = |buffer: &str, shell: ShellFamily| {
+            let mut request = completion_test_request(buffer, Path::new("/tmp"));
+            request.shell_family = shell;
+            let token = token_context(&request.buffer, request.cursor_byte);
+            shell_bridge_candidates(&context, &request, &token)
+        };
+        // The filesystem provider owns `cd` and the static dictionary owns `git`'s first slot.
+        assert!(candidates("cd ", ShellFamily::Bash).is_empty());
+        assert!(candidates("git ", ShellFamily::Bash).is_empty());
+        // PowerShell native commands fall back to files in TabExpansion2; only parameters and
+        // cmdlets go through the bridge.
+        assert!(candidates("docker ", ShellFamily::PowerShell).is_empty());
+        // A command with subcommands is already served by the static dictionary.
+        assert!(candidates("git checkout ", ShellFamily::Bash).is_empty());
+        // Remote sessions never spawn a local shell.
+        let mut remote = completion_test_request("git checkout ", Path::new("/tmp"));
+        remote.shell_family = ShellFamily::Bash;
+        remote.remote_context = true;
+        let token = token_context(&remote.buffer, remote.cursor_byte);
+        assert!(shell_bridge_candidates(&context, &remote, &token).is_empty());
+        // zsh has no programmatic completion API; the static layer serves it.
+        assert!(candidates("git checkout ", ShellFamily::Zsh).is_empty());
+    }
+
+    #[test]
+    fn shell_bridge_output_is_trimmed_deduped_and_bounded() {
+        let values = parse_bridge_lines(
+            "  alpha  \nbeta\nbeta\n\nbash: warning: ignored\n\u{1b}[31mred\u{1b}[0m\n",
+        );
+        assert_eq!(values, vec!["alpha", "beta"]);
     }
 }

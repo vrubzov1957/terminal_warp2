@@ -42,7 +42,7 @@ if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$ROOT/target" ]]; 
 fi
 require_file "assets/icons/NexusTerminal.icns" \
   "app icon is a generated artifact; regenerate with \`just icons\` (or \`make icons\`)"
-for asset in assets/themes assets/shell-integration; do
+for asset in assets/themes assets/shell-integration assets/completions; do
   require_dir "$asset" "tracked bundle asset is missing; restore with \`git restore $asset\`"
 done
 for feature in skills mascot; do
@@ -94,6 +94,7 @@ python3 "$ROOT/scripts/stamp-bundle-version.py" \
 cp assets/icons/NexusTerminal.icns "$CONTENTS/Resources/NexusTerminal.icns"
 cp -R assets/themes "$CONTENTS/Resources/themes"
 cp -R assets/shell-integration "$CONTENTS/Resources/shell-integration"
+cp -R assets/completions "$CONTENTS/Resources/completions"
 for feature in skills mascot; do
   if bundle_feature_enabled "$feature"; then
     cp -R "assets/$feature" "$CONTENTS/Resources/$feature"
