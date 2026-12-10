@@ -1,3 +1,23 @@
+# Iteration 162 — live multi-row progress bars on the Ghostty backend
+
+- **Homebrew's download bars update live again.** Brew 7 redraws its download block with
+  synchronized output (`DEC 2026`), one `\r`-rewritten row per download, then `CSI N F` back to the
+  first row. On the Ghostty engine Nexus rendered only that first row and froze the rest until
+  Ctrl+C. The cause was in the engine wrapper, not the renderer: `GhosttyVt::dirty()` read the
+  render state's dirty report but never acknowledged it with `ghostty_render_state_clean`, so the
+  global FULL flag stayed set forever. The live block extent treats FULL as "redraw everything" and
+  clamps to the cursor row, so every later progress row was silently outside the frame. Binding and
+  calling `ghostty_render_state_clean` restores partial damage, and the full block renders and
+  advances at the shell's cadence. Alacritty was never affected.
+- **The contract is pinned by tests.** `dirty_tracking.rs` asserts that an acknowledged frame is
+  `Clean` and that a six-row in-place rewrite reports `Partial` plus all six rows (runs in the
+  cross-platform `vt-ghostty` CI job); the session test
+  `running_frame_covers_every_row_of_an_in_place_redraw` asserts the active-block frame spans every
+  rewritten row. The session test fails on the pre-fix code.
+- **Measured before and after.** Before: `dirty_full=true`, `dirty_rows=0`, live extent
+  `start=1 end=3` for a six-row frame, one visible bar. After: `dirty_full=false`, `dirty_rows=6`,
+  extent `start=1 end=8`, six bars with counters advancing.
+
 # Iteration 161 — oh-my-zsh-quality completion and command highlighting
 
 - **Tab is context-aware.** The composer now knows the command word, the argument index and the

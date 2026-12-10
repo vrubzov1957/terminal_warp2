@@ -1213,6 +1213,29 @@ mod tests {
     }
 
     #[test]
+    fn running_frame_covers_every_row_of_an_in_place_redraw() {
+        let surface = surface();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"header one\r\nheader two\r\nprogress 0\r\n");
+        // The pane samples the block once before the first progress frame.
+        let _ = surface.frame_for_active_block(5_000);
+        // Homebrew's download queue: three rows rewritten in place, cursor parked back on the
+        // first one, all inside one synchronized-output frame.
+        surface.advance(
+            b"\x1b[?2026h\rprogress 1 ##########\n\rprogress 2 ##########\n\rprogress 3 ##########\x1b[2F\x1b[?2026l",
+        );
+        let frame = surface.frame_for_active_block(5_000);
+        let lines = plain_lines(&frame);
+        for expected in ["progress 1", "progress 2", "progress 3"] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "missing `{expected}`: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn running_frame_keeps_the_live_tail_and_reports_dropped_prefix() {
         let surface = surface();
         let block = BlockId::new();

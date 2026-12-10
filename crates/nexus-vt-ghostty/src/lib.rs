@@ -283,6 +283,7 @@ unsafe extern "C" {
         data: i32,
         out: *mut c_void,
     ) -> GhosttyResult;
+    fn ghostty_render_state_clean(state: GhosttyRenderState) -> GhosttyResult;
     fn ghostty_render_state_set(
         state: GhosttyRenderState,
         option: i32,
@@ -1392,6 +1393,15 @@ impl GhosttyVt {
             return Ok((dirty, Vec::new()));
         }
         let rows = self.dirty_rows()?;
+        // The render state owns the dirty flags: `update` only refreshes them and the global
+        // state stays FULL until the consumer acknowledges the frame. Without this call every
+        // later `dirty()` repeats the last FULL report with no rows, and a live block extent
+        // that trusts damage rows (a multi-row `\r` progress block) collapses to the cursor row.
+        // The rows above are already copied, and this render state has no other reader.
+        let status = unsafe { ghostty_render_state_clean(self.render_state) };
+        if status != GHOSTTY_SUCCESS {
+            return Err(GhosttyError::Status(status));
+        }
         Ok((dirty, rows))
     }
 
