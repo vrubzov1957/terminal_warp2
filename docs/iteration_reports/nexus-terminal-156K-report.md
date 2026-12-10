@@ -91,9 +91,9 @@ packaged apps launch. The branch is merged into `main`.
 | `scripts/stamp-bundle-version.py` | new | Stamps plists from `Cargo.toml` and the git commit count. |
 | `scripts/verify-package.py` | modified | Version check, feature-gated payloads, archive verification. |
 | `scripts/package-macos.sh` | modified | Stamps the bundle, feature-gated payloads, feature list to the verifier. |
-| `scripts/package-windows.sh` | modified | Feature-gated payloads, feature list to the verifier, accurate README. |
+| `scripts/package-windows.sh` | modified | Feature-gated payloads, feature list to the verifier, accurate README, stops stage-owned binaries. |
 | `scripts/package-linux.sh` | modified | Feature-gated payloads and feature list to the verifier. |
-| `scripts/lib/package.sh` | modified | Shared `bundle_feature_enabled` helper. |
+| `scripts/lib/package.sh` | modified | Shared `bundle_feature_enabled` helper and `reset_stage`. |
 | `scripts/build-linux-helper.sh` | modified | On-demand cargo-zigbuild/Zig, musl target, staged-artifact reuse. |
 | `scripts/check.sh` | modified | Current gate, libghostty staging. |
 | `scripts/cargo-nexus.sh` | modified | Effective lockfile refreshes when a workspace manifest changes. |
@@ -137,6 +137,9 @@ packaged apps launch. The branch is merged into `main`.
 - The packaged macOS app launched with `scripts/visual_test.py` against an isolated HOME
   (`daemon_active=true`, window present) and exited without leaving a process.
 - `scripts/windows-check.sh --mode app` built `nexus-app` at 0.1.159 on Windows.
+- A rerun over a stage whose `nexus-daemon.exe` was still running printed
+  `[package] stopping ...nexus-daemon.exe` and replaced the folder; a sibling `Nexus Terminal-3`
+  process was left running, confirming the match requires the stage's own path.
 - `scripts/windows-check.sh --mode package` passed `verify-package.py` with 13 checks; the portable
   folder contains only `linux`, `shell-integration` and `themes` under `Resources`.
 - `nexus.exe version --json` and `nexus-daemon.exe --version` from the Windows package report

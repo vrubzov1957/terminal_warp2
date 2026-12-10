@@ -30,6 +30,9 @@
   checks no longer flash empty console windows on Windows 11.
 - **Settings toggles are static on page open.** The knob renders at its final position, so
   navigating between settings pages cannot animate an enabled toggle from off.
+- **A Windows package replaces a busy stage.** `package-windows` stops only the executables that
+  live inside the stage (never a sibling folder or the AppData daemon), then deletes, renames or
+  clears the folder in place, so a running package or a shell cwd no longer blocks a rebuild.
 
 # Iteration 156FG — Multiplatform local daemon
 
