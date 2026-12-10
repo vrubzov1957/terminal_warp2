@@ -30,8 +30,11 @@ are functions and are not needed for the navigation layer.
    committed, MIT attribution lives next to it, and the version/checksum are pinned in
    `scripts/update-completion-dictionaries.sh`.
 2. **A small curated layer stays hand-written.** `assets/completions/commands.toml` adds only
-   what Fig cannot express: the argument policy (`none`, `entries`, `directories`), platform and
-   distribution filters, and commands Fig does not cover (PowerShell/cmd aliases and cmdlets).
+   what Fig cannot express: the argument policy (`none`, `entries`, `directories`), whether the
+   slot accepts Git refs (`refs = true`), which project files supply named tasks (`tasks =
+   "node" | "just" | "make"`), platform and distribution filters, and commands Fig does not cover
+   (PowerShell/cmd aliases and cmdlets). Per-command behaviour is a dictionary field, so the
+   providers never grow a Rust list of commands.
    Lists are merged into the vendor tree, not repeated; `replace = true` is reserved for a
    deliberate correction. `tools/completion/check-dictionaries.py` fails the gate when the two
    files drift into duplication.

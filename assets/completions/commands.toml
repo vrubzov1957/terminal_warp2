@@ -4,6 +4,8 @@
 # This file adds only what that tree cannot express:
 #
 #   policy = "none" | "entries" | "directories"  - what the first argument means
+#   refs = true                                   - the argument may be a Git branch/tag/revision
+#   tasks = "node" | "just" | "make"              - named tasks come from the project
 #   platforms / distros / exclude                 - where the command exists
 #   subcommands / options                         - commands Fig does not cover, or a delta
 #
@@ -19,6 +21,77 @@ options = ["--frozen"]
 [[command]]
 path = "git"
 subcommands = ["am", "bundle", "describe", "format-patch", "fsck", "gc", "notes", "shortlog"]
+
+# Git subcommands whose next argument is a branch, tag or revision. The union of these nodes is
+# what the dictionary uses to decide when to ask Git for refs; `git add` deliberately stays out.
+
+[[command]]
+path = "git branch"
+refs = true
+
+[[command]]
+path = "git checkout"
+refs = true
+
+[[command]]
+path = "git cherry-pick"
+refs = true
+
+[[command]]
+path = "git describe"
+refs = true
+
+[[command]]
+path = "git diff"
+refs = true
+
+[[command]]
+path = "git fetch"
+refs = true
+
+[[command]]
+path = "git log"
+refs = true
+
+[[command]]
+path = "git merge"
+refs = true
+
+[[command]]
+path = "git pull"
+refs = true
+
+[[command]]
+path = "git push"
+refs = true
+
+[[command]]
+path = "git rebase"
+refs = true
+
+[[command]]
+path = "git reset"
+refs = true
+
+[[command]]
+path = "git restore"
+refs = true
+
+[[command]]
+path = "git revert"
+refs = true
+
+[[command]]
+path = "git show"
+refs = true
+
+[[command]]
+path = "git switch"
+refs = true
+
+[[command]]
+path = "git tag"
+refs = true
 
 [[command]]
 path = "cargo"
@@ -50,21 +123,25 @@ options = ["--values", "--set", "--atomic"]
 
 [[command]]
 path = "npm"
+tasks = "node"
 subcommands = ["ci", "config", "dedupe", "diff", "docs", "exec", "explain", "find-dupes", "install", "login", "ls", "owner", "query", "rebuild", "run", "search", "test", "update", "view"]
 options = ["--workspace", "--global", "--save-dev", "--silent", "--prefix"]
 
 [[command]]
 path = "pnpm"
+tasks = "node"
 subcommands = ["build", "deploy", "install", "licenses", "link", "list", "pack", "rebuild", "remove", "run", "test", "update"]
 options = ["--filter", "--recursive", "--offline"]
 
 [[command]]
 path = "yarn"
+tasks = "node"
 subcommands = ["test", "up"]
 options = ["--immutable"]
 
 [[command]]
 path = "bun"
+tasks = "node"
 subcommands = ["add", "build", "create", "install", "remove"]
 options = ["--cwd", "--filter", "--production"]
 
@@ -104,11 +181,13 @@ options = ["-C", "-mod", "-race", "-v"]
 
 [[command]]
 path = "make"
+tasks = "make"
 policy = "entries"
 options = ["-n", "-s"]
 
 [[command]]
 path = "just"
+tasks = "just"
 subcommands = ["--list", "--dump", "--choose", "--show"]
 options = ["--justfile", "--working-directory", "--dry-run", "--unsorted"]
 

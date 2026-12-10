@@ -26,8 +26,8 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
    resolves a chain until the first word the node does not own. ADR-0069.
 3. **Vendored Fig dictionary plus a curated delta** — **done**. `assets/completions/vendor/fig.toml`
    is generated from `@withfig/autocomplete@2.692.3` (SHA256 pinned); `assets/completions/commands.toml`
-   has 130 entries limited to argument policies, platform/distribution filters and commands Fig
-   lacks. `tools/completion/check-dictionaries.py` fails the gate on duplicate paths or curated
+   has 147 entries limited to argument policies, Git-ref slots, task sources,
+   platform/distribution filters and commands Fig lacks. `tools/completion/check-dictionaries.py` fails the gate on duplicate paths or curated
    values that repeat vendor data.
 4. **One-command vendoring pipeline** — **done**. `scripts/update-completion-dictionaries.sh`
    downloads the pinned package, verifies its checksum, converts it, writes the license/source
@@ -41,8 +41,8 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
    command is `KnownPrefix`, a dictionary-only command is neutral `Unknown` instead of red, and a
    genuinely unknown command stays red. Nested subcommands are marked as subcommands.
 7. **Directory presentation** — **done**. Directory rows carry the platform separator and an
-   accent, semibold style; Tab orders by class then name, so files and directories interleave
-   alphabetically.
+   accent, semibold style; Tab orders by class, then directories before files, each block by
+   case-insensitive name.
 8. **Packaging** — **done**. macOS, Windows and Linux bundles ship `Resources/completions`;
    `verify-package.py` requires `commands.toml` and `vendor/fig.toml`.
 9. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
@@ -75,7 +75,9 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
 ## Key decisions
 
 - **The dictionary is data** (ADR-0069). The broad tree is generated and committed with its
-  license; the curated file stays small and the validator prevents the two from drifting.
+  license; the curated file stays small and the validator prevents the two from drifting. Anything
+  that varies per command is a field, not a Rust branch: `policy` for the argument slot,
+  `refs = true` for Git ref slots, `tasks = "node" | "just" | "make"` for project tasks.
 - **Embedded plus user overrides.** The binary embeds both TOML files so a stripped package still
   completes; `<config-dir>/completions` and `NEXUS_COMPLETIONS_DIR` extend it without a rebuild.
 - **No runtime JavaScript and no man-page index.** Conversion happens once, offline. Fig's
@@ -90,10 +92,10 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
 - `scripts/check.sh` passed on macOS (`CHECK_EXIT=0`): static validation, current-contract
   validation, intent-training evaluators, the dictionary validator, `cargo fmt --check`,
   `cargo check`/`clippy -D warnings`/`test` for the workspace with all features, and shell syntax.
-- `cargo test -p nexus-ergonomics`: 45 passed, covering token context, nested subcommands, `cd`
-  directories-only, file-command entries, provider gating, the bridge parsers, ordering and
-  highlighting.
-- `python3 tools/completion/check-dictionaries.py`: 130 curated entries, 2735 vendored nodes, no
+- `cargo test -p nexus-ergonomics`: 46 passed, covering token context, nested subcommands, `cd`
+  directories-only, file-command entries, provider gating, the bridge parsers, directories-first
+  ordering, data-driven refs/tasks and highlighting.
+- `python3 tools/completion/check-dictionaries.py`: 147 curated entries, 2735 vendored nodes, no
   duplicates and no curated values repeating vendor data.
 - macOS visual harness (`scripts/visual_test.py`, isolated HOME, real app captures):
   `cd ` + Tab listed only directories with a trailing separator in accent semibold and name order;
@@ -101,8 +103,10 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   `docker ` + Tab listed attach/build/builder/buildx/commit/compose/config/container;
   `docker compose ` + Tab listed build/cp/create/down/events/exec/images/kill and the composer
   marked `compose` as a subcommand; `git ` + Tab merged Fig and curated subcommands
-  (add, am, apply, archive, bisect, blame, branch, bundle); `sleep ` stayed green as a detected
-  executable and `zznotacmd` was red. Screenshots: `tmp/visual-161-{cd,touch,docker,compose,git,sleep,unknown}/`.
+  (add, am, apply, archive, bisect, blame, branch, bundle); `git checkout ` listed the local
+  branches from the dictionary's `refs = true` while `git add ` did not; `sleep ` stayed green as a
+  detected executable and `zznotacmd` was red. Screenshots:
+  `tmp/visual-161-{cd,touch,touchdash,docker,dockerdash,compose,git,checkout,gitadd,sleep,unknown}/`.
 
 ## Lessons
 

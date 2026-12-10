@@ -365,12 +365,30 @@ pub enum ArgumentPolicy {
     Directories,
 }
 
+/// Where a command's named tasks come from. The dictionary decides, so the provider does not
+/// keep a list of package managers and build tools in Rust.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TaskSource {
+    #[default]
+    None,
+    /// `package.json` scripts (`npm run`, `pnpm`, `yarn`, `bun`).
+    Node,
+    /// `justfile` recipes.
+    Just,
+    /// `Makefile` targets.
+    Make,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StaticCommandSpec {
     pub command: String,
     pub options: Vec<(String, String)>,
     pub subcommands: Vec<(String, String)>,
     pub argument_policy: ArgumentPolicy,
+    /// The argument slot accepts Git branches, tags and revisions (`git checkout`).
+    pub accepts_refs: bool,
+    /// Named tasks to read from the project (`package.json`, `justfile`, `Makefile`).
+    pub task_source: TaskSource,
     /// Platforms where the command exists (`linux`, `macos`, `windows`). Empty means all.
     pub platforms: Vec<String>,
     /// Linux distributions for package managers. Empty means every distribution.
@@ -1449,7 +1467,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(static_command_candidates(context, &job.request, &token));
         candidates.extend(environment_candidates(&job.request, &token));
         candidates.extend(static_candidates(context, &job.request, &token));
-        candidates.extend(project_task_candidates(&job.request, &token));
+        candidates.extend(project_task_candidates(context, &job.request, &token));
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
         if !send_completion_batch(
@@ -1470,12 +1488,9 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             }
         }
         candidates.extend(shell_bridge_candidates(context, &job.request, &token));
-        let git_refs = token.command_word.as_deref() == Some("git")
-            && token.argument_index >= 2
-            && token
-                .subcommand
-                .as_deref()
-                .is_some_and(git_subcommand_takes_refs);
+        let git_refs = token
+            .resolved_spec(&context.specs)
+            .is_some_and(|(node, depth)| node.accepts_refs && token.argument_index > depth);
         if Instant::now() < job.request.deadline && git_refs {
             match git_candidates(context, &job.request, &token) {
                 Ok(mut values) => candidates.append(&mut values),
@@ -1522,8 +1537,6 @@ struct TokenContext {
     argument_index: usize,
     /// Completed words before the token, in order.
     words: Vec<String>,
-    /// Second word of the line, when present.
-    subcommand: Option<String>,
 }
 
 impl TokenContext {
@@ -1582,7 +1595,6 @@ fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
             || before.ends_with(';'),
         command_word: words.first().cloned(),
         argument_index: words.len(),
-        subcommand: words.get(1).cloned(),
         words,
         query,
     }
@@ -1892,6 +1904,7 @@ fn static_candidates(
 }
 
 fn project_task_candidates(
+    context: &ProviderContext,
     request: &CompletionRequest,
     token: &TokenContext,
 ) -> Vec<CompletionCandidate> {
@@ -1902,18 +1915,19 @@ fn project_task_candidates(
         .unwrap_or_default()
         .split_ascii_whitespace()
         .collect::<Vec<_>>();
-    let command = words.first().copied().unwrap_or_default();
+    let source = token
+        .resolved_spec(&context.specs)
+        .map_or(TaskSource::None, |(node, _)| node.task_source);
     let mut values = Vec::<(String, String)>::new();
-    if matches!(command, "npm" | "pnpm" | "yarn" | "bun")
-        && (words.len() <= 2 || words.get(1).is_some_and(|value| *value == "run"))
-    {
-        values.extend(package_script_names(cwd));
-    } else if command == "just" {
-        values.extend(conservative_just_recipes(cwd));
-    } else if command == "make" {
-        values.extend(conservative_make_targets(cwd));
-    } else {
-        return Vec::new();
+    match source {
+        TaskSource::Node
+            if words.len() <= 2 || words.get(1).is_some_and(|value| *value == "run") =>
+        {
+            values.extend(package_script_names(cwd));
+        }
+        TaskSource::Just => values.extend(conservative_just_recipes(cwd)),
+        TaskSource::Make => values.extend(conservative_make_targets(cwd)),
+        TaskSource::Node | TaskSource::None => return Vec::new(),
     }
     values
         .into_iter()
@@ -2152,32 +2166,6 @@ fn candidate_from_file(
             directory: candidate.is_directory,
         }),
         &token.query,
-    )
-}
-
-/// Git subcommands whose next argument may be a branch, tag or revision. `git add ` must not
-/// list branches: the useful argument there is a file.
-fn git_subcommand_takes_refs(subcommand: &str) -> bool {
-    matches!(
-        subcommand,
-        "branch"
-            | "checkout"
-            | "cherry-pick"
-            | "describe"
-            | "diff"
-            | "fetch"
-            | "log"
-            | "merge"
-            | "pull"
-            | "push"
-            | "rebase"
-            | "reset"
-            | "restore"
-            | "revert"
-            | "show"
-            | "switch"
-            | "tag"
-            | "worktree"
     )
 }
 
@@ -2552,10 +2540,13 @@ fn tab_group_rank(group: CompletionGroup) -> u8 {
         CompletionGroup::Subcommands => 2,
         CompletionGroup::Options => 3,
         CompletionGroup::Arguments => 4,
-        CompletionGroup::Files | CompletionGroup::Directories => 5,
-        CompletionGroup::GitBranchesAndTags => 6,
-        CompletionGroup::History => 7,
-        CompletionGroup::Environment => 8,
+        // zsh's `list-dirs-first`: directories are places to enter, so they lead the list and
+        // files follow, each block still sorted by name.
+        CompletionGroup::Directories => 5,
+        CompletionGroup::Files => 6,
+        CompletionGroup::GitBranchesAndTags => 7,
+        CompletionGroup::History => 8,
+        CompletionGroup::Environment => 9,
     }
 }
 
@@ -2565,10 +2556,11 @@ fn tab_group_rank(group: CompletionGroup) -> u8 {
 /// wins regardless of which provider produced it, and the completion group is only a tie-breaker.
 ///
 /// `Tab` is a *navigation* gesture rather than a "best match" lookup: entries are sorted strictly
-/// by name inside their class. Commands come first, then the entries of the directory currently
-/// being browsed (files and folders interleaved alphabetically), then providers that can only
-/// offer results from elsewhere. Without the class gate a long historical command line or a
-/// distant path can outrank the folder the user is looking at.
+/// by name inside their class. Commands come first, then the directories of the folder currently
+/// being browsed, then its files — zsh's `list-dirs-first`, so places to enter are visible before
+/// names to type — and finally providers that can only offer results from elsewhere. Without the
+/// class gate a long historical command line or a distant path can outrank the folder the user is
+/// looking at.
 fn compare_candidates(
     left: &CompletionCandidate,
     right: &CompletionCandidate,
@@ -3003,6 +2995,24 @@ mod tests {
             Some("semantic-test"),
         );
         assert_eq!(missing[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    fn refs_and_project_tasks_are_data_driven() {
+        let specs = specs::builtin_specs();
+        let node = |path: &[&str]| resolve_spec_chain(&specs, path);
+        let checkout = node(&["git", "checkout"]).expect("git checkout");
+        assert!(checkout.0.accepts_refs, "git checkout accepts refs");
+        let add = node(&["git", "add"]).expect("git add");
+        assert!(!add.0.accepts_refs, "git add completes files, not refs");
+
+        let npm = node(&["npm"]).expect("npm");
+        assert_eq!(npm.0.task_source, TaskSource::Node);
+        let make = node(&["make"]).expect("make");
+        assert_eq!(make.0.task_source, TaskSource::Make);
+        let just = node(&["just"]).expect("just");
+        assert_eq!(just.0.task_source, TaskSource::Just);
+        assert_eq!(npm.1, 0);
     }
 
     #[test]
@@ -3589,7 +3599,6 @@ mod tests {
             command_word: Some("cat".to_owned()),
             argument_index: 1,
             words: vec!["cat".to_owned()],
-            subcommand: None,
         };
         let candidate = FileCandidate {
             absolute_path: PathBuf::from("/repo/src/utils.rs"),
@@ -3750,7 +3759,6 @@ mod tests {
 
         let add = token_context("git add ", 8);
         assert_eq!(add.command_word.as_deref(), Some("git"));
-        assert_eq!(add.subcommand.as_deref(), Some("add"));
         assert_eq!(add.argument_index, 2);
 
         let command = token_context("docker", 6);
@@ -3811,7 +3819,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_orders_files_and_directories_by_name() {
+    fn tab_lists_directories_before_files() {
         let candidate = |value: &str, kind, group| {
             make_candidate(
                 ByteRange::new(0, 0),
@@ -3829,13 +3837,18 @@ mod tests {
         };
         let ordered = rank_and_dedupe(
             vec![
-                candidate("zeta.txt", CompletionKind::File, CompletionGroup::Files),
+                candidate("aardvark.txt", CompletionKind::File, CompletionGroup::Files),
+                candidate(
+                    "zeta/",
+                    CompletionKind::Directory,
+                    CompletionGroup::Directories,
+                ),
+                candidate("beta.txt", CompletionKind::File, CompletionGroup::Files),
                 candidate(
                     "alpha/",
                     CompletionKind::Directory,
                     CompletionGroup::Directories,
                 ),
-                candidate("beta.txt", CompletionKind::File, CompletionGroup::Files),
             ],
             "",
             CompletionTrigger::Tab,
@@ -3843,7 +3856,8 @@ mod tests {
         .into_iter()
         .map(|candidate| candidate.display_text.to_string())
         .collect::<Vec<_>>();
-        assert_eq!(ordered, vec!["alpha/", "beta.txt", "zeta.txt"]);
+        // Directories first even when a file sorts before them alphabetically.
+        assert_eq!(ordered, vec!["alpha/", "zeta/", "aardvark.txt", "beta.txt"]);
     }
 
     #[test]

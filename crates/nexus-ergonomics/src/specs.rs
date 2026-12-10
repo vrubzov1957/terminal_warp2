@@ -4,14 +4,15 @@
 //!
 //! - `assets/completions/vendor/fig.toml` is generated from the MIT-licensed Fig autocomplete
 //!   package by `tools/completion/fig-import.mjs` and provides the broad command tree.
-//! - `assets/completions/commands.toml` is the small curated layer: platform filters and the
-//!   argument policy (files, directories or none) that Fig specs do not model.
+//! - `assets/completions/commands.toml` is the small curated layer: platform filters, the
+//!   argument policy (files, directories or none), Git-ref slots and named-task sources that
+//!   Fig specs do not model.
 //! - User files in `<config-dir>/completions/*.toml` (or `NEXUS_COMPLETIONS_DIR`) are merged last.
 //!
 //! Entries are path-based (`path = "docker compose up"`), so later files can override one node
 //! without repeating its parent. The tree is built once at broker construction.
 
-use crate::{ArgumentPolicy, StaticCommandSpec};
+use crate::{ArgumentPolicy, StaticCommandSpec, TaskSource};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -43,10 +44,16 @@ struct SpecEntry {
     distros: Option<Vec<String>>,
     #[serde(default)]
     exclude: Option<Vec<String>>,
+    /// The argument slot accepts Git branches, tags and revisions.
+    #[serde(default)]
+    refs: Option<bool>,
     #[serde(default)]
     subcommands: Option<Vec<String>>,
     #[serde(default)]
     options: Option<Vec<String>>,
+    /// Named-task source for the argument slot: `node`, `just` or `make`.
+    #[serde(default)]
+    tasks: Option<SpecTask>,
     /// Replace the inherited lists instead of adding to them. Used only for a deliberate
     /// correction of vendor data.
     #[serde(default)]
@@ -60,6 +67,27 @@ enum SpecPolicy {
     None,
     Entries,
     Directories,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SpecTask {
+    #[default]
+    None,
+    Node,
+    Just,
+    Make,
+}
+
+impl From<SpecTask> for TaskSource {
+    fn from(value: SpecTask) -> Self {
+        match value {
+            SpecTask::None => Self::None,
+            SpecTask::Node => Self::Node,
+            SpecTask::Just => Self::Just,
+            SpecTask::Make => Self::Make,
+        }
+    }
 }
 
 impl From<SpecPolicy> for ArgumentPolicy {
@@ -189,6 +217,12 @@ fn insert_entry(nodes: &mut Vec<StaticCommandSpec>, words: &[String], entry: Spe
 fn apply_entry(node: &mut StaticCommandSpec, entry: SpecEntry, path: &str) {
     if let Some(policy) = entry.policy {
         node.argument_policy = policy.into();
+    }
+    if let Some(value) = entry.refs {
+        node.accepts_refs = value;
+    }
+    if let Some(value) = entry.tasks {
+        node.task_source = value.into();
     }
     if let Some(values) = entry.platforms {
         node.platforms = values;

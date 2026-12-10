@@ -8,9 +8,13 @@
   vendored, MIT-licensed Fig package (2735 nodes) plus a small curated layer for argument policies,
   platform filters and commands Fig lacks (ADR-0069). Users can drop their own `.toml` files into
   `<config-dir>/completions` or point `NEXUS_COMPLETIONS_DIR` at a folder.
+- **Per-command behaviour is dictionary data.** `policy` (files/directories/none), `refs` (Git
+  branches for `git checkout`, never for `git add`) and `tasks` (node/just/make) are TOML fields,
+  so a new command is a data edit rather than another Rust list.
 - **Nested subcommands resolve like a shell.** `docker ` → `docker compose ` → `docker compose up `
-  each show the next slot's words. Flags wait for a `-` (zsh's argument/option split), so `touch `
-  lists files while `touch -` lists flags. Resolution stops at the first word the node does not
+  each show the next slot's words. Directories come first and files follow (`list-dirs-first`), and
+  flags wait for a `-` (zsh's argument/option split), so `touch ` lists folders and files while
+  `touch -` lists flags. Resolution stops at the first word the node does not
   own, so `docker compose -f x up` does not silently become `docker`.
 - **Native shells are queried when they can answer.** Bash uses its registered `bash-completion`
   function through `COMPREPLY`; PowerShell uses `TabExpansion2` for cmdlets and parameters.
