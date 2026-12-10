@@ -136,6 +136,10 @@ struct GhosttySurfaceState {
     damage: TerminalDamageSnapshot,
     /// Palette the memoized rows were materialized with; a theme switch clears the memo.
     palette: GhosttyPalette,
+    /// Row of the most recent trusted `OSC 133;A` prompt. The command echo and the typed command
+    /// share this row in the common shells, so the first output row is `prompt + 1` even when the
+    /// block is created after the echo has already scrolled the cursor down.
+    last_prompt_absolute_line: Option<i64>,
 }
 
 impl Drop for GhosttySurfaceState {
@@ -267,6 +271,7 @@ impl GhosttySurface {
                 row_memo: HashMap::new(),
                 damage: TerminalDamageSnapshot::default(),
                 palette,
+                last_prompt_absolute_line: None,
             })),
         })
     }
@@ -344,7 +349,22 @@ impl GhosttySurface {
             false
         };
         let cursor = state.cursor_screen_y();
-        let anchor_line = state.trimmed_total.saturating_add(cursor).saturating_add(1);
+        let cursor_absolute = state.trimmed_total.saturating_add(cursor);
+        // The block starts at the first output row, i.e. the row after the prompt/echo row. The
+        // cursor at submit time is not reliable: the composer writes the command into the shell's
+        // line editor, so by the time the block is created the echo may already have scrolled the
+        // cursor onto the first output row (or further). The last trusted `A` marker names the
+        // prompt row exactly; the `C` marker confirmation can still move the anchor down to the
+        // real output row for shells that echo the command on a separate line.
+        let anchor_line = state
+            .last_prompt_absolute_line
+            .filter(|prompt| *prompt >= state.trimmed_total && *prompt <= cursor_absolute)
+            .map_or(cursor_absolute.saturating_add(1), |prompt| {
+                prompt.saturating_add(1)
+            });
+        // The prompt row is consumed by this block. A queued command submitted before the shell
+        // draws its next `A` marker must fall back to the cursor, not reuse a stale prompt row.
+        state.last_prompt_absolute_line = None;
         state.active_block = Some(block_id);
         state
             .anchors
@@ -361,10 +381,11 @@ impl GhosttySurface {
     /// Record the next prompt's row at a trusted `OSC 133;A` boundary.
     pub(crate) fn note_prompt_row_at_cursor(&self) {
         let mut state = self.inner.lock();
+        let prompt_absolute = state.trimmed_total.saturating_add(state.cursor_screen_y());
+        state.last_prompt_absolute_line = Some(prompt_absolute);
         let Some(block_id) = state.active_block else {
             return;
         };
-        let prompt_absolute = state.trimmed_total.saturating_add(state.cursor_screen_y());
         if let Some(anchor) = state.anchors.get_mut(&block_id) {
             anchor.prompt_absolute_line = Some(prompt_absolute);
         }
@@ -423,6 +444,7 @@ impl GhosttySurface {
         }
         // Reflow changes the history shape, so absolute ids are rebased for the new generation.
         state.trimmed_total = 0;
+        state.last_prompt_absolute_line = None;
         state.row_memo.clear();
         state.damage = TerminalDamageSnapshot {
             full: true,
@@ -496,6 +518,12 @@ impl GhosttySurface {
             .trimmed_total
             .saturating_add(i64::try_from(dropped).unwrap_or(i64::MAX));
         let trimmed_total = state.trimmed_total;
+        if state
+            .last_prompt_absolute_line
+            .is_some_and(|prompt| prompt < trimmed_total)
+        {
+            state.last_prompt_absolute_line = None;
+        }
         state
             .row_memo
             .retain(|absolute, _| *absolute >= trimmed_total);
@@ -737,6 +765,12 @@ impl GhosttySurfaceState {
                     .saturating_add(i64::try_from(trimmed).unwrap_or(i64::MAX));
                 self.row_memo
                     .retain(|absolute, _| *absolute >= self.trimmed_total);
+                if self
+                    .last_prompt_absolute_line
+                    .is_some_and(|prompt| prompt < self.trimmed_total)
+                {
+                    self.last_prompt_absolute_line = None;
+                }
             }
         }
         scrolled_total
@@ -1152,6 +1186,44 @@ mod tests {
             .iter()
             .map(|line| line.plain_text().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn block_keeps_the_first_output_row_when_begin_runs_after_the_echo() {
+        let surface = surface();
+        surface.advance(b"$ ");
+        surface.note_prompt_row_at_cursor();
+        // The composer writes the line into the shell's line editor, so the echo (and the newline
+        // that follows it) is already on screen when the semantic block is created. Anchoring at
+        // `cursor + 1` would skip the first output row; the trusted prompt row names it exactly.
+        surface.advance(b"seq 1 40\r\n");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"1\r\n2\r\n3\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(lines.first().map(String::as_str), Some("1"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "2"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "3"), "{lines:?}");
+    }
+
+    #[test]
+    fn block_keeps_the_prompt_out_when_the_marker_precedes_the_echo() {
+        let surface = surface();
+        surface.advance(b"PS> ");
+        surface.note_prompt_row_at_cursor();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // The private C marker can arrive before the echo rows (ConPTY). The prompt row is still
+        // the trusted floor, so the echo and prompt never enter the block body.
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"cmd\r\none\r\ntwo\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(lines, vec!["one".to_owned(), "two".to_owned()], "{lines:?}");
     }
 
     #[test]

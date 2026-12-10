@@ -1,9 +1,9 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: in progress (both code layers shipped and installed in build 324; manual probe + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 20:40
+> Document status: in progress (wrapper + extent layers shipped; late-anchor fix in the working tree; packaging + real brew pending)
+> Started: 2026-12-10 · Last updated: 2026-12-10 21:05
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
-> `git status`. The wrapper fix is shipped; the second-layer extent rule is still open.
+> `git status`. The wrapper fix and the extent rule are shipped; the late-anchor fix is ready to package.
 
 ## 1. Task
 
@@ -482,6 +482,48 @@ Probe fixes (local `tmp/`, not committed): both scripts leave the block with lin
 `CSI B`, so the summary is printed below the last bar; the render probe enters raw mode with
 `stty raw -echo isig` so Ctrl+C still delivers `SIGINT`.
 
+### 4.11 First output rows swallowed by a late block anchor (packaged daemon)
+
+The packaged build (daemon backend, `pty=128x32`) still dropped the first rows of every block:
+`seq 1 40` started at `2`, `full 20` at `row3`, `sync 8` at `row2`, and `tall 20` in the middle of
+the wrapped `Fetching downloads` line. The temporary `nexus::diag162` logs (removed before the
+commit) showed why:
+
+| Block | `begin` cursor | last trusted prompt | anchor | completed frame |
+|---|---|---|---|---|
+| `seq 1 40` | 1 | 0 | 2 | start 2, first `2` (39 lines) |
+| `full 20` | 43 | 41 | 44 | start 44, first `row3` (5 lines) |
+| `sync 8` | 51 | 49 | 52 | start 52, first `row2` (6 lines) |
+
+`begin_block` anchored at `cursor + 1`, assuming the cursor was still on the prompt/command row.
+The composer writes the command into the shell's line editor, so by the time the semantic
+projection creates the block the echo and the first output rows have already scrolled the cursor
+down. The trusted `C` marker could not correct it: the submit floor was already `cursor + 1`, and
+`reanchor` only moves the anchor down (`candidate.max(floor)`).
+
+Fix: `GhosttySurfaceState::last_prompt_absolute_line` records every trusted `OSC 133;A` prompt.
+`begin_block` anchors at `prompt + 1` (the first output row) and uses the same row as the floor.
+The `C` marker can still move the anchor down for shells that echo the command on a separate line.
+The prompt row is consumed when the block starts, so a queued command submitted before the next
+`A` marker falls back to the cursor instead of reusing a stale row. It is also invalidated on
+resize (absolute ids rebased) and when it falls below the trim base. This keeps the Warp-style
+block chrome: the prompt/echo row is never output, and the completion clamp still ends the block
+at the next prompt.
+
+Verified on the daemon backend at `pty=128x31` (`--daemon`, two commands):
+
+- `seq 1 40` → 40 stored lines, first `1`;
+- `sync 8` → 10 stored lines: the Ruby warning (2), `probe mode=…`, `row1`…`row6`, `probe-done`.
+
+Regression tests: `block_keeps_the_first_output_row_when_begin_runs_after_the_echo`,
+`block_keeps_the_prompt_out_when_the_marker_precedes_the_echo`.
+
+The packaged run also exposed a separate operational trap: the GUI attached to a daemon started
+at 08:52 while the installed daemon binary was from 19:31. The client compares only semver and
+protocol, so an old daemon survives an app update and masks the session fixes. The daemon was
+stopped for the test; a build-id/started-at staleness check is the follow-up (client-server parity
+with Rex).
+
 ## 5. Work plan
 
 - [x] Map the pipeline and the wakeup/render gates in code.
@@ -498,6 +540,8 @@ Probe fixes (local `tmp/`, not committed): both scripts leave the block with lin
 - [x] Run `scripts/check.sh` (result in the report).
 - [x] Package with `scripts/package-macos.sh` (build 318, 19 verifier checks) and install to
   `/Applications/Nexus Terminal.app`.
+- [x] Trace the first-row loss on the packaged daemon backend; anchor the block at the last
+  trusted `A` prompt row instead of `cursor + 1`.
 - [ ] Real `brew upgrade` smoke test on the installed build — follow-up.
 - [x] Study libghostty-vt 1.0.2 sources in a temp checkout: `wrap`/`wrap_continuation`,
   `Terminal.linefeed`, render-state FULL-on-scroll, `ghostty_render_state_clean`.
@@ -582,6 +626,9 @@ Probe fixes (local `tmp/`, not committed): both scripts leave the block with lin
 | 2026-12-10 | `python3 scripts/visual_test.py ... --command "sleep 30" --input key:ctrl-c` | passed | block shows `3.48 s · interrupted`; the app's interrupt path works in cooked mode |
 | 2026-12-10 | `python3 scripts/visual_test.py ... --command ".../nexus-render-probe.rb sync 30" --input key:ctrl-c` | passed | after `stty raw -echo isig` the probe is interrupted (`Interrupt` backtrace, six rows preserved) |
 | 2026-12-10 | `scripts/check.sh` (after removing the trace) | passed | `CHECK_EXIT=0`; 82 `test result: ok` lines |
+| 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | 95 tests, including the two late-anchor regressions |
+| 2026-12-10 | `python3 scripts/visual_test.py --daemon ...` (debug app + daemon, pty 128x31) | passed | `seq 1 40` 40 lines first `1`; `sync 8` 10 lines starting with the Ruby warning |
+| 2026-12-10 | `scripts/check.sh` (final, after the late-anchor fix) | passed | `CHECK_EXIT=0` |
 
 ## 9. Step log
 
@@ -612,8 +659,14 @@ Probe fixes (local `tmp/`, not committed): both scripts leave the block with lin
   Ctrl+C byte instead of receiving `SIGINT`. `stty raw -echo isig` fixes it; the same key path
   interrupts a cooked `sleep 30`, proving the product side is correct. Verified the corrected
   probes in the visual harness: `full 12` and `sync 8` keep all six rows live and at completion.
-- Next: rerun the corrected probes in a fresh tab and one real `HOMEBREW_NO_AUTO_UPDATE=1 brew
-  upgrade`.
+- 2026-12-10 — Packaged diagnostic run (daemon backend, `pty=128x32`): `seq 1 40` started at `2`,
+  `full 20` at `row3`, `sync 8` at `row2`. The `nexus::diag162` logs showed `begin_block` anchoring
+  at `cursor + 1` after the echo had already advanced the cursor, so the first output rows fell
+  below the submit floor. Anchored the block at the last trusted `A` prompt row (`prompt + 1`);
+  added the late-anchor and early-marker regressions; verified on the daemon backend at 128x31
+  (`seq 1 40` 40 lines first `1`; `sync 8` 10 lines including the service line and all six rows).
+- Next: package the late-anchor fix, stop the old daemon once, rerun the probes and one real
+  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade`.
 
 ### 9.1 References
 

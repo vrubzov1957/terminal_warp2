@@ -7,9 +7,12 @@
 
 **PARTIAL**
 
-Both code layers are fixed, pinned by tests and shipped in installed build **324**; only the real
-`brew upgrade` smoke test remains. The manual follow-up also traced the reported row loss and the
-unreliable Ctrl+C to the diagnostic probes, not the product (see the follow-up section).
+Both code layers are fixed, pinned by tests and shipped in installed build **324**. The packaged
+daemon test then exposed a third, independent defect: every block dropped its first output rows
+because the block was anchored at `cursor + 1` after the echo had already scrolled the cursor
+down. That is fixed by anchoring at the last trusted `OSC 133;A` prompt row (`prompt + 1`); the
+real `brew upgrade` smoke test remains. The manual follow-up also traced the earlier row loss and
+the unreliable Ctrl+C to the diagnostic probes, not the product (see the follow-up sections).
 
 The first defect — a missing render-state acknowledgement in the Ghostty wrapper — explained the
 original one-row freeze and is fixed. The packaged build test then showed a **second layer**: on a
@@ -66,7 +69,7 @@ Details: working document §4.7, §4.10 and §8.1.
 |---|---|---|
 | `crates/nexus-vt-ghostty/src/lib.rs` | modified | FFI binding for `ghostty_render_state_clean`; acknowledge a consumed dirty frame in `dirty()` so FULL does not stick. |
 | `crates/nexus-vt-ghostty/tests/dirty_tracking.rs` | new | Dirty-state consumption and six-row in-place redraw regressions. |
-| `crates/nexus-session/src/ghostty_surface.rs` | modified | Second layer: bottom-row extent on a scroll, truthful scroll accounting in `write_tracked`, and the in-place/scrolling-frame regressions. |
+| `crates/nexus-session/src/ghostty_surface.rs` | modified | Second layer: bottom-row extent on a scroll, truthful scroll accounting in `write_tracked`, the in-place/scrolling-frame regressions, and the late-anchor fix (`last_prompt_absolute_line`; block starts at `prompt + 1`). |
 | `docs/working/nexus-terminal-iteration-162-working.md` | new | Research record, evidence and the verified fix. |
 | `docs/iteration_reports/nexus-terminal-162-report.md` | new | This report. |
 | `CHANGELOG.md` | modified | Iteration 162 entry. |
@@ -220,11 +223,50 @@ New regression: `completed_frame_keeps_every_row_when_the_summary_is_below_the_b
 temporary trace used for the experiments was removed before the gate; `scripts/check.sh` passed
 with `CHECK_EXIT=0`.
 
+## Follow-up: first output rows and the late block anchor (2026-12-10)
+
+The packaged daemon run (`pty=128x32`) showed every block starting late: `seq 1 40` at `2`,
+`full 20` at `row3`, `sync 8` at `row2`, `tall 20` in the middle of a wrapped line. Temporary
+`nexus::diag162` logs (removed before the commit) gave the exact rows:
+
+| Block | `begin` cursor | last trusted prompt | anchor | completed frame |
+|---|---|---|---|---|
+| `seq 1 40` | 1 | 0 | 2 | start 2, first `2` (39 lines) |
+| `full 20` | 43 | 41 | 44 | start 44, first `row3` (5 lines) |
+| `sync 8` | 51 | 49 | 52 | start 52, first `row2` (6 lines) |
+
+`begin_block` used `cursor + 1` as the anchor and floor. The composer writes the command into the
+shell's line editor, so the echo and the first output rows are already on screen when the semantic
+block is created; `cursor + 1` therefore skips them. The `C` marker cannot correct it because the
+floor is already above the real output row.
+
+The fix records the last trusted `OSC 133;A` prompt row and anchors at `prompt + 1`, which is the
+first output row in the common shells. The `C` confirmation still moves the anchor down when a
+shell echoes the command on a separate line. The prompt row is invalidated on resize and when it
+falls below the trim base. The Warp-style block chrome is preserved: the prompt/echo row is never
+output, and the completion clamp still ends the block at the next prompt.
+
+Verified on the daemon backend at `pty=128x31`:
+
+- `seq 1 40` → 40 stored lines, first `1`;
+- `sync 8` → 10 stored lines: Ruby warning (2), `probe mode=…`, `row1`…`row6`, `probe-done`.
+
+Regression tests: `block_keeps_the_first_output_row_when_begin_runs_after_the_echo`,
+`block_keeps_the_prompt_out_when_the_marker_precedes_the_echo`. `nexus-session` has 95 passing
+tests.
+
+A separate operational trap: the GUI attached to a daemon started at 08:52 while the installed
+daemon binary was from 19:31. The client compares only semver/protocol, so an old daemon survives
+an app update and masks the session fixes. The daemon was stopped for the test; a build-id or
+started-at staleness check is the follow-up (Rex-style client/server update).
+
 ## Notes for the next iteration
 
-- Run `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once on build 324, capturing the pane performance
-  sample, to close the real-world verification. The corrected probes already pass on the same
-  product code (`full 12`, `sync 8`: six rows live and at completion).
+- Package the late-anchor fix, install it with the daemon stopped, and run
+  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once, capturing the pane performance sample. The
+  corrected probes already pass on the daemon backend at `pty=128x31`.
+- Add a build-id (or started-at vs binary mtime) staleness check so a GUI update retires an older
+  daemon automatically; until then, stop the daemon once after installing a new build.
 - If a genuine FULL report (resize, reflow, `clear`) is ever observed mid-block in the field, the
   cursor-bounded extent is still correct for it; only consider a defensive "unknown damage"
   fallback if a real reproducer appears — do not add it speculatively.
