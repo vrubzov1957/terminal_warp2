@@ -20,6 +20,27 @@ bundle_feature_enabled() {
   return 1
 }
 
+
+# Replace a previously staged folder even when a running shell or daemon has it as its working
+# directory. Windows refuses to delete a directory with an open handle; renaming it frees the
+# original path for the new package, and the old tree is removed once the handle closes.
+reset_stage() {
+  local stage="$1"
+  [[ -e "$stage" ]] || return 0
+  if rm -rf "$stage" 2>/dev/null; then
+    return 0
+  fi
+  local old="${stage}.old-$(date +%s)"
+  if mv "$stage" "$old" 2>/dev/null; then
+    echo "[package] previous stage is in use; moved it to $old" >&2
+    rm -rf "$old" 2>/dev/null || true
+    return 0
+  fi
+  echo "[package] FAIL: cannot replace $stage; a process is using the folder" >&2
+  echo "[package] Fix: close the shell/terminal whose working directory is inside it and rerun" >&2
+  return 1
+}
+
 stage_linux_helper() {
   local destination="$1"
   local source="${NEXUS_LINUX_HELPER_DIR:-$ROOT/dist/linux-helper}"

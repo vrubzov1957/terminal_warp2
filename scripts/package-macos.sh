@@ -73,7 +73,7 @@ export NEXUS_LIBGHOSTTY_VT=1
 # the stable ~/.local/bin symlink) and next to the daemon (NEXUS_BIN_DIR/PATH inside panes).
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-cli --release
 
-rm -rf "$BUNDLE"
+reset_stage "$BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp target/release/nexus-terminal "$CONTENTS/MacOS/nexus-terminal"
 # The GUI looks for `nexus-daemon` next to its own executable, so the daemon ships inside

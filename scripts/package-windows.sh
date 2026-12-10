@@ -102,7 +102,7 @@ CLI="$ROOT/target/release/nexus.exe"
 [[ -s "$DAEMON" ]] || fail "release build did not produce $DAEMON" "inspect the cargo output above"
 [[ -s "$CLI" ]] || fail "release build did not produce $CLI" "inspect the cargo output above"
 
-rm -rf "$STAGE"
+reset_stage "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses"
 cp "$EXE" "$STAGE/nexus-terminal.exe"
 cp "$DAEMON" "$STAGE/nexus-daemon.exe"

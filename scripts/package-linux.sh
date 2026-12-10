@@ -101,7 +101,7 @@ for binary in "$EXE" "$DAEMON" "$CLI"; do
   [[ -s "$binary" ]] || fail "release build did not produce $binary" "inspect the cargo output above"
 done
 
-rm -rf "$STAGE"
+reset_stage "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses" \
   "$STAGE/share/applications" "$STAGE/share/icons/hicolor/256x256/apps"
 cp "$EXE" "$STAGE/nexus-terminal"
