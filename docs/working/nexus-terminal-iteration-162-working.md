@@ -1,7 +1,7 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
 > Document status: in progress (wrapper + extent + late-anchor + daemon update + packaging fixes ready; build 327 packaged; install + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 22:05
+> Started: 2026-12-10 · Last updated: 2026-12-10 20:39
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. The wrapper, extent and late-anchor fixes are ready; the daemon update and packaging fixes are in the working tree.
 
