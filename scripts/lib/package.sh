@@ -36,6 +36,15 @@ reset_stage() {
     rm -rf "$old" 2>/dev/null || true
     return 0
   fi
+  # Windows also refuses the rename when the folder is a shell's working directory. Its
+  # children can still be removed, so empty the directory in place and reuse it.
+  if [[ -d "$stage" ]]; then
+    find "$stage" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    if [[ -z "$(ls -A "$stage" 2>/dev/null)" ]]; then
+      echo "[package] previous stage is a working directory; cleared it in place" >&2
+      return 0
+    fi
+  fi
   echo "[package] FAIL: cannot replace $stage; a process is using the folder" >&2
   echo "[package] Fix: close the shell/terminal whose working directory is inside it and rerun" >&2
   return 1
