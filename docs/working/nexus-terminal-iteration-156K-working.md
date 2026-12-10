@@ -324,3 +324,27 @@ Four Windows reports were reproduced or traced after the first merge:
 Verified on the Windows bench with the 0.1.159 build: the composer screenshot shows `cd ` green,
 the block header carries no separate yellow row, the settings page renders with static toggles, and
 the close/relaunch acceptance still reports `daemon_pid_reused=true` and `matches_run1=true`.
+
+## 17. Packaging over a busy Windows stage
+
+A release rerun on the Windows bench failed with `rm: cannot remove ... dist/Nexus Terminal:
+Device or resource busy`. Two independent causes were found:
+
+- the previously packaged `nexus-daemon.exe` was still running from `dist/Nexus Terminal`, and a
+  running executable keeps its folder open;
+- a terminal pane had `dist/Nexus Terminal` as its working directory, and Windows refuses to
+  delete or rename a directory that is a process cwd.
+
+`scripts/package-windows.sh` now stops only package-owned processes first: `stop_stage_processes`
+enumerates `Win32_Process` through PowerShell, matches executables whose path starts with the stage
+root, prints `[package] stopping <path> (<pid>)` and stops them. A daemon installed under
+`%LOCALAPPDATA%\nexus\NexusTerminal` is outside the stage and is deliberately not touched.
+
+`reset_stage` in `scripts/lib/package.sh` then tries three strategies in order: delete the folder,
+rename it aside (and remove the old tree once the handle closes), or, when the folder itself is a
+shell cwd, empty its children in place and reuse it. The last case logs
+`[package] previous stage is a working directory; cleared it in place`.
+
+Verified on the Windows bench: with a staged `nexus-daemon.exe` running, `windows-check.sh --mode
+package` printed `[package] stopping ...dist/Nexus Terminal/nexus-daemon.exe` and replaced the
+stage; `verify-package.py` reported 13 checks and the portable archive was created.

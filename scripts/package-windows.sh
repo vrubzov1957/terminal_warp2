@@ -98,10 +98,13 @@ stop_stage_processes() {
   command -v cygpath >/dev/null 2>&1 || return 0
   local stage_win
   stage_win="$(cygpath -w "$STAGE")"
+  # Require the separator after the root: `Nexus Terminal` is a prefix of `Nexus Terminal-3`,
+  # and a sibling stage must not be stopped.
   powershell.exe -NoProfile -NonInteractive -Command "
     \$root = '$stage_win';
+    \$prefix = \$root.TrimEnd('\') + '\';
     Get-CimInstance Win32_Process |
-      Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$root, [System.StringComparison]::OrdinalIgnoreCase) } |
+      Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$prefix, [System.StringComparison]::OrdinalIgnoreCase) } |
       ForEach-Object {
         Write-Host ('[package] stopping ' + \$_.ExecutablePath + ' (' + \$_.ProcessId + ')');
         Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue
