@@ -26195,8 +26195,10 @@ fn workspace_search_clears_items_immediately(query: &str) -> bool {
 /// Case-insensitive substring match, falling back to an in-order subsequence so a half-typed
 /// path (`cratne` for `crates/nexus`) still narrows the cached rows.
 fn workspace_search_path_matches(path: &str, query: &str) -> bool {
-    let path = path.to_lowercase();
-    let query = query.to_lowercase();
+    // Separators are platform-specific; a user typing `/` on Windows (or `\` on Unix) should
+    // still narrow the cached rows.
+    let path = path.replace('\\', "/").to_lowercase();
+    let query = query.replace('\\', "/").to_lowercase();
     if query.is_empty() || path.contains(&query) {
         return true;
     }
@@ -31863,6 +31865,10 @@ mod tests {
             "docs/adr/0069.md",
             "crates/ne"
         ));
+        assert!(
+            workspace_search_path_matches("crates\\nexus-app\\main.rs", "crates/ne"),
+            "Windows separators must not block a slash query"
+        );
 
         let filtered = workspace_search_local_matches(&pool, "crates/ne", 10)
             .into_iter()
