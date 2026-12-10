@@ -60,7 +60,13 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
     line (`Searching…` / `No matching files`) instead of collapsing while a query is typed, while
     an untouched Cmd+T shows no panel at all, and path scoring normalizes `\` to `/` so a slash
     query works on Windows.
-11. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
+11. **Cursor style drives the command-bar caret** — **done**. The setting now reaches Nexus' own
+    input bar instead of the terminal grid. Beam/block/underline are projected through the existing
+    gpui-base semantic patch; block and underline paint after the text, a lit block repaints its
+    covered glyph in the editor background colour (classic inversion), and a blink-off frame paints
+    nothing so the normal glyph stays. `composer_caret_shape_maps_every_configured_style` pins the
+    mapping.
+12. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
 
 ## Changed and new files
 

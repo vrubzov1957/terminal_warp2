@@ -21702,8 +21702,8 @@ fn cursor_style_row(
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
                         .child(
-                            "Beam, block or underline for the terminal grid. The composer caret stays \
-                             a beam and uses the same theme accent.",
+                            "Beam, block or underline for the command-bar caret. The terminal grid \
+                             keeps its own theme cursor.",
                         ),
                 ),
         )

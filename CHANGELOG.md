@@ -37,8 +37,13 @@
   subsequence), the debounced search replaces that preview with authoritative results, and only a
   confirmed empty batch shows "no results". Same principle as zsh completion: a cached pool filters
   instantly, the expensive lookup runs behind it. The selector also stops vanishing while it
-  searches: an empty list shows `Searching…`, then `No matching files`, instead of collapsing to a
-  zero-height card. On Windows, `/` in a query now narrows `\`-separated paths.
+  searches: once a query is typed, an empty list shows `Searching…`, then `No matching files`,
+  instead of collapsing to a zero-height card; an untouched Cmd+T still shows no panel. On Windows,
+  `/` in a query now narrows `\`-separated paths.
+- **The cursor-style setting drives the command-bar caret.** Beam, block and underline now change
+  the caret in Nexus' own input bar, not the terminal grid. A lit block paints the glyph under it in
+  the editor background colour (classic terminal inversion), and when the caret blinks off the
+  normal glyph shows again. Other inputs keep the beam.
 - **Directories read as directories.** Completion rows for directories carry the platform
   separator and an accent, semibold style, and Tab sorts by class then name instead of grouping
   every file ahead of every directory.

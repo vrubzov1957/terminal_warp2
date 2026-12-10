@@ -33,7 +33,7 @@ use gpui::{
     UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
     prelude::*, px, size, uniform_list,
 };
-use gpui_base::input::{InputBaseState, InputModeKind};
+use gpui_base::input::{InputBaseState, InputModeKind, NexusCaretShape};
 use gpui_component::input::{
     Copy as InputCopy, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
     MoveToNextWord, MoveUp, Position, SelectAll as InputSelectAll,
@@ -51,7 +51,7 @@ use nexus_domain::{
     HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy, PaneKind,
     ProjectionSnapshot, RemoteInteractionMode, RequestId, RunningCommandPresentation, SessionId,
     SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalColor,
-    TerminalDimensions, TerminalModes, TextStyle,
+    TerminalDimensions, TerminalModes, TextStyle, config::CursorStyle,
 };
 use nexus_ergonomics::next_command::{
     MAX_CONTEXTUAL_HISTORY_EXAMPLES, MAX_RANKED_CONTEXTUAL_CANDIDATES, MAX_RECENT_BLOCK_CONTEXT,
@@ -6042,6 +6042,7 @@ impl PaneView {
             subscriptions: Vec::new(),
             tasks: Vec::new(),
         };
+        view.sync_composer_caret_style(cx);
 
         let resize_subscription = cx.observe_window_bounds(window, |_this, window, cx| {
             // The list viewport is finalized during layout, after the platform bounds event.
@@ -8239,6 +8240,7 @@ impl PaneView {
         let running_presentation_changed = self.config.terminal.running_command_presentation
             != config.terminal.running_command_presentation;
         self.config = config;
+        self.sync_composer_caret_style(cx);
         // Font size/line-height changes alter how many native visual rows fit below the
         // half-window product cap even when the platform window itself was not resized.
         self.sync_composer_auto_grow_limit(window, cx);
@@ -8254,6 +8256,17 @@ impl PaneView {
         }
         self.update_editor_snapshot(window, cx);
         cx.notify();
+    }
+
+    /// Project the configured terminal cursor style onto the composer caret.
+    ///
+    /// The composer is Nexus' custom input bar; the setting is drawn there rather than in the
+    /// terminal grid renderer. The patched gpui-base paints block/underline under the glyphs, and
+    /// every other input keeps the default beam.
+    fn sync_composer_caret_style(&self, cx: &mut Context<Self>) {
+        let shape = composer_caret_shape(self.config.terminal.cursor_style);
+        self.composer
+            .update(cx, |input, cx| input.set_nexus_caret_shape(shape, cx));
     }
 
     fn shell_family(&self) -> ShellFamily {
@@ -29626,6 +29639,15 @@ fn git_watch_signature(cwd: &Path) -> Option<String> {
     Some(signature)
 }
 
+/// Map the configured cursor style onto the patched input caret shape.
+const fn composer_caret_shape(style: CursorStyle) -> NexusCaretShape {
+    match style {
+        CursorStyle::Beam => NexusCaretShape::Beam,
+        CursorStyle::Block => NexusCaretShape::Block,
+        CursorStyle::Underline => NexusCaretShape::Underline,
+    }
+}
+
 fn git_context_summary(git: &GitContext, include_ahead_behind: bool) -> String {
     if !git.is_repository() {
         return "—".to_owned();
@@ -29938,11 +29960,11 @@ mod tests {
         build_workspace_search_preview, byte_offset_for_styled_line_column,
         byte_offset_for_terminal_column, byte_range_to_input_positions, capture_surface_insets,
         capture_timeline_scroll_anchor, command_display_name, command_reintroduces_draft,
-        compact_notification_preview, composer_auto_grow_max_rows, composer_draft_editable_for,
-        composer_height_limit, composer_input_content_height, composer_metrics,
-        composer_validation_color, composer_vertical_route, composer_visible_metrics,
-        desktop_completion_notification, direct_output_uses_physical_rows,
-        direct_output_wrap_columns, directory_change_command,
+        compact_notification_preview, composer_auto_grow_max_rows, composer_caret_shape,
+        composer_draft_editable_for, composer_height_limit, composer_input_content_height,
+        composer_metrics, composer_validation_color, composer_vertical_route,
+        composer_visible_metrics, desktop_completion_notification,
+        direct_output_uses_physical_rows, direct_output_wrap_columns, directory_change_command,
         drag_scroll_offset_in_first_visible_item, drag_scroll_reached_top, ellipsize_middle_text,
         exact_timeline_tail_offset, floor_char_boundary, foreground_input_active_for,
         foreground_keystroke_bytes, foreground_mouse_button_bytes, foreground_mouse_motion_bytes,
@@ -29979,12 +30001,13 @@ mod tests {
         Bounds, FollowMode, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
         MouseButton, bounds, point, px, size,
     };
+    use gpui_base::input::NexusCaretShape;
     use gpui_component::input::Position;
     use nexus_domain::{
         BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode,
         MouseTracking, PaneId, PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId,
         SessionStatus, StyledLine, StyledRun, TerminalColor, TerminalDimensions, TerminalModes,
-        TextStyle,
+        TextStyle, config::CursorStyle,
     };
     use nexus_ergonomics::{
         CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
@@ -34417,6 +34440,22 @@ mod tests {
             Some(super::GitBadge::Clean {
                 branch: "abcdef1234567890".to_owned()
             })
+        );
+    }
+
+    #[test]
+    fn composer_caret_shape_maps_every_configured_style() {
+        assert_eq!(
+            composer_caret_shape(CursorStyle::Beam),
+            NexusCaretShape::Beam
+        );
+        assert_eq!(
+            composer_caret_shape(CursorStyle::Block),
+            NexusCaretShape::Block
+        );
+        assert_eq!(
+            composer_caret_shape(CursorStyle::Underline),
+            NexusCaretShape::Underline
         );
     }
 

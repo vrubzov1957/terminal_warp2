@@ -41,6 +41,34 @@ def replace_once(text: str, old: str, new: str, label: str) -> str:
     return text.replace(old, new, 1)
 
 
+NEXUS_CARET_SHAPE = f"""/// Caret shape requested by the host composer.
+///
+/// {PATCH_MARKER}. gpui-base only paints a beam; the host selects block/underline and the element
+/// paints it under the text so the glyph at the caret stays readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NexusCaretShape {{
+    #[default]
+    Beam,
+    Block,
+    Underline,
+}}
+
+"""
+
+NEXUS_CARET_METHOD = f"""    /// Select the caret shape painted by this input.
+    ///
+    /// {PATCH_MARKER}. Only the host composer sets this; settings, filters and search fields keep
+    /// the default beam.
+    pub fn set_nexus_caret_shape(&mut self, shape: NexusCaretShape, cx: &mut Context<Self>) {{
+        if self.nexus_caret_shape == shape {{
+            return;
+        }}
+        self.nexus_caret_shape = shape;
+        cx.notify();
+    }}
+
+"""
+
 NEXUS_METHODS = f"""    /// Set presentation-only custom highlight ranges without mutating editor text or interaction state.
     ///
     /// Ranges are UTF-8 byte offsets in the current input buffer. They are clipped to valid
@@ -199,6 +227,12 @@ def patch_state(path: Path) -> bool:
     )
     text = replace_once(
         text,
+        "pub struct InputBaseState<M: InputModeKind> {\n",
+        NEXUS_CARET_SHAPE + "pub struct InputBaseState<M: InputModeKind> {\n",
+        "state caret shape enum",
+    )
+    text = replace_once(
+        text,
         "    /// The start offset of a pressed token, with the document revision and\n"
         "    /// pointer position at the press.\n",
         f"    /// Presentation-only foreground/style ranges supplied by the host application.\n"
@@ -207,6 +241,9 @@ def patch_state(path: Path) -> bool:
         f"    /// Host opt-out of the component's inner editor padding.\n"
         f"    /// {PATCH_MARKER}\n"
         "    pub(super) nexus_unpadded_surface: bool,\n"
+        f"    /// Host-selected caret shape.\n"
+        f"    /// {PATCH_MARKER}\n"
+        "    pub(super) nexus_caret_shape: NexusCaretShape,\n"
         "    /// The start offset of a pressed token, with the document revision and\n"
         "    /// pointer position at the press.\n",
         "state custom_highlights field",
@@ -224,7 +261,8 @@ def patch_state(path: Path) -> bool:
         "            custom_highlights: Vec::new(),\n",
         "            display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),\n"
         "            custom_highlights: Vec::new(),\n"
-        "            nexus_unpadded_surface: false,\n",
+        "            nexus_unpadded_surface: false,\n"
+        "            nexus_caret_shape: NexusCaretShape::Beam,\n",
         "state nexus_unpadded_surface init",
     )
     # The component republishes its own frame padding on every render; the host opt-out has to
@@ -250,7 +288,12 @@ def patch_state(path: Path) -> bool:
     /// The offset is the UTF-8 offset.
     pub fn cursor(&self) -> usize {
 """
-    text = replace_once(text, cursor_anchor, NEXUS_METHODS + cursor_anchor, "state nexus helpers")
+    text = replace_once(
+        text,
+        cursor_anchor,
+        NEXUS_METHODS + NEXUS_CARET_METHOD + cursor_anchor,
+        "state nexus helpers",
+    )
 
     # Clear stale ranges on the same edit that invalidates them, before any downstream
     # highlighter/completion work: the InputEvent::Change subscriber republishes fresh ranges.
@@ -346,6 +389,13 @@ def patch_element(path: Path) -> bool:
     # 1. Insert the coverage helper in front of the decoration composer, so both the AutoGrow path
     #    and the CodeEditor path can call it.
     decoration_anchor = "fn compose_decoration_collections<'a>(\n"
+    text = replace_once(
+        text,
+        "use super::{\n    InputBaseState, PrepaintCaretGeometry, RangeDecorationStyle, TextDecoration,\n",
+        "use super::state::NexusCaretShape;\n"
+        "use super::{\n    InputBaseState, PrepaintCaretGeometry, RangeDecorationStyle, TextDecoration,\n",
+        "element caret shape import",
+    )
     text = replace_once(text, decoration_anchor, NEXUS_STYLE_HELPER + decoration_anchor,
                         "element semantic helper")
 
@@ -404,6 +454,196 @@ def patch_element(path: Path) -> bool:
         };
 """,
         "element autogrow semantic styles",
+    )
+
+    text = replace_once(
+        text,
+        """struct CursorRenderInfo {
+    bounds: Bounds<Pixels>,
+    is_active: bool,
+}""",
+        """struct CursorRenderInfo {
+    bounds: Bounds<Pixels>,
+    is_active: bool,
+    /// The single glyph under a block caret, shaped in the editor background colour so a lit block
+    /// inverts it like a classic terminal cursor. `None` for beam/underline or an empty cell.
+    inverted_glyph: Option<ShapedLine>,
+}""",
+        "element cursor render info field",
+    )
+    text = replace_once(
+        text,
+        """                CursorRenderInfo {
+                    bounds,
+                    is_active: info.is_active,
+                }""",
+        """                CursorRenderInfo {
+                    bounds,
+                    is_active: info.is_active,
+                    inverted_glyph: info.inverted_glyph.clone(),
+                }""",
+        "element cursor render info clone",
+    )
+    text = replace_once(
+        text,
+        """        scroll_size: Size<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> (Vec<CursorRenderInfo>, Point<Pixels>, Option<usize>) {""",
+        """        scroll_size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Vec<CursorRenderInfo>, Point<Pixels>, Option<usize>) {""",
+        "element layout cursors window",
+    )
+    text = replace_once(
+        text,
+        """            cursor_infos.push(CursorRenderInfo {
+                bounds: Bounds::new(
+""",
+        """            let inverted_glyph = (is_active
+                && state.nexus_caret_shape == NexusCaretShape::Block)
+                .then(|| {
+                    let grapheme = state
+                        .text
+                        .slice(cursor.min(state.text.len())..)
+                        .chars()
+                        .next()?;
+                    if grapheme.is_control() {
+                        return None;
+                    }
+                    let text = grapheme.to_string();
+                    let run = TextRun {
+                        len: text.len(),
+                        font: window.text_style().font(),
+                        color: state.editor_style.background,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    Some(window.text_system().shape_line(
+                        SharedString::from(text),
+                        window.text_style().font_size.to_pixels(window.rem_size()),
+                        &[run],
+                        None,
+                    ))
+                })
+                .flatten();
+            cursor_infos.push(CursorRenderInfo {
+                bounds: Bounds::new(
+""",
+        "element block caret glyph",
+    )
+    text = replace_once(
+        text,
+        """                    size(CURSOR_WIDTH, cursor_height),
+                ),
+                is_active,
+            });""",
+        """                    size(CURSOR_WIDTH, cursor_height),
+                ),
+                is_active,
+                inverted_glyph,
+            });""",
+        "element block caret glyph push",
+    )
+
+    # 2b. Host-selected caret geometry and the inverted glyph for a block caret. The block and
+    #     underline paint after the text, so a lit block covers its cell and then repaints that one
+    #     glyph in the editor background colour (classic terminal inversion); underline and beam
+    #     never touch the glyph.
+    text = replace_once(
+        text,
+        """        let (focus_handle, show_cursor, disabled, selected_range, editor_style, editor_paddings) = {
+            let state = self.state.read(cx);
+            (
+                state.focus_handle.clone(),
+                state.show_cursor(window, cx),
+                state.disabled,
+                *state.active_selection(),
+                state.editor_style.clone(),
+                state.editor_paddings,
+            )
+        };
+""",
+        """        let (
+            focus_handle,
+            show_cursor,
+            disabled,
+            selected_range,
+            editor_style,
+            editor_paddings,
+            caret_shape,
+        ) = {
+            let state = self.state.read(cx);
+            (
+                state.focus_handle.clone(),
+                state.show_cursor(window, cx),
+                state.disabled,
+                *state.active_selection(),
+                state.editor_style.clone(),
+                state.editor_paddings,
+                state.nexus_caret_shape,
+            )
+        };
+""",
+        "element caret shape state",
+    )
+    text = replace_once(
+        text,
+        """        // Paint blinking cursors (shared blink state for all carets)
+        if focused && show_cursor {
+            for cursor_info in prepaint.cursor_infos_with_scroll() {
+                window.paint_quad(fill(cursor_info.bounds, editor_style.caret));
+            }
+        }
+""",
+        """        // Paint blinking cursors (shared blink state for all carets); block/underline are host
+        // shapes, a lit block also repaints the covered glyph in the editor background colour.
+        if focused && show_cursor {
+            for cursor_info in prepaint.cursor_infos_with_scroll() {
+                let caret = prepaint.last_layout.space_width.max(px(2.));
+                match caret_shape {
+                    NexusCaretShape::Beam => {
+                        window.paint_quad(fill(cursor_info.bounds, editor_style.caret));
+                    }
+                    NexusCaretShape::Underline => {
+                        let bounds = Bounds::new(
+                            point(
+                                cursor_info.bounds.origin.x,
+                                cursor_info.bounds.origin.y + cursor_info.bounds.size.height
+                                    - px(2.),
+                            ),
+                            size(caret, px(2.)),
+                        );
+                        window.paint_quad(fill(bounds, editor_style.caret));
+                    }
+                    NexusCaretShape::Block => {
+                        let bounds = Bounds::new(
+                            cursor_info.bounds.origin,
+                            size(caret, cursor_info.bounds.size.height),
+                        );
+                        window.paint_quad(fill(bounds, editor_style.caret));
+                        if let Some(glyph) = cursor_info.inverted_glyph.as_ref() {
+                            let top = cursor_info.bounds.origin.y
+                                - (prepaint.last_layout.line_height
+                                    - cursor_info.bounds.size.height)
+                                    / 2.;
+                            _ = glyph.paint(
+                                point(cursor_info.bounds.origin.x, top),
+                                prepaint.last_layout.line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+""",
+        "element caret shape paint",
     )
 
     # 3. CodeEditor: the host's semantic foreground wins over syntax colour, while diagnostics and

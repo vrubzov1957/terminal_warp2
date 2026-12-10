@@ -106,6 +106,21 @@ shows the next words that shell would accept, and commands that cannot run are v
   cleared query clears at once; only a confirmed empty batch shows "no results". This is the zsh
   model — a cached pool answers instantly, the expensive lookup refines it — applied to a
   filesystem search instead of `compinit` functions.
+- Decision: a workspace search never collapses to nothing while a query is being typed. The panel is
+  a composer-attached surface and the query lives in the composer, so an empty list during the
+  debounce read as "the search died" (seen on the Windows bench). It renders one muted line,
+  `Searching…` while the batch is in flight and `No matching files` once it is confirmed empty; an
+  untouched Cmd+T still shows no panel, and history still collapses.
+- Decision: path matching normalizes separators on both sides. `path_match_score` compared the raw
+  `to_string_lossy()` form, so a `/` query never matched a Windows `\` path; the display form and
+  every token are normalized to `/` before scoring, and the UI's local pool filter already did the
+  same.
+- Decision: the cursor-style setting styles the command-bar caret, not the terminal grid. The
+  composer is Nexus' own input; the terminal renderer is untouched. Beam/block/underline are
+  projected through the existing gpui-base semantic patch: block and underline paint after the text,
+  a lit block covers its cell and repaints that single glyph in the editor background colour (true
+  terminal inversion), and when the blink is off nothing is painted so the normal glyph remains.
+  Only the composer receives the shape; settings, filters and search keep the beam.
 - Decision: flags belong to the option slot. Options are offered only once the token starts with
   `-`, so `touch ` lists entries and `touch -` lists flags, matching zsh instead of pushing files
   off screen behind a flag list.
@@ -146,8 +161,11 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | macOS visual: Cmd+T Quick Open, type `crates`, then `/ne` (`tmp/visual-161-qo`, `-qo2`) | passed | rows answer the keystroke from the local pool; the batch replaces them |
 | 2026-12-10 | Windows `nexus-ergonomics` | passed | 45 tests (the unix-only scan test is skipped) |
 | 2026-12-10 | Windows visual (`tmp/win161-*`) | passed | `sleep` green via the PowerShell alias catalog; `Get-ChildItem -` lists native parameters; `docker compose ` nested; `cd `/`touch ` directories with `\\`, accent + semibold; unknown red |
-| 2026-12-10 | macOS visual: Cmd+T, `crates/ne` and `zzqqnope` (`tmp/visual-161-qo3`, `-qo4`) | passed | `/` narrows paths; an empty list shows `No matching files`, an untouched Cmd+T shows no panel |
-| 2026-12-10 | Windows `nexus-ui` | 278/279, one environment-dependent test | `iteration_159_git_watch_signature_tracks_head_and_ref` found the bench home's own `.git` after the temp repo was removed; the test now asserts the removed repo stops contributing instead of assuming no ancestor repo |
+| 2026-12-10 | macOS visual: Cmd+T untouched and `crates/ne` (`tmp/visual-161-qo5`, `-qo6`) | passed | no panel until a query exists; `/` narrows paths and rows answer at once |
+| 2026-12-10 | macOS visual: Cmd+T `zzqqnope` (`tmp/visual-161-qo4`) | passed | `No matching files`, the panel stays visible |
+| 2026-12-10 | Windows: Quick Open `crates/ne`, `zzqqnope`, untouched (`tmp/win161c-qo-*`) | passed | `/` finds `crates\\…` rows; an untouched Cmd+T shows no panel, no-match shows `No matching files`; tests 45 + 279 + 6 |
+| 2026-12-10 | Windows `nexus-ui` | passed | 279 tests after porting the git-watch signature test to an enclosing repository (the bench home is a repo) |
+| 2026-12-10 | `nexus-ui` `composer_caret_shape_maps_every_configured_style` | passed | beam/block/underline map onto the patched gpui-base caret shape; the painter inverts only a lit block |
 | 2026-12-10 | `nexus-workspace-search` `path_matching_normalizes_separators_in_query_and_path` | passed | `crates/ne` and `crates\\ne` both score a `crates\\nexus-app\\src\\main.rs` path |
 
 ## 9. Step log
