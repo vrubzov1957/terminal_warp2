@@ -20,6 +20,10 @@
 | 9 | Mark what is feasible now vs what needs design | Each new animation has a verdict: now / needs design / not recommended | done | §6.4 |
 | 10 | Fix the tab title clipping at the ellipsis | The first character and the `…` stay inside the pill at every slot width | done | §4.6, §8.2 |
 | 11 | Normalize report filenames | Every report in `docs/iteration_reports/` uses `nexus-terminal-iteration-N-report.md` | done | §4.7 |
+| 12 | Remove the post-163 terminal-canvas clip and settle jump | The last output row stays visible on every spring frame and the content does not move when the spring settles | done | §4.8, ADR-0071 |
+| 13 | Give the last output row terminal-row breathing room above the composer | The air is a row fraction, line-oriented scrolling still snaps to whole rows, and the PTY `rows` calculation is unchanged in kind | done | §4.8 |
+| 14 | Fix the divider-drag panic and keep the ratio drag | Dragging any divider changes the adjacent pair without a panic; a stale payload is a no-op | done | §4.8 |
+| 15 | Package and verify the polish build | `scripts/check.sh`, package verifier, and a manual split/drag/close pass are green | in progress | §8.2 |
 
 ## 2. Initial repository state
 
@@ -49,9 +53,9 @@
 | `crates/nexus-ui/src/pane.rs:6615` `set_layout_animating` | On `false`: `flush_pending_pty_resize` + `schedule_row_snap` | The deferred terminal update |
 | `crates/nexus-ui/src/pane.rs:6626` `flush_pending_pty_resize` | Applies the last deferred `TerminalDimensions` | `rows` change lands here |
 | `crates/nexus-ui/src/pane.rs:1132` `PTY_RESIZE_DEBOUNCE` | 40 ms resize coalescing when not animating | Normal path; bypassed by the close |
-| `crates/nexus-ui/src/pane.rs:14213` `note_timeline_row_viewport` | Measures the live height; pins the list to a whole-row height only when not animating | Vertical-only sub-row change |
+| `crates/nexus-ui/src/pane.rs` `terminal_scene_viewport_bottom` | Clips the direct terminal scene to the list's live viewport bottom | Post-163 A: no row floor, no last-row clip (ADR-0071) |
 | `crates/nexus-ui/src/pane.rs:14240` `maybe_snap_timeline_rows` | Two snap passes that force extra frames | Extra post-settle frames |
-| `crates/nexus-ui/src/pane.rs` (`virtual_list.h(height).flex_none()`, around 16926) | Pins the list to `timeline_row_viewport` while not animating | Composer moves by the fractional row |
+| `crates/nexus-ui/src/pane.rs` `render_timeline` | The list always fills the live card height; the container carries half a row of bottom air | Post-163 A/B: no settle jump; row-oriented scroll stays in the offset layer |
 | `crates/nexus-ui/src/workspace.rs:20476-20514` | Chooses the chrome layout: `vertical_tabs` ? `[rail][padded content]` : `[top bar][padded content]` | The mode switch is an instant branch |
 | `crates/nexus-ui/src/workspace.rs:6689` `toggle_vertical_tabs_action` | Flips `appearance.vertical_tabs`, saves config | No animation hook |
 | `crates/nexus-ui/src/workspace.rs:12292` `render_top_bar` | Horizontal tab strip: height `40 px * zoom`, tab-width springs (`tab_widths`), tab opacity, drag regions, session pill, actions | Already spring-animated internally; its container is not |
@@ -183,7 +187,8 @@ workspace/split-tree architecture intact for a 1–2 person team:
    set; a pane close sets only the first. Survivors therefore use the existing 40 ms PTY debounce
    while the card moves, so the vertical `rows` change is part of the animation instead of a
    whole-row pin on the settle frame. The closing card still freezes its content, so its own PTY
-   never reflows.
+   never reflows. *ADR-0071 later made the list always live; the unused `layout_animating` flag
+   was removed, leaving `defer_pty_resize` as the only pane animation flag.*
 3. **No new render state, no extra shaping, no worker.** The close path keeps the existing
    spring/timer and the same per-frame work; the only new work is the same PTY resize the pane
    already performs on a window drag.
@@ -213,6 +218,64 @@ Six reports still used the pre-iteration prefix (`nexus-terminal-156D-report.md`
 `156E`, `156FG`, `156K`, `161`, `162`). They are renamed to
 `nexus-terminal-iteration-N-report.md` with `git mv`, and every reference in `docs/` was updated;
 no stale filename remains.
+
+### 4.8 Post-163 polish: live terminal bottom, composer air, divider resize
+
+The senior review in `tmp/rec145-6.md` was recorded on the iteration-163 build, so the remaining
+defects were not the close-divider rule. A frame-by-frame check found three independent problems.
+
+**A. The last output row was clipped by a second geometry height.** During a split/close spring
+the virtual list followed the live card height, but the direct terminal scene overlay clipped to
+`floor(container_height / row) * row` from the parent bounds. On a 423.5 px viewport the list
+bottom-pinned its last item to 423.5 while the overlay stopped at 420, so the 8.5 px that the last
+row needed were dropped and the row disappeared. When the spring settled the list switched back to
+an explicit row-quantized height, and the bottom-pinned content moved by the remainder in one
+frame — the visible end-of-motion jump. This was the same class of bug as ADR-0070: two layout
+truths for one surface.
+
+Fix (ADR-0071):
+
+- The list is always `flex_1` at the live card height; `timeline_row_viewport` and the explicit
+  `h(height).flex_none()` path are removed.
+- `render_terminal_viewport_scene_overlay` clips to `terminal_scene_viewport_bottom(...)`, i.e.
+  the list's own viewport bottom from the same frame, intersected with the outer content mask.
+  No row floor is applied there.
+- Line-oriented scrolling remains: `snap_scroll_offset`, `handle_line_wheel` and
+  `maybe_snap_timeline_rows` still move the scroll offset in whole rows, and the PTY still uses
+  `rows = floor(usable_height / row)`. The row contract moved out of a second clipped height and
+  into the scroll/resize layer where it belongs.
+- Evidence: `scene_overlay_keeps_the_live_list_bottom_instead_of_flooring_rows`; visual harness
+  `tmp/visual-163-fix2/app-0048…0052.png` (split open: the top row is partially clipped, the last
+  row 30 stays fully visible, and the settled frame is identical to the last animated frame).
+
+**B. Bottom air above the composer.** With the live bottom the last row sat flush against the
+composer. The timeline container now has `TIMELINE_BOTTOM_AIR_ROWS = 0.5` of bottom padding, i.e.
+half a terminal row (clamped to 4 px at tiny fonts). It is a row fraction, not an arbitrary pixel
+inset, so the row grid, `snap_scroll_offset` and the PTY `rows` calculation stay coherent. The
+overlay clips to the list bottom, so the air is clean background and never a half-painted row.
+
+**C. Divider-drag panic.** The call stack was
+`split_tree::resize_axis_to -> flexes[index + 1]` out of bounds. `render_split_node` passed the
+raw child index of the divider (`1` in a two-pane split), but `resize_axis_to` expects the
+boundary between `index` and `index + 1`; the two-pane case read `flexes[2]` and panicked on the
+first drag. On a three-pane axis it silently resized the wrong pair.
+
+Fix:
+
+- `render_split_divider` receives `index.saturating_sub(1)`, the boundary before the child.
+- `split_drag_fraction` subtracts the divider pixels (`index * 17 + 8.5`) before dividing by the
+  children area, so the divider centre follows the pointer on 2- and 3-child axes.
+- `resize_flexes_at_boundary` is a small pure helper; it validates both flex slots, treats a stale
+  payload after a close as `false`, and clamps each side to `min(0.12, total / 2)` so tiny axes
+  cannot produce an inverted clamp.
+- Tests: `resizing_the_only_divider_moves_the_first_two_children`,
+  `resizing_an_interior_divider_keeps_the_prefix_fixed`,
+  `resizing_clamps_to_the_minimum_and_ignores_a_stale_boundary`,
+  `split_drag_fraction_removes_the_divider_pixels`.
+- Visual harness with `drag:480,282,480,430` after `split-down` moved the divider down and
+  produced no panic (`tmp/visual-163-drag5`). The synthetic glide ends earlier than a real mouse
+  drag, so the exact endpoint is checked by `split_drag_fraction_removes_the_divider_pixels`, not
+  by the capture.
 
 ## 5. Work plan
 
@@ -444,6 +507,12 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 | 2026-12-10 20:47 | `scripts/check.sh` | passed | `CHECK_EXIT=0` |
 | 2026-12-10 20:52 | `python3 scripts/visual_test.py --action split-down … close-pane` | failed | The debug app rendered but the harness could not attach to an on-screen window; app-render frames were static, so the close motion could not be captured. Code/tests only; manual recording remains. |
 | 2026-12-10 21:05 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (329); 19 verifier checks; no Cactus prompt |
+| 2026-12-10 22:10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-ui --lib split_tree` | passed | 11 tests, including the three divider-boundary regressions |
+| 2026-12-10 22:12 | `python3 scripts/visual_test.py … --action split-down` with `seq 1 30` | passed | `tmp/visual-163-fix2`: line 30 stays visible on the animated frames and the settled frame; no post-settle shift |
+| 2026-12-10 23:05 | `python3 scripts/visual_test.py … --input drag:480,282,480,430` | passed | `tmp/visual-163-drag5`: divider moved down, no panic; exact pointer fraction pinned by the unit test |
+| 2026-12-10 22:20 | `scripts/check.sh` | failed | Static validator still required the removed `timeline_row_viewport` / `terminal_scene_row_clip` markers; updated to the ADR-0071 markers and re-run below |
+| 2026-12-10 23:24 | `scripts/check.sh` | passed | `CHECK_EXIT=0` after the live viewport, bottom air, boundary payload, pointer mapping and dead-flag removal (`tmp/check-163-polish6.log`) |
+| 2026-12-10 23:52 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (330); 19 verifier checks; no Cactus prompt |
 
 ## 9. Step log
 
@@ -461,6 +530,9 @@ and a frame timestamp. Then compare the last animated frame with the next one.
   mtime is 20:39:32 and the running daemon started at 20:39:54, i.e. after the package, so it is
   fresh and correctly not retired. `daemon.json` records `started_at_unix_ms`; the daemon log has
   no retirement line. The client/server update path works on the installed build.
+- 2026-12-10 22:00 — Reviewed `tmp/n163-ani2.mov` and `tmp/n163-crash.md`. Measured the overlay
+  clip against the live list bottom, removed the row-quantized second height (ADR-0071), added
+  half a row of composer air, and fixed the divider boundary index + stale-payload guard.
 
 ### 9.1 References
 

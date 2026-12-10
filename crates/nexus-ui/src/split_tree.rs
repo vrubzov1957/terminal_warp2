@@ -619,6 +619,27 @@ fn remove_leaf(node: &mut SplitNode, target: PaneId) -> (bool, bool) {
     }
 }
 
+/// Move the divider between children `index` and `index + 1` to `pointer_fraction`.
+///
+/// The divider index is the boundary *before* child `index + 1`; passing a raw child index here
+/// read `flexes[index + 1]` past the end of a two-child axis and panicked on the first drag.
+/// A stale payload after a close returns `false` instead.
+fn resize_flexes_at_boundary(flexes: &mut [f32], index: usize, pointer_fraction: f32) -> bool {
+    let (Some(&current), Some(&next)) = (flexes.get(index), flexes.get(index + 1)) else {
+        return false;
+    };
+    let prefix: f32 = flexes.iter().take(index).sum();
+    let total = current + next;
+    if total <= 0.0 {
+        return false;
+    }
+    let minimum = 0.12_f32.min(total * 0.5);
+    let desired = (pointer_fraction - prefix).clamp(minimum, total - minimum);
+    flexes[index] = desired;
+    flexes[index + 1] = total - desired;
+    true
+}
+
 fn resize_axis_to(
     split_id: SplitId,
     node: &mut SplitNode,
@@ -634,17 +655,7 @@ fn resize_axis_to(
             ..
         } => {
             if *id == split_id {
-                let prefix: f32 = flexes.iter().take(index).sum();
-                let total = flexes.get(index).copied().unwrap_or(0.0)
-                    + flexes.get(index + 1).copied().unwrap_or(0.0);
-                if total <= 0.0 {
-                    return false;
-                }
-                let minimum = 0.12;
-                let desired = (pointer_fraction - prefix).clamp(minimum, total - minimum);
-                flexes[index] = desired;
-                flexes[index + 1] = total - desired;
-                return true;
+                return resize_flexes_at_boundary(flexes, index, pointer_fraction);
             }
             children
                 .iter_mut()
@@ -719,6 +730,34 @@ mod tests {
             assert!((flex - 1.0 / 3.0).abs() < 1e-6);
         }
         assert_eq!(flexes_after_removal(0, &[1.0]), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn resizing_the_only_divider_moves_the_first_two_children() {
+        let mut flexes = [0.5, 0.5];
+        assert!(resize_flexes_at_boundary(&mut flexes, 0, 0.7));
+        assert!((flexes[0] - 0.7).abs() < 1e-6);
+        assert!((flexes[1] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resizing_an_interior_divider_keeps_the_prefix_fixed() {
+        let mut flexes = [0.2, 0.3, 0.5];
+        assert!(resize_flexes_at_boundary(&mut flexes, 1, 0.8));
+        assert!((flexes[0] - 0.2).abs() < 1e-6);
+        assert!((flexes[1] - 0.6).abs() < 1e-6);
+        assert!((flexes[2] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resizing_clamps_to_the_minimum_and_ignores_a_stale_boundary() {
+        let mut flexes = [0.5, 0.5];
+        assert!(resize_flexes_at_boundary(&mut flexes, 0, 0.0));
+        assert!((flexes[0] - 0.12).abs() < 1e-6);
+        assert!((flexes[1] - 0.88).abs() < 1e-6);
+        // A drag that outlives a close must not index past the end.
+        assert!(!resize_flexes_at_boundary(&mut flexes, 1, 0.5));
+        assert_eq!(flexes, [0.12, 0.88]);
     }
 
     #[test]

@@ -19,6 +19,21 @@
 - **Report filenames are normalized.** Six reports that still used the short prefix
   (`nexus-terminal-156D`, `156E`, `156FG`, `156K`, `161`, `162`) were renamed to
   `nexus-terminal-iteration-N-report.md`; all references were updated.
+- **The terminal canvas no longer lags or jumps at the end of a split.** A post-163 review showed
+  the last output row being dropped on spring frames whose height was not a whole row, then the
+  content shifting when the list switched back to an explicit row height. The list and the direct
+  scene now share one live bottom edge (ADR-0071): the list always fills the card, and the scene
+  clips to the list's own viewport. Line scrolling still snaps scroll offsets to whole rows and
+  the PTY still uses `rows = floor(height / row)`.
+- **The last output row has breathing room above the composer.** The timeline container gets half
+  a terminal row of bottom air (`TIMELINE_BOTTOM_AIR_ROWS = 0.5`), so the separation scales with
+  the font and does not break the row grid.
+- **Dragging a split divider no longer panics.** The divider carried a raw child index while the
+  resize math expected the boundary before that child; a two-pane split therefore read
+  `flexes[2]`. The payload now carries `index - 1`, and `resize_flexes_at_boundary` validates both
+  slots so a stale drag after a close is a no-op. The pointer fraction also subtracts the divider
+  pixels, so the divider follows the cursor instead of lagging by one span. Ratio dragging works on
+  2- and 3-pane axes.
 
 # Iteration 162 — live multi-row progress bars on the Ghostty backend
 

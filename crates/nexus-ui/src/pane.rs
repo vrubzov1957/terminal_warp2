@@ -1011,6 +1011,13 @@ const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT * 4;
 const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_CACHE_LIMIT * 4;
 const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
+
+/// Breathing room between the bottom-pinned last output row and the composer.
+///
+/// Expressed as a fraction of the terminal row, not as a fixed pixel value: the timeline is
+/// laid out on the same row grid as the PTY, so half a row of air keeps line-oriented scrolling
+/// and the `rows = floor(height / row)` contract intact at every font size and zoom.
+const TIMELINE_BOTTOM_AIR_ROWS: f32 = 0.5;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 /// Startup PTY geometry settles in a few quick steps (first measure, the real window frame,
 /// scrollbar appearance). Warp never reshapes history per settle step, and reshaping per
@@ -5013,15 +5020,10 @@ pub struct PaneView {
     /// every frame; reflowing the shell on every frame makes `zsh`/`p10k`/`htop` thrash, so
     /// geometry is coalesced to at most one resize per debounce window.
     pty_resize_applied_at: Arc<Mutex<Instant>>,
-    /// Set by the workspace while a split spring is moving the pane bounds. While true, the
-    /// timeline follows the live height and skips row snaps; the settled frame restores the
-    /// row-quantized height once.
-    layout_animating: Arc<AtomicBool>,
     /// Set while PTY geometry must be queued instead of applied during a layout animation.
     /// Split-open and maximize-restore keep it true (a reflow mid-spring makes prompts twitch);
     /// pane close clears it so survivors reflow live under the shrinking card, which removes the
-    /// vertical-only row step at the end of the close. The two flags are separate so close can
-    /// keep row snapping suppressed without deferring the resize.
+    /// vertical-only row step at the end of the close.
     defer_pty_resize: Arc<AtomicBool>,
     pending_pty_dimensions: Option<TerminalDimensions>,
     pty_resize_task: Option<Task<()>>,
@@ -5144,10 +5146,6 @@ pub struct PaneView {
     /// Config-derived terminal row height normalized to the device-pixel layout grid. Set on
     /// every render from the window scale factor; all timeline geometry uses this one value.
     terminal_row_height: Pixels,
-    /// Available timeline height rounded down to whole visual rows. The list is shorter than
-    /// the card by less than one row, so a bottom-pinned tail always starts on a row boundary
-    /// and the remainder becomes the Rex-style bottom inset instead of a clipped line.
-    timeline_row_viewport: Option<Pixels>,
     /// Countdown that lets a pending programmatic scroll paint before the row snap measures it.
     row_snap_passes: u8,
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
@@ -5885,7 +5883,6 @@ impl PaneView {
             pty_resize: None,
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             pty_resize_applied_at: Arc::new(Mutex::new(Instant::now())),
-            layout_animating: Arc::new(AtomicBool::new(false)),
             defer_pty_resize: Arc::new(AtomicBool::new(false)),
             pending_pty_dimensions: None,
             pty_resize_task: None,
@@ -5992,7 +5989,6 @@ impl PaneView {
             },
             line_scroll_remainder: 0.0,
             terminal_row_height: px(0.0),
-            timeline_row_viewport: None,
             row_snap_passes: 0,
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
             timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
@@ -6624,20 +6620,20 @@ impl PaneView {
     /// `defer_pty` keeps PTY geometry queued until the settled frame (split open, maximize
     /// restore). A pane close passes `false`: the survivors reflow with the normal debounce while
     /// the card moves, so the vertical row change does not land as a second step after the
-    /// animation. Row snapping stays suppressed in both cases until the settled frame.
+    /// animation. The list itself follows the live height in every case, so there is no
+    /// row-quantized height to restore on the settled frame.
     pub fn set_layout_animating(
         &mut self,
         animating: bool,
         defer_pty: bool,
         cx: &mut Context<Self>,
     ) {
-        self.layout_animating.store(animating, Ordering::Relaxed);
         self.defer_pty_resize
             .store(animating && defer_pty, Ordering::Relaxed);
         if !animating {
             self.flush_pending_pty_resize(cx);
-            // The list followed the live height during the animation; do the one row-grid snap
-            // now that the final height is known.
+            // A programmatic scroll may still need its one row-grid snap after the final
+            // height is known; the viewport itself is no longer quantized.
             self.schedule_row_snap();
             cx.notify();
         }
@@ -14228,30 +14224,6 @@ impl PaneView {
         self.row_snap_passes = 2;
     }
 
-    /// Remember the usable timeline height rounded down to whole rows. The measured height is
-    /// the container, not the list, so shrinking the list cannot feed back into the measurement.
-    fn note_timeline_row_viewport(&mut self, available: Pixels, cx: &mut Context<Self>) {
-        let row = self.timeline_row_height();
-        let row_px = f32::from(row);
-        let available_px = f32::from(available);
-        if row_px <= 0.0 || available_px <= 0.0 {
-            return;
-        }
-        let rows = (available_px / row_px).floor().max(1.0);
-        let quantized = px(rows * row_px);
-        if self.timeline_row_viewport != Some(quantized) {
-            self.timeline_row_viewport = Some(quantized);
-            // While a split spring moves the card, the height changes every frame. Scheduling a
-            // row snap on each whole-row crossing quantizes the content position and makes the
-            // bottom-anchored timeline (and the restored-session banner) move in row jumps. Keep
-            // the measurement fresh, but snap once on the settled frame.
-            if !self.layout_animating.load(Ordering::Relaxed) {
-                self.schedule_row_snap();
-                cx.notify();
-            }
-        }
-    }
-
     /// Consume one scheduled snap pass. A tail sentinel is left alone: `FollowMode::Tail` keeps
     /// the bottom of the last item on the bottom edge, and every virtual item is a whole number
     /// of rows, so the visible top is already row-aligned. Converting the sentinel to a concrete
@@ -16854,7 +16826,7 @@ impl PaneView {
                 .clone(),
             fallback_item_height,
         );
-        let mut virtual_list = list(list_state, move |index, window, cx: &mut App| {
+        let virtual_list = list(list_state, move |index, window, cx: &mut App| {
             let (item, output_presentation) = {
                 let model = model.borrow();
                 let mut viewport = viewport_pipeline.borrow_mut();
@@ -16937,21 +16909,14 @@ impl PaneView {
         .flex_1()
         .w_full()
         .min_h_0();
-        // During a split/maximize/close spring the container moves every frame. Pinning the list
-        // to the row-quantized height from the previous frame makes its content (and the centered
-        // restored-session banner) advance only when a whole row is crossed, which reads as a
-        // 5-10 FPS stutter against the smoothly moving card. Let the list follow the live height
-        // while the animation runs; the PTY resize itself is still deferred, and the row-snapped
-        // height returns on the settled frame.
-        if let Some(height) = self.timeline_row_viewport
-            && !self.layout_animating.load(Ordering::Relaxed)
-        {
-            virtual_list = virtual_list.h(height).flex_none();
-        }
+        // The list always follows the live card height. A row-quantized explicit height made
+        // the bottom-pinned content jump by up to a row when a split/close spring settled; the
+        // direct scene overlay is clipped to this same live viewport, so the last row stays
+        // glued to the bottom edge for the whole motion and after it.
         let terminal_viewport_scene = render_terminal_viewport_scene_overlay(
             Rc::clone(&self.timeline_viewport_pipeline),
+            self.timeline_list.clone(),
             Arc::clone(&render_state),
-            self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line,
         );
         if self
             .hovered_scroll_to_bottom_block
@@ -17064,6 +17029,10 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
+                    .pb(px(
+                        (f32::from(self.timeline_row_height()) * TIMELINE_BOTTOM_AIR_ROWS)
+                            .max(4.0),
+                    ))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         let hovered = this.timeline_block_at_virtual_position(event.position);
                         let hover_changed = this.hovered_timeline_block != hovered;
@@ -17156,7 +17125,6 @@ impl PaneView {
                             move |bounds, (), window, cx| {
                                 if let Some(pane) = wheel_pane.upgrade() {
                                     pane.update(cx, |this, cx| {
-                                        this.note_timeline_row_viewport(bounds.size.height, cx);
                                         this.maybe_snap_timeline_rows(cx);
                                     });
                                 }
@@ -24157,58 +24125,24 @@ fn paint_terminal_scene_chunk_at_bounds(
     }
 }
 
-/// Keep a direct terminal scene inside the whole rows that fit in the list viewport.
+/// Bottom edge of the direct scene clip: the live list viewport, never a row-quantized floor.
 ///
-/// The virtual list is sized to an exact multiple of the terminal row, but the direct scene
-/// overlay is a sibling of the list and only sees the outer timeline mask. The list lays out an
-/// item as soon as its top enters the viewport, so the last item can extend past the list edge
-/// and its whole glyph row is painted into the sub-row slack above the composer. This clips the
-/// scene to its own row grid and to the quantized list height: a row that does not fit entirely
-/// is dropped, and the untouched surface becomes the intentional inset. Returns `None` when not
-/// even one full row is visible.
-fn terminal_scene_row_clip(
+/// The list and its scene overlay are siblings, so the overlay has to reproduce the list's own
+/// bottom edge. Rounding that edge down to whole rows clips the bottom-pinned last terminal row
+/// on every frame whose height is not a row multiple; that was the “last line disappears and
+/// then jumps back” report. The list already lays out on the row grid, so its real bottom is the
+/// correct clip even during a spring.
+fn terminal_scene_viewport_bottom(
     content_bounds: gpui::Bounds<Pixels>,
-    scene_bounds: gpui::Bounds<Pixels>,
-    row: Pixels,
-) -> Option<gpui::Bounds<Pixels>> {
-    let row_px = f32::from(row);
-    if row_px <= 0.0 {
-        return None;
-    }
-    let viewport_rows = (f32::from(content_bounds.size.height) / row_px)
-        .floor()
-        .max(0.0);
-    let viewport_bottom = content_bounds.origin.y + px(viewport_rows * row_px);
-    let visible_top = content_bounds.origin.y.max(scene_bounds.origin.y);
-    let visible_bottom = viewport_bottom.min(scene_bounds.bottom());
-    if visible_bottom <= visible_top {
-        return None;
-    }
-    let grid_top = f32::from(scene_bounds.origin.y);
-    // The epsilon keeps a row boundary that is mathematically exact from being pushed into the
-    // neighbouring row by f32 division (for example 43.2 / 14.4 = 2.9999998).
-    let first_row = (((f32::from(visible_top) - grid_top) / row_px) - 1e-3)
-        .ceil()
-        .max(0.0);
-    let last_row = (((f32::from(visible_bottom) - grid_top) / row_px) + 1e-3)
-        .floor()
-        .max(0.0);
-    if last_row <= first_row {
-        return None;
-    }
-    Some(bounds(
-        point(content_bounds.origin.x, px(grid_top + first_row * row_px)),
-        size(
-            content_bounds.size.width,
-            px((last_row - first_row) * row_px),
-        ),
-    ))
+    list_bounds: gpui::Bounds<Pixels>,
+) -> Pixels {
+    content_bounds.bottom().min(list_bounds.bottom())
 }
 
 fn render_terminal_viewport_scene_overlay(
     pipeline: Rc<RefCell<TimelineViewportPipeline>>,
+    list_state: ListState,
     state: Arc<TimelineVirtualRenderState>,
-    snap_rows: bool,
 ) -> AnyElement {
     let telemetry = Arc::clone(&state.render_phase_telemetry);
     canvas(
@@ -24224,22 +24158,20 @@ fn render_terminal_viewport_scene_overlay(
             let font_size = px(state.font_size);
             let horizontal_inset = px(timeline_output_horizontal_padding_px(state.ui_zoom));
             let content_bounds = window.content_mask().bounds;
+            // The overlay is a sibling of the list, so the list's own content mask does not
+            // apply here. Clip to the list viewport that was laid out in this same frame: it
+            // follows the live card height during a split/close spring and at rest, so the
+            // bottom-pinned last row never shifts when an animation settles.
+            let viewport_bottom =
+                terminal_scene_viewport_bottom(content_bounds, list_state.viewport_bounds());
+            let scene_clip = bounds(
+                content_bounds.origin,
+                size(
+                    content_bounds.size.width,
+                    (viewport_bottom - content_bounds.origin.y).max(px(0.0)),
+                ),
+            );
             for scene in scenes {
-                // The direct scene overlay is a sibling of the list, so the list's own clip
-                // does not apply here. In line mode the list can lay out one item whose top is
-                // just inside the viewport; its whole glyph row would otherwise paint past the
-                // list edge and the composer would cut it in half. Snap the overlay clip to the
-                // whole rows that actually fit, leaving a plain inset instead of a partial row.
-                let scene_clip = if snap_rows {
-                    let Some(clip) =
-                        terminal_scene_row_clip(content_bounds, scene.bounds, line_height)
-                    else {
-                        continue;
-                    };
-                    clip
-                } else {
-                    content_bounds
-                };
                 let mut visual_row_base = 0u16;
                 for segment in scene.group.segments.iter() {
                     let segment_rows = segment.source.visual_row_count;
@@ -34921,52 +34853,29 @@ mod tests {
     }
 
     #[test]
-    fn iteration_154_partial_rows_are_clipped_from_the_scene_overlay() {
-        let row = px(12.0);
-        let clip = |content_top: f32, content_height: f32, scene_top: f32, scene_height: f32| {
-            super::terminal_scene_row_clip(
-                gpui::bounds(
-                    gpui::point(px(0.0), px(content_top)),
-                    gpui::size(px(100.0), px(content_height)),
-                ),
-                gpui::bounds(
-                    gpui::point(px(0.0), px(scene_top)),
-                    gpui::size(px(100.0), px(scene_height)),
-                ),
-                row,
-            )
-        };
-        let rect = |top: f32, height: f32| {
-            Some(gpui::bounds(
+    fn scene_overlay_keeps_the_live_list_bottom_instead_of_flooring_rows() {
+        let content = |top: f32, height: f32| {
+            gpui::bounds(
                 gpui::point(px(0.0), px(top)),
                 gpui::size(px(100.0), px(height)),
-            ))
+            )
         };
-
-        // An aligned, fully visible row is unchanged.
-        assert_eq!(clip(100.0, 48.0, 112.0, 12.0), rect(112.0, 12.0));
-        // A single row that only partly fits at the bottom is dropped entirely.
-        assert_eq!(clip(100.0, 50.0, 140.0, 12.0), None);
-        // A two-row scene whose last row is cut keeps the first whole row only.
-        assert_eq!(clip(100.0, 50.0, 136.0, 24.0), rect(136.0, 12.0));
-        // A row cut at the top is dropped; the next whole row starts at the grid boundary.
-        assert_eq!(clip(100.0, 50.0, 96.0, 24.0), rect(108.0, 12.0));
-        // The list height is quantized down, so the scene may not paint into the sub-row slack.
-        assert_eq!(clip(100.0, 47.0, 136.0, 12.0), None);
-        // A zero row is a defensive no-op.
+        // A spring frame is 47.5 high: floor(height / row) * row would end at 144 and clip the
+        // bottom-pinned row at 136..148. The live list bottom (147.5) keeps it visible.
         assert_eq!(
-            super::terminal_scene_row_clip(
-                gpui::bounds(
-                    gpui::point(px(0.0), px(0.0)),
-                    gpui::size(px(10.0), px(10.0))
-                ),
-                gpui::bounds(
-                    gpui::point(px(0.0), px(0.0)),
-                    gpui::size(px(10.0), px(10.0))
-                ),
-                px(0.0),
-            ),
-            None
+            super::terminal_scene_viewport_bottom(content(100.0, 47.5), content(100.0, 47.5)),
+            px(147.5)
+        );
+        // The list can be shorter than the outer mask (an explicit inset), and the smaller
+        // bottom always wins.
+        assert_eq!(
+            super::terminal_scene_viewport_bottom(content(100.0, 80.0), content(100.0, 47.5)),
+            px(147.5)
+        );
+        // Rows are not re-quantized: an exact 48-high list bottom stays exactly at 148.
+        assert_eq!(
+            super::terminal_scene_viewport_bottom(content(100.0, 48.0), content(100.0, 48.0)),
+            px(148.0)
         );
     }
 

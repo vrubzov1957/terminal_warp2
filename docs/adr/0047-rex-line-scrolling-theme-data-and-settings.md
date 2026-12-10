@@ -1,6 +1,8 @@
 # ADR 0047 — Rex-grade line scrolling, theme data and the Settings surface
 
-- **Status:** accepted (iteration 154)
+- **Status:** accepted (iteration 154); the whole-row *viewport* and partial-row clip are
+  superseded by ADR-0071 (iteration 163). Line-oriented scrolling, the theme registry and the
+  Settings surface remain in force.
 - **Date:** 2026-12-08
 - **Supersedes:** none
 - **Related:** ADR 0041 (theme registry), ADR 0042 (line-exact timeline), ADR 0044 (Rex chrome),
@@ -38,6 +40,10 @@ is a negative relative step. The first implementation forwarded the delta withou
 and scrolled opposite to every other gpui list; iteration 154's closing pass fixes that.
 
 ### 2. The viewport is an integer number of rows
+
+> Superseded by ADR-0071: the list now follows the live card height and the scene overlay clips to
+> the list's real bottom. Row orientation is enforced only where it belongs — the scroll offset
+> and the PTY `rows` calculation.
 
 `timeline_row_viewport` stores the timeline height measured by the overlay canvas, rounded down to
 a whole number of rows. The virtual list is rendered with that explicit height and `flex_none`;

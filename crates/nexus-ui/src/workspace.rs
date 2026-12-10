@@ -838,11 +838,39 @@ struct TabDragPreview {
     width: Pixels,
 }
 
+/// Rendered divider span: a 3 px line plus 7 px of padding on each side.
+const SPLIT_DIVIDER_SPAN: f32 = 17.0;
+
 #[derive(Clone, Debug)]
 struct SplitDragPayload {
     split_id: SplitId,
+    /// Boundary index: the divider sits between children `index` and `index + 1`.
     index: usize,
+    child_count: usize,
     axis: SplitAxis,
+}
+
+/// Convert a pointer offset over the whole axis into a fraction of the *children* area.
+///
+/// Flex ratios describe children only; the divider pixels between them are not part of the
+/// flexible space. Comparing the raw axis fraction with a flex prefix made the divider lag by
+/// `index * divider + divider / 2`. Removing the divider pixels first makes the divider centre
+/// follow the pointer exactly, including on three-child axes.
+fn split_drag_fraction(
+    pointer_offset: f32,
+    axis_size: f32,
+    boundary_index: usize,
+    child_count: usize,
+) -> f32 {
+    if !axis_size.is_finite() || axis_size <= 0.0 || child_count < 2 {
+        return 0.5;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let divider_count = child_count.saturating_sub(1) as f32;
+    let children_size = (axis_size - divider_count * SPLIT_DIVIDER_SPAN).max(1.0);
+    #[allow(clippy::cast_precision_loss)]
+    let divider_before = boundary_index as f32 * SPLIT_DIVIDER_SPAN + SPLIT_DIVIDER_SPAN * 0.5;
+    ((pointer_offset - divider_before) / children_size).clamp(0.0, 1.0)
 }
 
 struct SplitDragPreview;
@@ -13672,9 +13700,14 @@ impl WorkspaceView {
                                 close_remaining,
                             )
                         });
+                        // The divider before child `index` is the boundary between the
+                        // previous child and this one, which is the pair `resize_axis_to`
+                        // moves. Passing the raw child index made a two-pane split ask for
+                        // `flexes[2]` and panic on the first drag.
                         container = container.child(Self::render_split_divider(
                             *id,
-                            index,
+                            index.saturating_sub(1),
+                            children.len(),
                             *axis,
                             divider_factor,
                         ));
@@ -13702,15 +13735,19 @@ impl WorkspaceView {
                         let origin = event.bounds.origin;
                         let size = event.bounds.size;
                         let fraction = if payload.axis.is_horizontal() {
-                            if size.width > px(0.0) {
-                                (pointer.x - origin.x) / size.width
-                            } else {
-                                0.5
-                            }
-                        } else if size.height > px(0.0) {
-                            (pointer.y - origin.y) / size.height
+                            split_drag_fraction(
+                                f32::from(pointer.x - origin.x),
+                                f32::from(size.width),
+                                payload.index,
+                                payload.child_count,
+                            )
                         } else {
-                            0.5
+                            split_drag_fraction(
+                                f32::from(pointer.y - origin.y),
+                                f32::from(size.height),
+                                payload.index,
+                                payload.child_count,
+                            )
                         };
                         let Some(tab) = this.tabs.get_mut(this.active_tab) else {
                             return;
@@ -13734,6 +13771,7 @@ impl WorkspaceView {
     fn render_split_divider(
         split_id: SplitId,
         index: usize,
+        child_count: usize,
         axis: SplitAxis,
         factor: f32,
     ) -> AnyElement {
@@ -13743,7 +13781,7 @@ impl WorkspaceView {
             .saturating_add(index);
         let factor = factor.clamp(0.0, 1.0);
         let line = 3.0 * factor;
-        let span = line + 14.0 * factor;
+        let span = SPLIT_DIVIDER_SPAN * factor;
         let mut divider = div()
             .id(("split-divider", divider_id))
             .flex_shrink_0()
@@ -13767,6 +13805,7 @@ impl WorkspaceView {
                 SplitDragPayload {
                     split_id,
                     index,
+                    child_count,
                     axis,
                 },
                 |_, _, _, cx| cx.new(|_| SplitDragPreview),
@@ -23698,6 +23737,25 @@ mod tests {
         assert_eq!(grows.len(), 3);
         assert!(grows.iter().sum::<f32>() >= 1.0);
         assert!(split_grow_factors(&[]).is_empty());
+    }
+
+    #[test]
+    fn split_drag_fraction_removes_the_divider_pixels() {
+        // Two children in a 500 px axis: the divider occupies 0..17, its centre is 8.5.
+        // A pointer at 258.5 asks for a 250 px first child; flex ratio 250 / (500 - 17).
+        let fraction = super::split_drag_fraction(258.5, 500.0, 0, 2);
+        assert!((fraction - 250.0 / 483.0).abs() < 1e-5);
+
+        // Three children, boundary 1: equal children are 155.333 px, so the second divider
+        // centre is 155.333 + 17 + 155.333 + 8.5 = 336.166.
+        let fraction = super::split_drag_fraction(336.166, 500.0, 1, 3);
+        assert!((fraction - 2.0 / 3.0).abs() < 1e-3);
+
+        // Defensive values keep a drag alive instead of dividing by zero or inverting.
+        assert_eq!(super::split_drag_fraction(100.0, 0.0, 0, 2), 0.5);
+        assert_eq!(super::split_drag_fraction(100.0, 500.0, 0, 1), 0.5);
+        assert_eq!(super::split_drag_fraction(-100.0, 500.0, 0, 2), 0.0);
+        assert_eq!(super::split_drag_fraction(900.0, 500.0, 0, 2), 1.0);
     }
 
     #[test]

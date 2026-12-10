@@ -46,6 +46,10 @@ same visible result. It remains an option if the frozen-content clip becomes the
 - **Apply the PTY resize only after the close (status quo):** rejected because it keeps the
   vertical whole-row step that the user reported.
 
+> **Follow-up (ADR-0071):** once the timeline list became always live, the separate
+> `layout_animating` row-snap flag had no reader and was removed. `defer_pty_resize` remains the
+> only pane animation flag; the close still clears it while split-open and maximize-restore set it.
+
 ## Consequences
 
 - Easier: the close path stays inside the existing `SplitTree`/spring/PTY-debounce architecture;
