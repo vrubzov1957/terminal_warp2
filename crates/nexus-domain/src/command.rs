@@ -23,7 +23,7 @@ impl CommandWarning {
             Self::UnclosedDoubleQuote => "unclosed double quote",
             Self::UnbalancedParenthesis => "unbalanced parenthesis",
             Self::UnbalancedBrace => "unbalanced brace",
-            Self::TrailingBackslash => "line ends with a backslash",
+            Self::TrailingBackslash => "trailing backslash",
         }
     }
 }
@@ -149,6 +149,9 @@ fn scan_warnings(text: &str) -> Vec<CommandWarning> {
     if brace_balance != 0 {
         warnings.push(CommandWarning::UnbalancedBrace);
     }
+    // On Windows a trailing backslash is a path separator (`cd folder\`), not a line
+    // continuation. The shell remains authoritative, so suppress the advisory there.
+    #[cfg(not(windows))]
     if escaped {
         warnings.push(CommandWarning::TrailingBackslash);
     }
@@ -158,6 +161,21 @@ fn scan_warnings(text: &str) -> Vec<CommandWarning> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_trailing_backslash_is_not_a_warning() {
+        let command =
+            PreparedCommand::prepare("cd terminal_warp2\\", CommandSource::Typed).unwrap();
+        assert!(command.warnings().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn posix_trailing_backslash_stays_an_advisory_warning() {
+        let command = PreparedCommand::prepare("echo value\\", CommandSource::Typed).unwrap();
+        assert_eq!(command.warnings(), &[CommandWarning::TrailingBackslash]);
+    }
 
     #[test]
     fn normalizes_crlf_and_trailing_newlines() {

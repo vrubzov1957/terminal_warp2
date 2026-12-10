@@ -14765,14 +14765,9 @@ impl PaneView {
             return Some(transcript_block.start);
         }
 
-        let diagnostics_height = if block.diagnostics.is_empty() {
-            0.0
-        } else {
-            28.0
-        };
         let virtualized_notice_height = if visible_start > 0 { 22.0 } else { 0.0 };
-        let body_top = bounds.origin.y
-            + px(TIMELINE_BLOCK_HEADER_HEIGHT + diagnostics_height + virtualized_notice_height);
+        let body_top =
+            bounds.origin.y + px(TIMELINE_BLOCK_HEADER_HEIGHT + virtualized_notice_height);
         if position.y < body_top {
             return Some(visible_lines[0].start);
         }
@@ -17569,6 +17564,7 @@ impl PaneView {
             .cwd_before
             .as_ref()
             .map_or_else(|| "~".to_owned(), |path| path.display().to_string());
+        let diagnostics = block_diagnostics_suffix(block);
         let output_len = block.output.len();
         let visible_start =
             output_len.saturating_sub(self.effective_materialized_line_limit(block));
@@ -17711,12 +17707,15 @@ impl PaneView {
                             }))
                             .child(
                                 div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
                                     .child(if block.is_running() {
-                                        format!("{cwd}  ·  {status_text}")
+                                        format!("{cwd}  ·  {status_text}{diagnostics}")
                                     } else {
-                                        format!("{cwd}  ·  {duration}  ·  {status_text}")
+                                        format!("{cwd}  ·  {duration}  ·  {status_text}{diagnostics}")
                                     }),
                             ),
                     )
@@ -17871,20 +17870,6 @@ impl PaneView {
                         ))
                         .text_color(Palette::success())
                         .child(command.clone()),
-                )
-            })
-            .when(!block.diagnostics.is_empty(), |this| {
-                this.child(
-                    div()
-                        .mx_4()
-                        .mb_2()
-                        .rounded_md()
-                        .bg(Palette::surface())
-                        .px_2()
-                        .py_1()
-                        .text_size(px(9.5))
-                        .text_color(Palette::warning())
-                        .child(block.diagnostics.join(" · ")),
                 )
             })
             .when(search_open, |this| {
@@ -22242,7 +22227,6 @@ fn render_timeline_virtual_block_header(
     // Half a row above and below the command block reads as a small gap, but the two halves
     // add up to exactly one whole row, so the header item remains a row multiple.
     let command_padding = px(f32::from(chrome_row) * 0.5);
-    let diagnostics_height = timeline_row_span(TIMELINE_BLOCK_DIAGNOSTICS_ROWS, chrome_row);
     let compact_glyph = px((f32::from(chrome_row) * 0.8).max(8.0));
     let syntax_mode = if state.show_syntax_selector {
         state.syntax_modes.get(&id).copied().unwrap_or_default()
@@ -22259,6 +22243,7 @@ fn render_timeline_virtual_block_header(
         .cwd_before
         .as_ref()
         .map_or_else(|| "~".to_owned(), |path| path.display().to_string());
+    let diagnostics = block_diagnostics_suffix(record);
     let search_open = state.active_search_block == Some(id);
     let filter_query = state
         .search_queries
@@ -22434,9 +22419,9 @@ fn render_timeline_virtual_block_header(
                                 .line_height(status_height)
                                 .text_color(Palette::muted())
                                 .child(if record.is_running() {
-                                    format!("{cwd}  ·  {status_text}")
+                                    format!("{cwd}  ·  {status_text}{diagnostics}")
                                 } else {
-                                    format!("{cwd}  ·  {duration}  ·  {status_text}")
+                                    format!("{cwd}  ·  {duration}  ·  {status_text}{diagnostics}")
                                 }),
                         ),
                 )
@@ -22611,26 +22596,6 @@ fn render_timeline_virtual_block_header(
                 .mb(command_gap)
                 .children(command_lines),
         )
-        .when(!record.diagnostics.is_empty(), |this| {
-            this.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .mx_3()
-                    .mb(chrome_row)
-                    .h(diagnostics_height)
-                    .overflow_hidden()
-                    .rounded_md()
-                    .bg(Palette::surface())
-                    .px_2()
-                    .text_size(px(9.5))
-                    .line_height(diagnostics_height)
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(Palette::warning())
-                    .child(record.diagnostics.join(" · ")),
-            )
-        })
         .when(search_open, |this| {
             let pane_for_regex = state.pane.clone();
             let pane_for_case = state.pane.clone();
@@ -28046,6 +28011,17 @@ fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
     matches!(status, BlockStatus::Completed) && exit_code.is_some_and(|code| code != 0)
 }
 
+/// Compact, one-line summary of advisory block diagnostics for the status header. The header is
+/// the only place for critical block metadata; a separate warning band would shift the terminal
+/// grid and made the first output row appear to flicker.
+fn block_diagnostics_suffix(block: &BlockRecord) -> String {
+    if block.diagnostics.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  ⚠ {}", block.diagnostics.join(" · "))
+    }
+}
+
 fn command_token_uses_path_resolution(text: &str, range: ByteRange) -> bool {
     let Some(raw) = text.get(range.start..range.end) else {
         return false;
@@ -28609,8 +28585,6 @@ const TIMELINE_BLOCK_HEADER_STATUS_ROWS: u32 = 1;
 /// breathing room comes from half a row of padding above and below the command block instead:
 /// `row / 2 + row / 2 == row`, so the item stays on the grid while the gap looks like half a row.
 const TIMELINE_BLOCK_COMMAND_GAP_ROWS: u32 = 0;
-/// Whole-row height of the diagnostics pill.
-const TIMELINE_BLOCK_DIAGNOSTICS_ROWS: u32 = 1;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
@@ -34738,10 +34712,6 @@ mod tests {
             let row_px = px(row);
             assert_eq!(
                 super::timeline_row_span(super::TIMELINE_BLOCK_HEADER_STATUS_ROWS, row_px),
-                row_px
-            );
-            assert_eq!(
-                super::timeline_row_span(super::TIMELINE_BLOCK_DIAGNOSTICS_ROWS, row_px),
                 row_px
             );
             assert_eq!(

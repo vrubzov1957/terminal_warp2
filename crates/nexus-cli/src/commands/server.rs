@@ -576,7 +576,7 @@ fn run_ssh(ssh: &SshEndpoint, script: &str) -> Result<Output> {
 }
 
 fn ssh_command(ssh: &SshEndpoint) -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = nexus_process::silent_command("ssh");
     command
         .arg("-T")
         .arg("-o")

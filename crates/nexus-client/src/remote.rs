@@ -578,7 +578,10 @@ impl Drop for SshTunnel {
 }
 
 fn ssh_command(ssh: &SshEndpoint) -> Command {
-    let mut command = Command::new("ssh");
+    // A GUI process must not allocate a console for every host check or tunnel. On Windows 11
+    // with Windows Terminal as the default terminal, a plain `ssh.exe` spawn flashes an empty
+    // black window; `silent_command` suppresses it without changing the SSH contract.
+    let mut command = nexus_process::silent_command("ssh");
     if let Some(port) = ssh.port {
         command.arg("-p").arg(port.to_string());
     }

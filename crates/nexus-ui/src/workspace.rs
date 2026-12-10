@@ -27,10 +27,10 @@ use crate::{
     theme::{Palette, TextScale},
 };
 use gpui::{
-    AnimationExt, AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window,
-    WindowControlArea, canvas, div, font, point, prelude::*, px,
+    AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
+    ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window, WindowControlArea, canvas, div,
+    font, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
@@ -22117,22 +22117,14 @@ fn toggle_row(
                     div()
                         .absolute()
                         .top(px(2.0))
+                        .left(px(if enabled { 22.0 } else { 2.0 }))
                         .size(px(18.0))
                         .rounded_full()
                         .bg(if enabled {
                             gpui::rgba(0xffff_ffff)
                         } else {
                             Palette::muted()
-                        })
-                        .with_animation(
-                            (id, if enabled { "on" } else { "off" }),
-                            gpui::Animation::new(Duration::from_millis(160))
-                                .with_easing(gpui::ease_out_quint()),
-                            move |this, delta| {
-                                let progress = if enabled { delta } else { 1.0 - delta };
-                                this.left(px(2.0 + 20.0 * progress))
-                            },
-                        ),
+                        }),
                 )
                 .on_click(listener),
         )

@@ -844,9 +844,49 @@ fn static_builtins(shell: ShellFamily) -> &'static [&'static str] {
             "type",
             "wait",
         ],
-        // PowerShell and cmd.exe generated completions/actions are out of MVP scope; they never
-        // inherit POSIX builtins.
-        ShellFamily::PowerShell | ShellFamily::Cmd => &[],
+        // PowerShell and cmd.exe have their own builtins and aliases. Without them `cd ` is
+        // classified as a missing executable as soon as a space follows the token, even though
+        // the shell resolves it (the Windows composer feedback bug fixed in 156K).
+        ShellFamily::PowerShell => &[
+            "cd",
+            "chdir",
+            "clear",
+            "cls",
+            "copy",
+            "cp",
+            "del",
+            "dir",
+            "echo",
+            "erase",
+            "exit",
+            "get-childitem",
+            "get-location",
+            "ls",
+            "md",
+            "mkdir",
+            "move",
+            "mv",
+            "popd",
+            "pushd",
+            "pwd",
+            "rd",
+            "ren",
+            "rename",
+            "rm",
+            "rmdir",
+            "set",
+            "set-location",
+            "start",
+            "test-path",
+            "type",
+            "where",
+            "write-host",
+        ],
+        ShellFamily::Cmd => &[
+            "cd", "chdir", "cls", "copy", "date", "del", "dir", "echo", "erase", "exit", "md",
+            "mkdir", "move", "path", "pause", "popd", "prompt", "pushd", "rd", "ren", "rename",
+            "rmdir", "set", "start", "time", "title", "type", "ver", "verify", "vol",
+        ],
     }
 }
 fn spawn_path_cache_refresh(path_cache: &Arc<RwLock<Vec<String>>>) {
@@ -2982,6 +3022,22 @@ mod tests {
     }
 
     #[test]
+    fn windows_builtin_stays_valid_after_a_space() {
+        let broker = semantic_test_broker(&[]);
+        for shell in [ShellFamily::PowerShell, ShellFamily::Cmd] {
+            let mut snapshot = semantic_test_snapshot("cd ");
+            snapshot.shell_family = shell;
+            let decorations =
+                broker.command_decorations_for_environment(&snapshot, Some("semantic-test"));
+            assert_eq!(
+                decorations[0].state,
+                CommandValidityState::KnownBuiltin,
+                "{shell:?} must keep cd valid after the argument separator"
+            );
+        }
+    }
+
+    #[test]
     fn command_validity_distinguishes_exact_prefix_and_missing_without_process_spawn() {
         let broker = semantic_test_broker(&["git", "uname", "unzip", "uv"]);
         let exact = broker.command_decorations_for_environment(
@@ -3070,6 +3126,16 @@ mod tests {
         let tokens = likely_path_decorations(&snapshot);
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].raw, "/Users/user/Desktop/subtitles/");
+    }
+
+    #[test]
+    fn windows_shells_expose_their_builtins() {
+        for shell in [ShellFamily::PowerShell, ShellFamily::Cmd] {
+            let builtins = static_builtins(shell);
+            assert!(builtins.contains(&"cd"), "{shell:?} must know cd");
+            assert!(builtins.contains(&"dir"), "{shell:?} must know dir");
+            assert!(builtins.contains(&"echo"), "{shell:?} must know echo");
+        }
     }
 
     #[test]
