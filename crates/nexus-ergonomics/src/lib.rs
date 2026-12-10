@@ -1845,14 +1845,16 @@ fn static_candidates(
         return Vec::new();
     }
     // Subcommands belong to the next slot of the deepest resolved node: `docker ` offers the
-    // top-level verbs, `docker compose ` offers compose verbs, `docker compose up ` offers flags.
+    // top-level verbs and `docker compose ` offers compose verbs. Flags join only after `-`.
     let subcommands = if token.argument_index == depth + 1 {
         spec.subcommands.as_slice()
     } else {
         &[]
     };
     let mut values = Vec::new();
-    for (value, description) in &spec.options {
+    // Options belong to the option slot, exactly like zsh: `touch ` lists files, `touch -`
+    // lists flags. Offering flags in an empty argument slot pushes the real entries off screen.
+    for (value, description) in spec.options.iter().filter(|_| token.query.starts_with('-')) {
         if completion_query_matches(request.trigger, value, &token.query) {
             values.push(make_candidate(
                 token.replacement,
@@ -3041,8 +3043,13 @@ mod tests {
         assert!(compose.contains(&"down".to_owned()), "{compose:?}");
         let up = values("docker compose up ");
         assert!(
-            up.contains(&"-d".to_owned()) || up.contains(&"--detach".to_owned()),
-            "{up:?}"
+            !up.contains(&"-d".to_owned()),
+            "flags wait for a dash: {up:?}"
+        );
+        let flags = values("docker compose up -");
+        assert!(
+            flags.contains(&"-d".to_owned()) || flags.contains(&"--detach".to_owned()),
+            "{flags:?}"
         );
         // A node without nested children must not repeat its parent's subcommand list.
         let git_add = values("git add ");
@@ -3797,8 +3804,10 @@ mod tests {
                 .map(|candidate| candidate.display_text.to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(values("demo "), vec!["--help", "checkout", "status"]);
-        assert_eq!(values("demo checkout "), vec!["--help"]);
+        assert_eq!(values("demo "), vec!["checkout", "status"]);
+        assert_eq!(values("demo -"), vec!["--help"]);
+        assert_eq!(values("demo checkout "), Vec::<String>::new());
+        assert_eq!(values("demo checkout -"), vec!["--help"]);
     }
 
     #[test]

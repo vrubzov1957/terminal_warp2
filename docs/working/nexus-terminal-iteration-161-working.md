@@ -17,7 +17,7 @@ shows the next words that shell would accept, and commands that cannot run are v
 |---|---|---|---|---|
 | 1 | Command position completes commands only | Tab after `cd`, `docker` or any prefix lists executables/aliases/builtins/functions; no files and no history lines | done | `command_position_*` tests; macOS screenshots |
 | 2 | `cd ` completes directories only | Tab after `cd ` lists only directories of the current cwd, each with a trailing separator, sorted by name | done | `cd_completes_directories_only`; screenshot `cd-*` |
-| 3 | File commands complete files and directories | Tab after `touch ` lists first-level files and directories, sorted strictly by name | done | `file_commands_list_entries`; screenshot `touch-*` |
+| 3 | File commands complete files and directories | Tab after `touch ` lists first-level files and directories, sorted strictly by name; flags appear only after `touch -` | done | `file_commands_list_entries`; screenshots `touch`, `touchdash` |
 | 4 | Known commands complete their subcommands | Tab after `docker ` lists docker subcommands; `docker compose ` lists compose subcommands; `git ` lists git subcommands | done | `nested_subcommands_follow_the_tree`; screenshot `docker-compose-*` |
 | 5 | No irrelevant providers | History is not offered in argument position; git refs only for `git`; files only for path contexts or file-taking commands | done | provider gating tests |
 | 6 | Directories are visually distinct | Directory rows use the platform separator and an accent, semibold style | done | `pane.rs` row style; screenshot |
@@ -88,6 +88,9 @@ shows the next words that shell would accept, and commands that cannot run are v
   developer script; the app only reads TOML.
 - Decision: nested resolution stops at the first non-child word, so `docker compose -f x up`
   resolves to `docker compose` rather than silently to `docker`.
+- Decision: flags belong to the option slot. Options are offered only once the token starts with
+  `-`, so `touch ` lists entries and `touch -` lists flags, matching zsh instead of pushing files
+  off screen behind a flag list.
 - Decision: a command present in the dictionary but absent from PATH is `Unknown` (neutral),
   never red; a prefix of a known command is `KnownPrefix`.
 - Risk: the native shell bridge is best-effort. Bash needs `bash-completion`; PowerShell only
@@ -112,7 +115,13 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | `cargo test -p nexus-ergonomics` | passed | 45 tests: context, nested tree, policies, bridge gating, highlighting |
 | 2026-12-10 | `python3 tools/completion/check-dictionaries.py` | passed | 130 curated, 2735 vendored nodes |
 | 2026-12-10 | `scripts/cargo-nexus.sh check -p nexus-ui -p nexus-app` | passed | tree/`CompletionBatch` changes compile |
-| 2026-12-10 | `scripts/check.sh` | pending | rerun after the `Cargo.lock` refresh |
+| 2026-12-10 | `scripts/check.sh` | passed | `CHECK_EXIT=0`; full workspace fmt/clippy/test/all-features |
+| 2026-12-10 | macOS visual: `cd ` + Tab (`tmp/visual-161-cd`) | passed | only directories, trailing `/`, accent + semibold, name order |
+| 2026-12-10 | macOS visual: `touch ` + Tab (`tmp/visual-161-touch`, `-touchdash`) | passed | entries sorted by name; flags only after `touch -` |
+| 2026-12-10 | macOS visual: `docker ` + Tab (`tmp/visual-161-docker`) | passed | attach, build, builder, buildx, commit, compose, config, container |
+| 2026-12-10 | macOS visual: `docker compose ` + Tab (`tmp/visual-161-compose`) | passed | build, cp, create, down, events, exec, images, kill; composer marks `compose` as a subcommand |
+| 2026-12-10 | macOS visual: `git ` + Tab (`tmp/visual-161-git`) | passed | add, am, apply, archive, bisect, blame, branch, bundle (Fig + curated merge) |
+| 2026-12-10 | macOS visual: `sleep `, `zznotacmd ` (`tmp/visual-161-sleep`, `-unknown`) | passed | `sleep` green (`KnownExecutable`), unknown red |
 
 ## 9. Step log
 

@@ -22,7 +22,7 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
    it); filesystem candidates appear only for path-like tokens and a curated file-taking set;
    git refs appear only under `git`; `cd` is directories-only.
 2. **Path-based dictionary tree** — **done**. Entries are `path = "docker compose up"`; the loader
-   builds nested nodes, offers a node's subcommands at its next slot and its options anywhere, and
+   builds nested nodes, offers a node's subcommands at its next slot and its options after `-`, and
    resolves a chain until the first word the node does not own. ADR-0069.
 3. **Vendored Fig dictionary plus a curated delta** — **done**. `assets/completions/vendor/fig.toml`
    is generated from `@withfig/autocomplete@2.692.3` (SHA256 pinned); `assets/completions/commands.toml`
@@ -95,6 +95,14 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   highlighting.
 - `python3 tools/completion/check-dictionaries.py`: 130 curated entries, 2735 vendored nodes, no
   duplicates and no curated values repeating vendor data.
+- macOS visual harness (`scripts/visual_test.py`, isolated HOME, real app captures):
+  `cd ` + Tab listed only directories with a trailing separator in accent semibold and name order;
+  `touch ` + Tab listed the `touch` options and then the current directory's entries;
+  `docker ` + Tab listed attach/build/builder/buildx/commit/compose/config/container;
+  `docker compose ` + Tab listed build/cp/create/down/events/exec/images/kill and the composer
+  marked `compose` as a subcommand; `git ` + Tab merged Fig and curated subcommands
+  (add, am, apply, archive, bisect, blame, branch, bundle); `sleep ` stayed green as a detected
+  executable and `zznotacmd` was red. Screenshots: `tmp/visual-161-{cd,touch,docker,compose,git,sleep,unknown}/`.
 
 ## Lessons
 

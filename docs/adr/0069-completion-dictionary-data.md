@@ -41,8 +41,10 @@ are functions and are not needed for the navigation layer.
    command without a rebuild. Packaged files are not reloaded, which avoids stale files
    overriding the build's own dictionary.
 4. **The tree is path-based.** Entries use `path = "docker compose up"`; the loader builds nested
-   nodes. Tab offers a node's subcommands at the next slot and its options anywhere, so
-   `docker `, `docker compose ` and `docker compose up ` are three different, correct lists.
+   nodes. Tab offers a node's subcommands at the next slot and its options once the token starts
+   with `-` (zsh's split between the argument slot and the option slot), so `docker `,
+   `docker compose ` and `docker compose up ` are three different, correct lists and `touch `
+   lists files instead of flags.
 5. **Native shells are queried on demand.** Bash uses `bash-completion`'s registered function
    through `COMPREPLY`; PowerShell uses `TabExpansion2` for cmdlets and parameters. Results are
    cached for five minutes and bounded by a deadline. zsh has no public programmatic completion

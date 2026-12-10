@@ -9,8 +9,9 @@
   platform filters and commands Fig lacks (ADR-0069). Users can drop their own `.toml` files into
   `<config-dir>/completions` or point `NEXUS_COMPLETIONS_DIR` at a folder.
 - **Nested subcommands resolve like a shell.** `docker ` → `docker compose ` → `docker compose up `
-  each show the next slot's words, and options remain available anywhere. Resolution stops at the
-  first word the node does not own, so `docker compose -f x up` does not silently become `docker`.
+  each show the next slot's words. Flags wait for a `-` (zsh's argument/option split), so `touch `
+  lists files while `touch -` lists flags. Resolution stops at the first word the node does not
+  own, so `docker compose -f x up` does not silently become `docker`.
 - **Native shells are queried when they can answer.** Bash uses its registered `bash-completion`
   function through `COMPREPLY`; PowerShell uses `TabExpansion2` for cmdlets and parameters.
   Results are cached for five minutes and bounded by a deadline; a failure falls back to the
