@@ -89,6 +89,27 @@ GHOSTTY_VT_DLL="$GHOSTTY_VT_DIR/bin/ghostty-vt.dll"
 export NEXUS_LIBGHOSTTY_VT=1
 export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
+# A previously packaged daemon or GUI can keep its own folder open, which makes the stage
+# replacement fail on Windows. Stop only processes whose executable lives inside the stage; a
+# daemon staged under %LOCALAPPDATA% is deliberately left alone.
+stop_stage_processes() {
+  [[ -d "$STAGE" ]] || return 0
+  command -v powershell.exe >/dev/null 2>&1 || return 0
+  command -v cygpath >/dev/null 2>&1 || return 0
+  local stage_win
+  stage_win="$(cygpath -w "$STAGE")"
+  powershell.exe -NoProfile -NonInteractive -Command "
+    \$root = '$stage_win';
+    Get-CimInstance Win32_Process |
+      Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$root, [System.StringComparison]::OrdinalIgnoreCase) } |
+      ForEach-Object {
+        Write-Host ('[package] stopping ' + \$_.ExecutablePath + ' (' + \$_.ProcessId + ')');
+        Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+  " >&2 || true
+  sleep 1
+}
+
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
@@ -102,6 +123,7 @@ CLI="$ROOT/target/release/nexus.exe"
 [[ -s "$DAEMON" ]] || fail "release build did not produce $DAEMON" "inspect the cargo output above"
 [[ -s "$CLI" ]] || fail "release build did not produce $CLI" "inspect the cargo output above"
 
+stop_stage_processes
 reset_stage "$STAGE"
 mkdir -p "$RESOURCES" "$STAGE/licenses"
 cp "$EXE" "$STAGE/nexus-terminal.exe"
