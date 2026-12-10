@@ -7,22 +7,19 @@
 
 **PARTIAL**
 
-The first defect — a missing render-state acknowledgement in the Ghostty wrapper — is fixed and
-pinned by tests, and it explains the original one-row freeze. The packaged build test then showed a
-**second layer**: on the real `brew upgrade` block the progress rows never enter the block at all.
-The cause is now identified in code and in the saved block records: the block sits on the bottom
-PTY row, the first frame scrolls, the render state reports `FULL` (so the session discards the
-per-row damage), and `update_extent` deliberately ignores damage whenever `scrolled_rows > 0`. The
-extent therefore stops at the rows that fit before the first scroll — four of six for the observed
-layout. The probe screenshots from the installed build were re-analysed too: their missing rows and
-the `tall` staircase are probe artifacts (summary printed inside the block; the probe entered raw
-mode before printing, so `OPOST` was off), not a product defect. No product code change was made:
-the working tree was cleaned, the source semantics were verified against the official
-libghostty-vt 1.0.2 sources, and the next build is expensive, so the fix plus its new test are
-deferred. Details: working document §4.7, §4.8 and §5.3.
+Both code layers are fixed and pinned by tests; the installed rebuild and the real `brew upgrade`
+smoke test remain.
 
-The wrapper fix itself is correct and stays: a single-line `\r` meter never showed the bug,
-Alacritty never did, and the debug harness now renders all six rows.
+The first defect — a missing render-state acknowledgement in the Ghostty wrapper — explained the
+original one-row freeze and is fixed. The packaged build test then showed a **second layer**: on a
+bottom-anchored block the first frame scrolls, the render state reports `FULL` (so the session
+discards per-row damage), and `update_extent` ignored damage whenever `scrolled_rows > 0`; the
+extent stopped at the rows that fit before the first scroll. That layer is now fixed too:
+`update_extent` extends the extent to the post-write bottom row on a scroll, and `write_tracked`
+now actually reports a scroll (it previously returned the trim delta, which is 0 on a scroll below
+the scrollback cap). Two session tests and one wrapper test pin the behaviour. The installed app
+still contains only the first fix, so the rebuilt-package probe and the real brew run are the
+remaining verification. Details: working document §4.7 and §8.1.
 
 ## What was done
 
@@ -51,7 +48,16 @@ Alacritty never did, and the debug harness now renders all six rows.
 5. **No temporary instrumentation shipped** — **done**. The diagnostic logging used during the
    investigation (`ghostty advance`, `ghostty live block frame`, pane live-output log) was removed
    before the fix was applied; the diff contains only the fix, tests and docs.
-6. **Documentation** — **done**. This report, the working document and the changelog entry.
+6. **Second layer: bottom-anchored scrolling frame** — **code done, installed check pending**.
+   `update_extent` now extends `max` to the post-write bottom row when `scrolled_rows > 0`, keeping
+   `min` and the completion clamp unchanged. `write_tracked` counts a scroll as
+   `(history_after - history_before) + tracked_delta`, so the rule fires; the tracked-row delta alone
+   was the trim count and stayed 0 below the cap. The planned `!damage_full` guard was dropped after
+   `scrolling_write_reports_full_damage` showed that a scroll is always `FULL`. New tests:
+   `running_frame_covers_every_row_of_a_scrolling_in_place_redraw`,
+   `writing_past_the_scrollback_cap_advances_the_trim_base`,
+   `scrolling_write_reports_full_damage`.
+7. **Documentation** — **done**. This report, the working document and the changelog entry.
 
 ## Changed and new files
 
@@ -59,7 +65,7 @@ Alacritty never did, and the debug harness now renders all six rows.
 |---|---|---|
 | `crates/nexus-vt-ghostty/src/lib.rs` | modified | FFI binding for `ghostty_render_state_clean`; acknowledge a consumed dirty frame in `dirty()` so FULL does not stick. |
 | `crates/nexus-vt-ghostty/tests/dirty_tracking.rs` | new | Dirty-state consumption and six-row in-place redraw regressions. |
-| `crates/nexus-session/src/ghostty_surface.rs` | modified | Session regression: the live frame after an in-place rewrite covers every rewritten row. |
+| `crates/nexus-session/src/ghostty_surface.rs` | modified | Second layer: bottom-row extent on a scroll, truthful scroll accounting in `write_tracked`, and the in-place/scrolling-frame regressions. |
 | `docs/working/nexus-terminal-iteration-162-working.md` | new | Research record, evidence and the verified fix. |
 | `docs/iteration_reports/nexus-terminal-162-report.md` | new | This report. |
 | `CHANGELOG.md` | modified | Iteration 162 entry. |
@@ -78,6 +84,13 @@ Alacritty never did, and the debug harness now renders all six rows.
   or an "unknown damage" fallback would add code without a consumer.
 - **No ADR.** This is a contract bug fix inside the Ghostty surface described by ADR-0043; no
   architecture decision changed.
+- **The extent keys on `scrolled_rows`, not on `damage_full`.** A scroll forces a `FULL` report
+  (verified by the new wrapper test), so the original `!damage_full` guard would have disabled the
+  fix. `scrolled_rows` is the discriminator; the rule still never folds the whole viewport in.
+- **Fix the scroll signal at its source.** Returning the trim delta as "rows scrolled" was wrong for
+  every scroll below the scrollback cap. The session now adds the scrollback growth and treats a
+  vanished tracked row (page-granular eviction) as a scroll, while leaving `trimmed_total`
+  accounting on its previous formula.
 
 ## Verification
 
@@ -85,8 +98,12 @@ Alacritty never did, and the debug harness now renders all six rows.
 |---|---|---|
 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features libghostty-vt` | passed | 2 new tests + the conformance corpus; CI runs this on macOS/Linux/Windows |
 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty running_frame_covers_every_row` | passed | new session regression (fails on the pre-fix code) |
+| `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features libghostty-vt` | passed | 5 unit + 2 conformance + 3 dirty tests, including `scrolling_write_reports_full_damage` |
+| `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | 92 tests, including the scrolling-frame and scrollback-cap regressions |
+| `scripts/cargo-nexus.sh fmt --all` | passed | diff formatted before the gate |
 | `python3 scripts/visual_test.py --out tmp/visual-162-fixed --binary target/debug/nexus-terminal --command ".../nexus-progress-test.rb full 12"` | passed | six rows, `t=7.1s`, all counters advancing; screenshot `tmp/visual-162-fixed/shot.png` |
 | `scripts/check.sh` | passed | `CHECK_EXIT=0` (static validators, `cargo fmt --check`, check, clippy `-D warnings`, full test suite) |
+| `scripts/check.sh` (after the second layer) | passed | `CHECK_EXIT=0`; 82 `test result: ok` lines |
 | `scripts/package-macos.sh` | passed | build **318**; `verify-package.py` 19 checks + `dist/Nexus-Terminal-macos-unsigned.zip`; installed to `/Applications/Nexus Terminal.app` |
 | Installed build 318 with `nexus-progress-test.rb full 45` | failed | four of six live rows; the log's `output_lines=4` is the resident preview, the block total was 8; see §4.6 and §4.8 |
 | `ruby tmp/nexus-render-probe.rb <mode> 6` (six dialects, installed build) | inconclusive | engine cursor correct in every mode (`cpr_after=…;1`); the missing rows are the old probe's summary clamp and the `tall` staircase is its raw-mode (`OPOST` off) output; see §4.7 |
@@ -135,11 +152,10 @@ scripts/package-macos.sh
 
 ## Not done and limitations
 
-- **The second fix is not implemented.** The real brew block still loses the progress rows because a
-  scrolling frame carries no usable damage and `update_extent` ignores damage on a scroll. The
-  precise change (extend `max` to the post-write bottom row when `!damage_full && scrolled_rows > 0`,
-  keep the `min` rule) and its session test are specified in the working document §5.3. Packaging a
-  second build was intentionally deferred after `target` was cleaned.
+- **Installed verification is pending.** The second layer is fixed in code and covered by tests,
+  but the packaged app still contains build 318 (first layer only). Rebuild/install, rerun the
+  corrected probe (`sync` with free rows and `tall` at the bottom) and one real
+  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` to close it.
 - **The probe screenshots are not evidence of missing live rows.** The old probe printed its summary
   inside the block (the completion clamp then cut the rows below it) and entered raw mode before
   printing the fillers (`OPOST` off made the `tall` staircase). The corrected probe prints the
@@ -183,3 +199,23 @@ scripts/package-macos.sh
   fallback if a real reproducer appears — do not add it speculatively.
 - If profiling later shows render-state updates dominating, the per-snapshot throwaway render states
   (`viewport_rows`, `rows_in_screen_range`) are the place to look; correctness does not depend on it.
+
+## Follow-up: second layer implemented (2026-12-10)
+
+- `update_extent`: on `scrolled_rows > 0`, `max` grows to `trimmed_total + history + rows - 1`
+  (the post-write bottom row). `min` and the `scrolled_rows == 0` in-place rule are unchanged.
+- `write_tracked`: a scroll is now `(history_after - history_before) + tracked_row_delta`; a tracked
+  row that vanished (page-granular eviction) counts as a scroll. `trimmed_total` keeps the previous
+  formula, so trim accounting did not change in this iteration.
+- The planned `!damage_full` guard was removed: a scroll changes the viewport pin and forces
+  `FULL`, which `scrolling_write_reports_full_damage` now pins.
+- New tests: `running_frame_covers_every_row_of_a_scrolling_in_place_redraw` (live + completed
+  frame keep all six rows), `writing_past_the_scrollback_cap_advances_the_trim_base` (the tail
+  survives page-granular eviction), `scrolling_write_reports_full_damage`.
+- Reference data extracted from the installed apps (not part of the repo): Ghostty **1.4.0**
+  defaults (`tmp/ghostty-1.4.0-defaults.txt`), and Rex **1.0.0**, which embeds the libghostty-vt
+  **1.0.2** ABI as JSON (`tmp/rex-libghostty-abi-1.0.2.json`) and its JSON-RPC API docs
+  (`tmp/rex-api-docs-raw.txt`). The ABI confirms the unused `GhosttyRenderStateRowId` /
+  `GHOSTTY_RENDER_STATE_ROW_DATA_ID` stable row identity, a possible future replacement for the
+  `trimmed_total + screen_y` arithmetic; Rex's `.snap` files are sealed (`REXSEAL`), so they are not
+  readable directly.

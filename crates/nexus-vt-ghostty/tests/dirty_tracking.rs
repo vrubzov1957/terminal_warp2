@@ -41,6 +41,23 @@ fn dirty_state_is_consumed_between_reads() {
 }
 
 #[test]
+fn scrolling_write_reports_full_damage() {
+    let mut terminal = GhosttyVt::new(20, 4).expect("ghostty terminal");
+    // Fill the viewport so the next line feed scrolls. A scroll changes the viewport pin, so
+    // the engine cannot report the touched rows as a partial delta.
+    terminal.write(b"fill 1\r\nfill 2\r\nfill 3\r\nfill 4\r\n");
+    let _ = terminal.dirty().expect("setup dirty report");
+
+    terminal.write(b"last\r\n");
+    let (dirty, _rows) = terminal.dirty().expect("scrolling dirty report");
+    assert_eq!(
+        dirty,
+        VtDirty::Full,
+        "a scroll must be reported as a full redraw; the live extent cannot trust damage rows"
+    );
+}
+
+#[test]
 fn in_place_multi_row_rewrite_reports_every_row() {
     let mut terminal = terminal();
     for row in 0..6 {

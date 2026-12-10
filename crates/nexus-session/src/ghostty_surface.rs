@@ -674,8 +674,10 @@ impl GhosttySurfaceState {
     }
 
     /// Feed one PTY batch, splitting it at newline boundaries so a single write cannot scroll
-    /// more rows than the history keeps. The tracked bottom row separates appended rows from
-    /// trimmed rows even when the scrollback ring is at its cap.
+    /// more rows than the history keeps. The tracked bottom row is an absolute screen coordinate:
+    /// it only moves when rows are dropped from the front of scrollback, so its delta is the
+    /// number of rows the ring trimmed. A scroll that does not trim grows `scrollback_rows`
+    /// instead; at the cap every appended row evicts one, so both terms count the same scroll.
     ///
     /// Returns how many rows the primary screen scrolled during the batch. A scroll makes the
     /// engine mark the whole viewport dirty; callers must not interpret those rows as output
@@ -714,7 +716,18 @@ impl GhosttySurfaceState {
                 }
             };
             let appended = usize::try_from(appended).unwrap_or(usize::MAX);
-            scrolled_total = scrolled_total.saturating_add(appended);
+            // `appended` is the tracked-row delta (rows trimmed by the ring) when the point
+            // survived. A scroll also grows the history when the ring is below its cap, so the
+            // two terms together are the real scroll count; the delta alone undercounts it.
+            let mut scrolled = history_after
+                .saturating_sub(history_before)
+                .saturating_add(appended);
+            if scrolled == 0 && before_y.is_some() && after_y.is_none() {
+                // A page-granular eviction dropped the tracked row, which only happens after the
+                // screen scrolled; the shrunken history hides the count, so record the fact.
+                scrolled = 1;
+            }
+            scrolled_total = scrolled_total.saturating_add(scrolled);
             let trimmed = history_before
                 .saturating_add(appended)
                 .saturating_sub(history_after);
@@ -785,6 +798,19 @@ impl GhosttySurfaceState {
                 max = max.max(absolute);
             }
         }
+        // A write that scrolled necessarily reached the bottom row, but a scroll changes the
+        // viewport pin, which forces the engine to report FULL damage, so the rows above cannot be
+        // trusted. A bottom-anchored in-place frame (Homebrew's six-row download queue) scrolls
+        // while it rewrites its own rows and then parks the cursor back on the first one; the
+        // cursor alone therefore stops at the top of the frame and the rows below never enter the
+        // extent. The post-write bottom row is the highest row the frame touched: extend to it,
+        // but do not fold the whole viewport in — that made short blocks own a large blank tail.
+        if scrolled_rows > 0 {
+            let bottom = trimmed_total
+                .saturating_add(i64::try_from(history).unwrap_or(i64::MAX))
+                .saturating_add(i64::from(self.vt.rows()).saturating_sub(1));
+            max = max.max(bottom);
+        }
         let Some(anchor) = self.anchors.get_mut(&block_id) else {
             return;
         };
@@ -796,7 +822,7 @@ impl GhosttySurfaceState {
         }
         // On a scroll the engine marks every viewport row dirty, including the blank rows below
         // the cursor; folding that range into the extent made a running block own the rest of
-        // the screen. The cursor already covers every row this write produced.
+        // the screen. Only the cursor and the bottom row computed above are trustworthy bounds.
         anchor.max_absolute_line = anchor.max_absolute_line.max(max);
         // A screen scroll marks the entire viewport dirty. Those rows were already on screen
         // above the command; they are not output of this block. Only an in-place redraw (no
@@ -1236,6 +1262,50 @@ mod tests {
     }
 
     #[test]
+    fn running_frame_covers_every_row_of_a_scrolling_in_place_redraw() {
+        let surface = surface();
+        // Fill the viewport first so the block and its progress frame have to scroll: a
+        // bottom-anchored block is the case Homebrew's download queue hits.
+        surface
+            .advance(b"filler 1\r\nfiller 2\r\nfiller 3\r\nfiller 4\r\nfiller 5\r\nfiller 6\r\n");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"$ brew\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        let _ = surface.frame_for_active_block(5_000);
+        // Six-row in-place frame at the bottom: five line feeds scroll the screen, then the
+        // cursor parks back on the first progress row (`CSI 5 F`), exactly like the probe.
+        surface.advance(
+            b"\x1b[?2026h\rprogress 1\n\rprogress 2\n\rprogress 3\n\rprogress 4\n\rprogress 5\n\rprogress 6\x1b[5F\x1b[?2026l",
+        );
+        let expected = [
+            "progress 1",
+            "progress 2",
+            "progress 3",
+            "progress 4",
+            "progress 5",
+            "progress 6",
+        ];
+        let frame = surface.frame_for_active_block(5_000);
+        let lines = plain_lines(&frame);
+        for row in expected {
+            assert!(
+                lines.iter().any(|line| line.contains(row)),
+                "missing `{row}` in the live frame: {lines:?}"
+            );
+        }
+        // Completion clamps to the same extent, so the frozen block must keep the rows too.
+        let completed = surface.frame_for_completed_block(5_000, None, false);
+        let completed_lines = plain_lines(&completed);
+        for row in expected {
+            assert!(
+                completed_lines.iter().any(|line| line.contains(row)),
+                "missing `{row}` in the completed block: {completed_lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn running_frame_keeps_the_live_tail_and_reports_dropped_prefix() {
         let surface = surface();
         let block = BlockId::new();
@@ -1296,6 +1366,35 @@ mod tests {
         assert!(
             lines.last().is_some_and(|line| line == "tail"),
             "tail must stay at the logical end: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn writing_past_the_scrollback_cap_advances_the_trim_base() {
+        // The engine trims in whole pages, so a small `line_limit` still keeps at least one page
+        // of history (hundreds of rows at 40 columns). Write well past it to force real evictions.
+        let surface =
+            GhosttySurface::new(dimensions(40, 6), 100, usize::MAX, None).expect("ghostty surface");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\n");
+        let mut output = String::new();
+        for index in 0..4_000 {
+            let _ = write!(output, "line {index}\r\n");
+        }
+        surface.advance(output.as_bytes());
+        let trimmed = surface.inner.lock().trimmed_total;
+        assert!(
+            trimmed > 0,
+            "the scrollback cap must advance the trim base (history {})",
+            surface.grid_stats().history_rows
+        );
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("line 3999"),
+            "the tail must survive the trim: {lines:?}"
         );
     }
 
