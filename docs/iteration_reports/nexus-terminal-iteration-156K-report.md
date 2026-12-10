@@ -103,7 +103,7 @@ packaged apps launch. The branch is merged into `main`.
 | `docs/adr/0067-remote-daemon-forwarding.md` | new | Unix-socket vs loopback-TCP forwarding. |
 | `docs/adr/0068-one-product-version.md` | new | Product version and protocol revision split. |
 | `docs/working/nexus-terminal-iteration-156K-working.md` | modified | Research, transport, measurements, package and final evidence. |
-| `docs/iteration_reports/nexus-terminal-156K-report.md` | new | This report. |
+| `docs/iteration_reports/nexus-terminal-iteration-156K-report.md` | new | This report. |
 | `CHANGELOG.md` | modified | 156K entry. |
 
 ## Key decisions
@@ -216,7 +216,7 @@ scripts/cargo-nexus.sh test -p nexus-ui bootstrap
 python3 scripts/verify-package.py macos "dist/Nexus Terminal.app" \
   --archive dist/Nexus-Terminal-macos-unsigned.zip --features ""
 python3 ~/.config/opencode/skills/iterative-development/scripts/check_report.py \
-  docs/iteration_reports/nexus-terminal-156K-report.md
+  docs/iteration_reports/nexus-terminal-iteration-156K-report.md
 ```
 
 ## Not done and limitations

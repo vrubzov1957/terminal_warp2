@@ -253,7 +253,7 @@ Rules:
   palette references; protocol 4; output codec `nexus-binary-deflate/2`; a one-off
   `tools/migrate-terminal-colors` with a backup, plus a clear refusal for unmigrated data. The 41
   Rex themes were already ported (0 ANSI mismatches), so no import was needed. Report:
-  `nexus-terminal-156D-report.md`; ADR-0054. Remote helpers still need a protocol-4 rebuild.
+  `nexus-terminal-iteration-156D-report.md`; ADR-0054. Remote helpers still need a protocol-4 rebuild.
 
 ### 157 — Remote sessions over SSH (PARTIAL, in progress)
 

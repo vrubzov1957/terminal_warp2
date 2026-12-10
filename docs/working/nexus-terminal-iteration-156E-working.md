@@ -15,7 +15,7 @@
 | 5 | Add a post-package verifier and static contracts | Packaging fails when a required runtime file or archive member is missing; static validation guards the markers | done | `scripts/verify-package.py`; `packaging_contracts()` in `static-validate.py` passed |
 | 6 | Build release automation for all desktop targets | One helper job builds the shared static helper; macOS, Windows and Linux jobs download it, package and upload artifacts | done (workflow) | `.github/workflows/release.yml` |
 | 7 | Verify on the real Windows host | Tests, release build, portable package, verifier and the visual harness run; screenshots are captured; regressions are fixed or recorded | done | 900/79/0 tests; package 13 checks; 25 captures and two 1920x1200/2000x1400 screenshots in session 1 |
-| 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | done | `docs/iteration_reports/nexus-terminal-156E-report.md`, CHANGELOG, README; `check_report.py` passes |
+| 8 | Documentation and report | 156E working document, report, CHANGELOG and README commands are current; no new ADR unless an architectural decision is made | done | `docs/iteration_reports/nexus-terminal-iteration-156E-report.md`, CHANGELOG, README; `check_report.py` passes |
 
 States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` · `not done (reason: …)`
 

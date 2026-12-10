@@ -418,5 +418,5 @@ stops at the historical iteration validators, which still point at reports moved
 `docs/iteration_reports/legacy_reports/` and at UI markers that later refactors renamed. The
 breakage predates 156FG; only the focused suites and `static-validate.py` are used as evidence.
 
-The iteration report is `docs/iteration_reports/nexus-terminal-156FG-report.md` (PARTIAL while the
+The iteration report is `docs/iteration_reports/nexus-terminal-iteration-156FG-report.md` (PARTIAL while the
 remote Windows-to-Linux stage is open).

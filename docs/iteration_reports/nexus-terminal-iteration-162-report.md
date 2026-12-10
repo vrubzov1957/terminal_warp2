@@ -77,7 +77,7 @@ Details: working document §4.7, §4.10 and §8.1.
 | `crates/nexus-client/src/lib.rs` | modified | Same-version daemon staleness: compare the daemon's `started_at_unix_ms` with the installed daemon binary's mtime; the GUI retires it (`ReplaceOutdated`), the CLI stays idle-only. |
 | `scripts/package-macos.sh`, `scripts/prepare-cactus-needle.sh` | modified | Packaging is non-interactive and skips the Cactus/Needle probe unless the `cactus` feature is enabled. |
 | `docs/working/nexus-terminal-iteration-162-working.md` | new | Research record, evidence and the verified fix. |
-| `docs/iteration_reports/nexus-terminal-162-report.md` | new | This report. |
+| `docs/iteration_reports/nexus-terminal-iteration-162-report.md` | new | This report. |
 | `CHANGELOG.md` | modified | Iteration 162 entry. |
 
 ## Key decisions

@@ -1,7 +1,7 @@
 # Working document: iteration 163 — vertical split close has a second, un-animated layout step
 
-> Document status: done (research scope; implementation deferred)
-> Started: 2026-12-10 · Last updated: 2026-12-10 10:25
+> Document status: in progress (split-close + title fixes implemented and checked; build 329 packaged; manual recording pending)
+> Started: 2026-12-10 · Last updated: 2026-12-10 20:55
 > This is the iteration's memory. It records what is verified in code and what still needs a frame
 > trace; it does not describe intentions as done.
 
@@ -14,10 +14,12 @@
 | 3 | Explain why vertical splits jerk and horizontal ones feel fine | The axis-dependent difference is named in code, not guessed | done | §4.4 |
 | 4 | Compare with the Rex reference captured earlier | The relevant rules from `tmp/rec145-3.md` are quoted and applied | done | §6, §9.1 |
 | 5 | Propose a fix and its tests | A concrete change, acceptance criteria and test list exist | done | §6, §8.1 |
-| 6 | Implement the split-close fix | Code, tests and a package build | not done (reason: user asked for the worklog only; `target` was cleaned and the next build is expensive) | — |
+| 6 | Implement the split-close fix | Code, tests and a package build | done (code + tests; package pending) | §4.5, §8.2 |
 | 7 | Describe animated show/hide of the tab chrome (horizontal strip, vertical rail) | Target behaviour, triggers, timing and risks are recorded | done | §6.4 |
 | 8 | Describe the animated horizontal ↔ vertical tabs mode switch | The transition shape, state and feasibility are recorded | done | §6.4 |
 | 9 | Mark what is feasible now vs what needs design | Each new animation has a verdict: now / needs design / not recommended | done | §6.4 |
+| 10 | Fix the tab title clipping at the ellipsis | The first character and the `…` stay inside the pill at every slot width | done | §4.6, §8.2 |
+| 11 | Normalize report filenames | Every report in `docs/iteration_reports/` uses `nexus-terminal-iteration-N-report.md` | done | §4.7 |
 
 ## 2. Initial repository state
 
@@ -160,17 +162,70 @@ is why the horizontal close feels smooth while the vertical close does not. The 
 monolithic as Rex” is the direct consequence: Rex removes the node first (one layout truth) and
 fades a snapshot overlay, while Nexus animates a slot that is later deleted.
 
+### 4.5 Implemented split-close fix (Option B + live survivor reflow)
+
+Option A (snapshot overlay) was not chosen: rendering a second pane entity into an absolute
+overlay and terminating the session behind it is a larger ownership change for the same visible
+result. The decision is recorded in ADR-0070
+(`docs/adr/0070-split-close-single-layout-truth.md`). Option B removes the second layout state with a smaller, local change, which keeps the
+workspace/split-tree architecture intact for a 1–2 person team:
+
+1. **The survivors' gap is part of the animated frame.** `closing_divider_factor` now takes the
+   child count and collapses only the divider that actually disappears:
+   first child → collapse the one after it; last child → collapse the one before it; interior
+   child → keep the divider before it (it becomes the survivors' gap) and collapse the one after
+   it. The last animated frame and the post-removal tree now have the same dividers, so no 17 px
+   divider is inserted in the settle frame. The test
+   `closing_dividers_leave_the_survivors_gap_in_place` pins all four cases.
+2. **Survivors reflow during the motion, not after it.** `PaneView` now has two flags:
+   `layout_animating` (row snapping suppressed, list follows the live height) and
+   `defer_pty_resize` (queue geometry until settle). Split-open and maximize-restore keep both
+   set; a pane close sets only the first. Survivors therefore use the existing 40 ms PTY debounce
+   while the card moves, so the vertical `rows` change is part of the animation instead of a
+   whole-row pin on the settle frame. The closing card still freezes its content, so its own PTY
+   never reflows.
+3. **No new render state, no extra shaping, no worker.** The close path keeps the existing
+   spring/timer and the same per-frame work; the only new work is the same PTY resize the pane
+   already performs on a window drag.
+
+The 1200 ms fallback timer, the mid-animation retarget rule and the `reduce_motion` path are
+unchanged.
+
+### 4.6 Tab title clipping at the ellipsis
+
+`ellipsize_tab_title` used a fixed `0.62 em` advance and then the renderer centered the string in
+a `text_ellipsis` box. The estimate was optimistic for the proportional UI face, so the produced
+string was wider than the box and the centered overflow clipped both the first character and the
+final `…`.
+
+Fix: `tab_title_layout` shapes the candidate with the platform text system
+(`Window::text_system().shape_line`) and `ellipsize_tab_title_with` binary-searches the longest
+prefix whose `prefix + …` fits. The result is cached per tab keyed by source title, settled slot
+width, font size and gutter, so ordinary terminal frames do no text work; a title, resize or font
+change shapes at most a handful of candidates once. The label is still ellipsized against the
+settled slot, not the animated pill, so the text does not re-shape during tab open/close. Tests
+`tab_titles_stay_readable_and_never_empty_at_narrow_widths` and
+`tab_title_ellipsis_fits_the_measured_box` cover the rule with an injected measurer.
+
+### 4.7 Report filename normalization
+
+Six reports still used the pre-iteration prefix (`nexus-terminal-156D-report.md`,
+`156E`, `156FG`, `156K`, `161`, `162`). They are renamed to
+`nexus-terminal-iteration-N-report.md` with `git mv`, and every reference in `docs/` was updated;
+no stale filename remains.
+
 ## 5. Work plan
 
 - [x] Read the close path and the previous Rex notes.
 - [x] Capture the three screenshots and the user's frame order.
 - [x] Name the two geometry states and the axis-dependent row step.
 - [x] Write the fix options and acceptance criteria.
-- [ ] Choose Option A or B for the split close with the user.
-- [ ] Implement the split-close fix, add the tests above, run `scripts/check.sh`.
-- [ ] Implement the animated tab-mode switch (single `tab_chrome_mix` spring, cross-fade, debounced
-  PTY resize); agree whether it is part of this iteration or a follow-up.
-- [ ] Decide the show/hide trigger and persistence; implement the show/hide spring only then.
+- [x] Choose the split-close approach: Option B + live survivor reflow (smaller local change
+  than the overlay, same visible result for the post-settle step).
+- [x] Implement the split-close fix, add the tests above, run `scripts/check.sh` (see §8.2).
+- [ ] Animated tab-mode switch — deferred to a follow-up: it needs the chrome spring and a
+  pointer/focus owner, and is independent of the close fix.
+- [ ] Tab chrome show/hide — deferred until the trigger/product decision exists.
 - [ ] Package once, record a vertical middle-close and a tab-mode switch at 120 fps, compare with
   Rex.
 - [ ] Update `CHANGELOG.md` and write the iteration report.
@@ -381,6 +436,14 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 | Date and time | Command | Result | Notes |
 |---|---|---|---|
 | 2026-12-10 09:04–09:05 | — (screenshots only) | not run | `tmp/ani-v-1.png`…`ani-v-3.png`; research iteration, no build |
+| 2026-12-10 20:40 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh check -p nexus-ui` | passed | Compiles with the new flags, cache and title rule |
+| 2026-12-10 20:42 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-ui --lib closing_dividers` | passed | `closing_dividers_leave_the_survivors_gap_in_place` |
+| 2026-12-10 20:43 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-ui --lib tab_title` | passed | 5 tests, including `tab_title_ellipsis_fits_the_measured_box` |
+| 2026-12-10 20:44 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets` | passed | No warnings |
+| 2026-12-10 20:45 | `python3 scripts/static-validate.py` | passed | 128979 files; iteration-151 chrome markers intact |
+| 2026-12-10 20:47 | `scripts/check.sh` | passed | `CHECK_EXIT=0` |
+| 2026-12-10 20:52 | `python3 scripts/visual_test.py --action split-down … close-pane` | failed | The debug app rendered but the harness could not attach to an on-screen window; app-render frames were static, so the close motion could not be captured. Code/tests only; manual recording remains. |
+| 2026-12-10 21:05 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (329); 19 verifier checks; no Cactus prompt |
 
 ## 9. Step log
 
@@ -394,6 +457,10 @@ and a frame timestamp. Then compare the last animated frame with the next one.
   verdicts (§6.4); no code changed.
 - 2026-12-10 10:25 — Restructured this worklog to the nine mandatory iteration sections; content
   preserved, internal references renumbered.
+- 2026-12-10 20:35 — Field check of the iteration-162 daemon update: the installed daemon binary
+  mtime is 20:39:32 and the running daemon started at 20:39:54, i.e. after the package, so it is
+  fresh and correctly not retired. `daemon.json` records `started_at_unix_ms`; the daemon log has
+  no retirement line. The client/server update path works on the installed build.
 
 ### 9.1 References
 

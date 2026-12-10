@@ -1,3 +1,25 @@
+# Iteration 163 — one continuous split-close animation and honest tab ellipsis
+
+- **Closing a split no longer ends with a second layout step.** During the close the animated
+  frame collapsed both dividers around the closing child, but the post-removal tree still needs
+  one 17 px gap between the two survivors. The settle frame therefore inserted that divider in
+  one step. `closing_divider_factor` now knows the child count and keeps the divider that becomes
+  the survivors' gap (interior close), collapsing only the one that actually disappears; the
+  last animated frame and the next tree are identical.
+- **Survivors reflow during the close, not after it.** The pane now separates "suppress row
+  snapping / follow the live height" from "defer the PTY resize". A close keeps the first and
+  clears the second, so the existing 40 ms debounce applies the vertical row change while the
+  card moves; the closing card itself still freezes its content. Split-open and maximize-restore
+  keep deferring the PTY, so their behaviour is unchanged.
+- **Tab titles are ellipsized with a real measurement.** The old fixed 0.62 em estimate produced
+  a string wider than the pill, and the centered overflow clipped the first character and the
+  trailing `…`. The label is now shaped through the platform text system and cached per tab by
+  title/slot/font, so ordinary terminal frames do no text work. The first character and the
+  ellipsis stay inside the pill at every width.
+- **Report filenames are normalized.** Six reports that still used the short prefix
+  (`nexus-terminal-156D`, `156E`, `156FG`, `156K`, `161`, `162`) were renamed to
+  `nexus-terminal-iteration-N-report.md`; all references were updated.
+
 # Iteration 162 — live multi-row progress bars on the Ghostty backend
 
 - **Homebrew's download bars update live again.** Brew 7 redraws its download block with

@@ -895,15 +895,31 @@ fn seed_restore_springs(node: &SplitNode, focused: PaneId, seeds: &mut Vec<(Spli
 
 /// Whether a divider touches the closing child and should shrink with it.
 ///
-/// Divider `index` sits before child `index`. The close removes the divider before the closing
-/// child and the one after it; collapsing both to zero before removal keeps the survivors from
-/// gaining the 17 px boundary in one frame at the end of the animation.
-fn closing_divider_factor(divider_index: usize, closing_index: usize, remaining: f32) -> f32 {
-    if divider_index == closing_index || divider_index == closing_index.saturating_add(1) {
-        remaining
+/// Divider `index` sits before child `index`. The final tree keeps exactly one gap between the
+/// two survivors, so the animated frame must already leave the matching divider at full span:
+///
+/// - first child: no divider precedes it; collapse the one after it;
+/// - last child: collapse the one before it; none follows it;
+/// - interior child: keep the divider before it (it becomes the survivors' gap) and collapse
+///   the one after it.
+///
+/// Collapsing both (the old rule) removed a gap that the post-removal tree still needed, so the
+/// survivors gained a 17 px divider in the settle frame — the visible second layout step.
+fn closing_divider_factor(
+    divider_index: usize,
+    closing_index: usize,
+    child_count: usize,
+    remaining: f32,
+) -> f32 {
+    let last = child_count.saturating_sub(1);
+    let collapsing = if closing_index == 0 {
+        divider_index == 1
+    } else if closing_index >= last {
+        divider_index == closing_index
     } else {
-        1.0
-    }
+        divider_index == closing_index.saturating_add(1)
+    };
+    if collapsing { remaining } else { 1.0 }
 }
 
 fn split_node_contains(node: &SplitNode, pane_id: PaneId) -> bool {
@@ -1033,6 +1049,18 @@ impl Render for TabDragPreview {
                     .child(">_"),
             )
     }
+}
+
+/// Rendered tab label for one tab at one slot geometry. The label is recomputed only when the
+/// source title or the settled slot width/font changes, so the UI thread shapes a tab title once
+/// per resize/title change instead of on every terminal frame.
+#[derive(Clone, Debug)]
+struct TabTitleLayout {
+    source: String,
+    slot_width_bits: u32,
+    font_size_bits: u32,
+    gutter_bits: u32,
+    rendered: SharedString,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1338,6 +1366,7 @@ pub struct WorkspaceView {
     /// slot width on the next frame.
     tab_widths: HashMap<TabId, SpringValue>,
     tab_widths_seeded: bool,
+    tab_title_layouts: HashMap<TabId, TabTitleLayout>,
     closing_tabs: Vec<ClosingTabGhost>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
     /// True from the split/close gesture until every split spring settles. The renderer
@@ -2609,6 +2638,7 @@ impl WorkspaceView {
             tab_opacity: HashMap::new(),
             tab_widths: HashMap::new(),
             tab_widths_seeded: false,
+            tab_title_layouts: HashMap::new(),
             closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
             split_layout_animating: false,
@@ -3520,6 +3550,8 @@ impl WorkspaceView {
             self.tabs.iter().map(|tab| tab.id).collect();
         self.tab_opacity.retain(|id, _| live_tabs.contains(id));
         self.tab_widths.retain(|id, _| live_tabs.contains(id));
+        self.tab_title_layouts
+            .retain(|id, _| live_tabs.contains(id));
         for tab in &self.tabs {
             self.tab_opacity
                 .entry(tab.id)
@@ -8037,6 +8069,7 @@ impl WorkspaceView {
             .map_or(244.0 * self.config.appearance.zoom, SpringValue::position);
         let ghost_title: SharedString = tab.active_pane().read(cx).title().into();
         self.tab_widths.remove(&tab.id);
+        self.tab_title_layouts.remove(&tab.id);
         // Land the surviving pills on the same snappy curve as a closing pane; the target width
         // changes on the next render because the visible tab count dropped.
         let close = close_config();
@@ -8584,7 +8617,7 @@ impl WorkspaceView {
         }
         self.sync_tab_activity(cx);
         if tab_index == self.active_tab {
-            self.begin_pane_layout_animation(window, cx);
+            self.begin_pane_layout_animation(window, cx, true);
             self.focus_active(window, cx);
         }
         cx.notify();
@@ -8968,7 +9001,12 @@ impl WorkspaceView {
         }
     }
 
-    fn begin_pane_layout_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_pane_layout_animation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        defer_pty: bool,
+    ) {
         let panes: Vec<Entity<PaneView>> = self
             .tabs
             .get(self.active_tab)
@@ -8978,7 +9016,9 @@ impl WorkspaceView {
         }
         self.split_layout_animating = true;
         for pane in &panes {
-            pane.update(cx, |pane, cx| pane.set_layout_animating(true, cx));
+            pane.update(cx, |pane, cx| {
+                pane.set_layout_animating(true, defer_pty, cx);
+            });
         }
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
@@ -9000,7 +9040,7 @@ impl WorkspaceView {
             .get(self.active_tab)
             .map_or_default(|tab| tab.panes().into_iter().map(|(_, pane)| pane).collect());
         for pane in panes {
-            pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+            pane.update(cx, |pane, cx| pane.set_layout_animating(false, false, cx));
         }
     }
 
@@ -9088,7 +9128,12 @@ impl WorkspaceView {
         });
         self.sync_tab_activity(cx);
         self.focus_active(window, cx);
-        self.begin_pane_layout_animation(window, cx);
+        // Survivors reflow live with the close spring; the closing card keeps its frozen content
+        // size, so its own PTY stays deferred even if the frozen bounds were unavailable.
+        self.begin_pane_layout_animation(window, cx, false);
+        if let Some(pane) = &pane {
+            pane.update(cx, |pane, cx| pane.set_layout_animating(true, true, cx));
+        }
         cx.notify();
     }
 
@@ -9122,7 +9167,7 @@ impl WorkspaceView {
                 // The tab may not be the active one any more; release its survivors' deferred
                 // PTY resize anyway so they do not keep waiting for a later animation.
                 for pane in panes {
-                    pane.update(cx, |pane, cx| pane.set_layout_animating(false, cx));
+                    pane.update(cx, |pane, cx| pane.set_layout_animating(false, false, cx));
                 }
             }
             self.pane_opacity.remove(&transition.pane_id);
@@ -9184,7 +9229,7 @@ impl WorkspaceView {
         };
         tab.maximized = if restoring { None } else { Some(focused) };
         if restoring {
-            self.begin_pane_layout_animation(window, cx);
+            self.begin_pane_layout_animation(window, cx, true);
         }
         cx.notify();
     }
@@ -12573,11 +12618,16 @@ impl WorkspaceView {
                         // clips red at its own overflow edge while it moves, and the label is
                         // already correct when the strip settles. This keeps the text layout
                         // stable (and cacheable) during motion.
-                        let title = ellipsize_tab_title(
+                        let title = tab_title_layout(
+                            &mut self.tab_title_layouts,
+                            tab.id,
                             &title_source,
                             tab_width,
-                            11.0 * zoom,
+                            self.config.appearance.resolved_ui_font_family(),
+                            TextScale::from_ui_font_size(self.config.effective_ui_font_size())
+                                .tab(),
                             tab_gutter.0 + tab_gutter.1,
+                            window,
                         );
                         let animated_width = px(tab_widths
                             .get(&tab.id)
@@ -12714,7 +12764,7 @@ impl WorkspaceView {
                             .on_drag(
                                 TabDragPayload {
                                     tab_id,
-                                    title: title.clone(),
+                                    title: title.to_string(),
                                     color: tab_color,
                                     width: tab_width,
                                 },
@@ -13044,8 +13094,16 @@ impl WorkspaceView {
                     }),
                     pane.tab_directory_name(),
                 );
-                let title =
-                    ellipsize_tab_title(&title_source, px((width - 58.0) * zoom), 11.0 * zoom, 0.0);
+                let title = tab_title_layout(
+                    &mut self.tab_title_layouts,
+                    tab.id,
+                    &title_source,
+                    px((width - 58.0) * zoom),
+                    self.config.appearance.resolved_ui_font_family(),
+                    11.0 * zoom,
+                    0.0,
+                    window,
+                );
                 let remote = tab.ssh_host_id.is_some();
                 let icon_kind = if remote {
                     TabKindIcon::Ssh
@@ -13210,7 +13268,7 @@ impl WorkspaceView {
                     .on_drag(
                         TabDragPayload {
                             tab_id,
-                            title: title.clone(),
+                            title: title.to_string(),
                             color,
                             width: px(28.0 * zoom),
                         },
@@ -13607,7 +13665,12 @@ impl WorkspaceView {
                     };
                     if visible_children > 1 {
                         let divider_factor = closing_axis.map_or(1.0, |transition| {
-                            closing_divider_factor(index, transition.index, close_remaining)
+                            closing_divider_factor(
+                                index,
+                                transition.index,
+                                children.len(),
+                                close_remaining,
+                            )
                         });
                         container = container.child(Self::render_split_divider(
                             *id,
@@ -21034,20 +21097,6 @@ fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
 ///
 /// Tabs are read left-to-right: showing the head plus `…` keeps the beginning of the project or
 /// command recognisable, while the previous tail-only slicing showed the least distinctive part.
-fn ellipsize_end(value: &str, max_chars: usize) -> String {
-    let normalized = value.trim();
-    let count = normalized.chars().count();
-    if count <= max_chars || max_chars < 2 {
-        return normalized.to_owned();
-    }
-    let mut trimmed = normalized
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    trimmed.push('…');
-    trimmed
-}
-
 /// Index of the vertical-rail row under the pointer for drag reordering.
 ///
 /// The rail is a column with a fixed row pitch; clamping at both ends matches the horizontal
@@ -21070,30 +21119,127 @@ fn vertical_tab_drop_index(pointer_offset: f32, row_pitch: f32, count: usize) ->
 /// Tabs no longer truncate at a fixed character count and no longer rely on an ellipsis mask:
 /// the slot width decides how many monospace glyphs fit. The minimum is the first glyph plus `…`
 /// so a narrow pill never shows an empty title.
-fn ellipsize_tab_title(
+fn ellipsize_end(value: &str, max_chars: usize) -> String {
+    let normalized = value.trim();
+    let count = normalized.chars().count();
+    if count <= max_chars || max_chars < 2 {
+        return normalized.to_owned();
+    }
+    let mut trimmed = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    trimmed.push('…');
+    trimmed
+}
+
+/// Ellipsize a tab title against a real text measurement.
+///
+/// The previous 0.62 em estimate was optimistic for the proportional UI face: the produced
+/// string was wider than the pill's inner box, the centered text overflowed on both sides, and
+/// the first character and the final `…` were clipped. This walks the longest prefix that fits
+/// together with the ellipsis, using the platform shaper. `measure` is injected so the rule is
+/// unit-testable without a window.
+fn ellipsize_tab_title_with(
     value: &str,
-    slot_width: Pixels,
-    font_size_px: f32,
-    gutter_px: f32,
+    available_width: f32,
+    measure: &mut impl FnMut(&str) -> f32,
 ) -> String {
     let normalized = value.trim();
     if normalized.is_empty() {
         return String::new();
     }
-    let available = (f32::from(slot_width) - gutter_px).max(0.0);
-    // The tab font is monospace; a 0.62 em advance is a safe estimate for the UI face and keeps
-    // the result conservative so the `…` is always visible instead of clipped.
-    let char_width = (font_size_px * 0.62).max(4.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let max_chars = (available / char_width).floor() as usize;
-    if max_chars >= normalized.chars().count() {
+    if measure(normalized) <= available_width {
         return normalized.to_owned();
     }
-    if max_chars < 2 {
-        let first = normalized.chars().next().unwrap_or('…');
-        return format!("{first}…");
+    let count = normalized.chars().count();
+    let ellipsis = '…';
+    // Longest prefix whose prefix+ellipsis fits. A zero result falls back to the first character
+    // plus the ellipsis, matching the old narrow-slot behaviour: the label is never empty.
+    let mut low = 0usize;
+    let mut high = count.saturating_sub(1);
+    let mut best = 0usize;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let mut candidate: String = normalized.chars().take(mid).collect();
+        candidate.push(ellipsis);
+        if measure(&candidate) <= available_width {
+            best = mid;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
     }
-    ellipsize_end(normalized, max_chars)
+    if best == 0 {
+        let first = normalized.chars().next().unwrap_or(ellipsis);
+        return format!("{first}{ellipsis}");
+    }
+    // `best` is the number of visible characters; `ellipsize_end` counts the ellipsis itself.
+    ellipsize_end(normalized, best.saturating_add(1))
+}
+
+/// Measure one tab label through the platform text system and cache the result per tab.
+///
+/// The cache key is the settled slot geometry, not the animated pill width: the label must be
+/// stable while the pill moves. A miss (title, resize or font change) shapes at most a handful
+/// of candidates; ordinary terminal frames hit the cache and do no text work here.
+#[allow(clippy::too_many_arguments)]
+fn tab_title_layout(
+    cache: &mut HashMap<TabId, TabTitleLayout>,
+    tab_id: TabId,
+    source: &str,
+    slot_width: Pixels,
+    font_family: &str,
+    font_size_px: f32,
+    gutter_px: f32,
+    window: &mut Window,
+) -> SharedString {
+    let slot_width_bits = f32::from(slot_width).to_bits();
+    let font_size_bits = font_size_px.to_bits();
+    let gutter_bits = gutter_px.to_bits();
+    if let Some(cached) = cache.get(&tab_id)
+        && cached.source == source
+        && cached.slot_width_bits == slot_width_bits
+        && cached.font_size_bits == font_size_bits
+        && cached.gutter_bits == gutter_bits
+    {
+        return cached.rendered.clone();
+    }
+    let available = (f32::from(slot_width) - gutter_px).max(0.0);
+    let family: SharedString = font_family.to_owned().into();
+    let mut measure = |text: &str| -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: font(family.clone()),
+            color: window.text_style().color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(text.to_owned().into(), px(font_size_px), &[run], None)
+                .width,
+        )
+    };
+    let rendered: SharedString = ellipsize_tab_title_with(source, available, &mut measure).into();
+    cache.insert(
+        tab_id,
+        TabTitleLayout {
+            source: source.to_owned(),
+            slot_width_bits,
+            font_size_bits,
+            gutter_bits,
+            rendered: rendered.clone(),
+        },
+    );
+    rendered
 }
 
 /// Content-sized tab slot width (Rex model).
@@ -23351,15 +23497,14 @@ mod tests {
     use super::{
         FloatingRect, PaneId, SettingsSection, SshTabPresence, TabColor,
         ai_provider_selection_label, closing_divider_factor, displayed_ssh_host_platform,
-        ellipsize_end, ellipsize_middle, ellipsize_tab_title, floating_from_persisted,
-        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
-        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
-        layout_batch_key, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
-        persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches,
-        side_panel_visible_for_terminal_surface, split_grow_factors, ssh_host_matches_query,
-        ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width, tail_tab_title,
-        vertical_tab_drop_index,
+        ellipsize_middle, ellipsize_tab_title_with, floating_from_persisted, floating_moved_rect,
+        floating_resized_rect, focused_pane_tab_title, format_bytes, hosts_grid_card_width,
+        hosts_grid_columns, human_bytes, inferred_ssh_host_platform, layout_batch_key,
+        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout,
+        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, side_panel_visible_for_terminal_surface, split_grow_factors,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
+        tail_tab_title, vertical_tab_drop_index,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -23556,13 +23701,24 @@ mod tests {
     }
 
     #[test]
-    fn closing_dividers_collapse_with_the_closing_child() {
-        assert_eq!(closing_divider_factor(0, 0, 0.4), 0.4);
-        assert_eq!(closing_divider_factor(1, 0, 0.4), 0.4);
-        assert_eq!(closing_divider_factor(1, 1, 0.4), 0.4);
-        assert_eq!(closing_divider_factor(2, 1, 0.4), 0.4);
-        assert_eq!(closing_divider_factor(0, 1, 0.4), 1.0);
-        assert_eq!(closing_divider_factor(3, 1, 0.4), 1.0);
+    fn closing_dividers_leave_the_survivors_gap_in_place() {
+        // First child: the divider after it collapses, the rest stay.
+        assert_eq!(closing_divider_factor(1, 0, 3, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(2, 0, 3, 0.4), 1.0);
+        // Interior child: the divider before it stays (it becomes the survivors' gap); the one
+        // after it collapses. This is the frame that used to pop by 17 px.
+        assert_eq!(closing_divider_factor(1, 1, 3, 0.4), 1.0);
+        assert_eq!(closing_divider_factor(2, 1, 3, 0.4), 0.4);
+        // Last child: the divider before it collapses; there is none after it.
+        assert_eq!(closing_divider_factor(1, 2, 3, 0.4), 1.0);
+        assert_eq!(closing_divider_factor(2, 2, 3, 0.4), 0.4);
+        // Two children: the only divider collapses on either side.
+        assert_eq!(closing_divider_factor(1, 0, 2, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(1, 1, 2, 0.4), 0.4);
+        // Four children, interior: both outer dividers stay.
+        assert_eq!(closing_divider_factor(1, 1, 4, 0.4), 1.0);
+        assert_eq!(closing_divider_factor(2, 1, 4, 0.4), 0.4);
+        assert_eq!(closing_divider_factor(3, 1, 4, 0.4), 1.0);
     }
 
     #[test]
@@ -23647,13 +23803,36 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cast_precision_loss)]
     fn tab_titles_stay_readable_and_never_empty_at_narrow_widths() {
-        assert_eq!(ellipsize_tab_title("terminal", px(44.0), 11.0, 50.0), "t…");
+        let mut measure = |text: &str| text.chars().count() as f32 * 10.0;
         assert_eq!(
-            ellipsize_tab_title("terminal", px(400.0), 11.0, 100.0),
+            ellipsize_tab_title_with("terminal", 0.0, &mut measure),
+            "t…"
+        );
+        assert_eq!(
+            ellipsize_tab_title_with("terminal", 300.0, &mut measure),
             "terminal"
         );
-        assert_eq!(ellipsize_tab_title("", px(44.0), 11.0, 50.0), "");
+        assert_eq!(ellipsize_tab_title_with("", 0.0, &mut measure), "");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn tab_title_ellipsis_fits_the_measured_box() {
+        // A measured advance, not a 0.62 em estimate: the prefix plus the ellipsis must fit.
+        let mut measure = |text: &str| text.chars().count() as f32 * 10.0;
+        assert_eq!(
+            ellipsize_tab_title_with("d15browser_project", 60.0, &mut measure),
+            "d15br…"
+        );
+        // A wide glyph run shrinks the prefix even when the character count is the same.
+        let mut wide = |text: &str| {
+            text.chars()
+                .map(|character| if character == 'W' { 20.0 } else { 8.0 })
+                .sum::<f32>()
+        };
+        assert_eq!(ellipsize_tab_title_with("WWWabc", 50.0, &mut wide), "WW…");
     }
 
     fn ssh_host_for_manager_test() -> SshHost {
@@ -23858,18 +24037,6 @@ mod tests {
         {
             assert!(color.strip().is_some(), "{color:?} lost its strip accent");
         }
-    }
-
-    #[test]
-    fn tab_titles_end_with_an_ellipsis_instead_of_the_tail() {
-        assert_eq!(ellipsize_end("terminal_warp2", 32), "terminal_warp2");
-        let title = ellipsize_end(
-            "a-very-long-project-directory-name-that-must-fit-in-a-tab",
-            32,
-        );
-        assert_eq!(title.chars().count(), 32);
-        assert!(title.ends_with('…'));
-        assert!(title.starts_with("a-very-long-project"));
     }
 
     #[test]

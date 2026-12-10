@@ -117,7 +117,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 scripts/static-validate.py
 python3 "$HOME/.config/opencode/skills/iterative-development/scripts/check_report.py" \
-  docs/iteration_reports/nexus-terminal-156D-report.md
+  docs/iteration_reports/nexus-terminal-iteration-156D-report.md
 scripts/migrate-terminal-colors --dry-run
 scripts/migrate-terminal-colors --topology <copy>/open-sessions.json --store <copy>/output.sqlite3
 ```

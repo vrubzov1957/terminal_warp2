@@ -5013,10 +5013,16 @@ pub struct PaneView {
     /// every frame; reflowing the shell on every frame makes `zsh`/`p10k`/`htop` thrash, so
     /// geometry is coalesced to at most one resize per debounce window.
     pty_resize_applied_at: Arc<Mutex<Instant>>,
-    /// Set by the workspace while a split spring is moving the pane bounds. While true, PTY
-    /// geometry is only queued; reflowing the shell mid-spring is what makes prompts visibly
-    /// twitch. The exact settled size is applied when the flag clears.
+    /// Set by the workspace while a split spring is moving the pane bounds. While true, the
+    /// timeline follows the live height and skips row snaps; the settled frame restores the
+    /// row-quantized height once.
     layout_animating: Arc<AtomicBool>,
+    /// Set while PTY geometry must be queued instead of applied during a layout animation.
+    /// Split-open and maximize-restore keep it true (a reflow mid-spring makes prompts twitch);
+    /// pane close clears it so survivors reflow live under the shrinking card, which removes the
+    /// vertical-only row step at the end of the close. The two flags are separate so close can
+    /// keep row snapping suppressed without deferring the resize.
+    defer_pty_resize: Arc<AtomicBool>,
     pending_pty_dimensions: Option<TerminalDimensions>,
     pty_resize_task: Option<Task<()>>,
     last_pty_dimensions: Option<TerminalDimensions>,
@@ -5880,6 +5886,7 @@ impl PaneView {
             pty_dimensions_state: Arc::new(Mutex::new(None)),
             pty_resize_applied_at: Arc::new(Mutex::new(Instant::now())),
             layout_animating: Arc::new(AtomicBool::new(false)),
+            defer_pty_resize: Arc::new(AtomicBool::new(false)),
             pending_pty_dimensions: None,
             pty_resize_task: None,
             last_pty_dimensions: None,
@@ -6567,9 +6574,9 @@ impl PaneView {
         let materially_changed = self.last_pty_dimensions.is_none_or(|previous| {
             pty_resize_is_material(previous, dimensions, cell_width_px, cell_height_px)
         });
-        if materially_changed && self.layout_animating.load(Ordering::Relaxed) {
-            // A split spring is moving the pane. Keep only the newest target; the workspace
-            // clears the flag when the spring settles, which flushes exactly once.
+        if materially_changed && self.defer_pty_resize.load(Ordering::Relaxed) {
+            // A split-open/maximize spring is moving the pane. Keep only the newest target; the
+            // workspace clears the flag when the spring settles, which flushes exactly once.
             self.pending_pty_dimensions = Some(dimensions);
         } else if materially_changed {
             let now = Instant::now();
@@ -6612,8 +6619,21 @@ impl PaneView {
         }
     }
 
-    pub fn set_layout_animating(&mut self, animating: bool, cx: &mut Context<Self>) {
+    /// Start or finish a layout animation.
+    ///
+    /// `defer_pty` keeps PTY geometry queued until the settled frame (split open, maximize
+    /// restore). A pane close passes `false`: the survivors reflow with the normal debounce while
+    /// the card moves, so the vertical row change does not land as a second step after the
+    /// animation. Row snapping stays suppressed in both cases until the settled frame.
+    pub fn set_layout_animating(
+        &mut self,
+        animating: bool,
+        defer_pty: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.layout_animating.store(animating, Ordering::Relaxed);
+        self.defer_pty_resize
+            .store(animating && defer_pty, Ordering::Relaxed);
         if !animating {
             self.flush_pending_pty_resize(cx);
             // The list followed the live height during the animation; do the one row-grid snap
@@ -17115,7 +17135,7 @@ impl PaneView {
                             resize,
                             Arc::clone(&self.pty_dimensions_state),
                             Arc::clone(&self.pty_resize_applied_at),
-                            Arc::clone(&self.layout_animating),
+                            Arc::clone(&self.defer_pty_resize),
                             if self.terminal_cell_width_px > 1.0 {
                                 self.terminal_cell_width_px
                             } else {
@@ -22202,7 +22222,7 @@ fn terminal_size_authority_element(
     resize: ResizeHandle,
     applied: Arc<Mutex<Option<TerminalDimensions>>>,
     applied_at: Arc<Mutex<Instant>>,
-    layout_animating: Arc<AtomicBool>,
+    defer_pty_resize: Arc<AtomicBool>,
     cell_width_px: f32,
     cell_height_px: f32,
     ui_zoom: f32,
@@ -22246,7 +22266,7 @@ fn terminal_size_authority_element(
             let now = Instant::now();
             let throttle_elapsed = now.duration_since(*applied_at.lock());
             if materially_changed
-                && !layout_animating.load(Ordering::Relaxed)
+                && !defer_pty_resize.load(Ordering::Relaxed)
                 && throttle_elapsed >= PTY_RESIZE_DEBOUNCE
             {
                 tracing::debug!(

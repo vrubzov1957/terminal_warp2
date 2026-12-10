@@ -502,7 +502,7 @@ scripts/package-linux.sh
 - `docs/adr/0051-remote-daemon-ssh-socket-forward.md` — remote `ssh -L` transport.
 - `docs/adr/0052-remote-reconnect-and-toast-surface.md` — reconnect policy.
 - `docs/adr/0055-daemon-lifecycle-and-update.md` — control API, restart/update.
-- `docs/iteration_reports/nexus-terminal-156E-report.md` — packaging and Windows/Linux evidence.
+- `docs/iteration_reports/nexus-terminal-iteration-156E-report.md` — packaging and Windows/Linux evidence.
 - `docs/working/nexus-terminal-iteration-156E-working.md` — Windows named-pipe handoff.
 - `docs/working/nexus-terminal-iteration-157-working.md` — remote tunnel and helper details.
 - `crates/nexus-ipc/src/platform.rs`, `crates/nexus-ipc/src/paths.rs`.

@@ -84,7 +84,7 @@ which is deliberately deferred and is not claimed here.
 | `docs/working/nexus-terminal-iteration-156G-working.md` | modified | Implementation log, acceptance evidence, restore fixes. |
 | `docs/working/nexus-terminal-iteration-156F-working.md` | modified | Parent plan status. |
 | `CHANGELOG.md` | modified | 156FG release entry. |
-| `docs/iteration_reports/nexus-terminal-156FG-report.md` | new | This report. |
+| `docs/iteration_reports/nexus-terminal-iteration-156FG-report.md` | new | This report. |
 
 ## Key decisions
 
@@ -123,7 +123,7 @@ which is deliberately deferred and is not claimed here.
   `nexus-ui bootstrap` (6/6) all passed.
 - `python3 scripts/static-validate.py` passed (191944 files at the time of the run).
 - `python3 ~/.config/opencode/skills/iterative-development/scripts/check_report.py
-  docs/iteration_reports/nexus-terminal-156FG-report.md` passed for this report.
+  docs/iteration_reports/nexus-terminal-iteration-156FG-report.md` passed for this report.
 - The full `scripts/check.sh` is not a usable gate on this branch: after static validation it stops
   at the historical iteration validators, which are stale relative to the moved legacy reports and
   later UI refactors. That breakage predates 156FG and is not caused by these changes.
