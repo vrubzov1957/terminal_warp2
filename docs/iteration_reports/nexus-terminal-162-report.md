@@ -7,11 +7,12 @@
 
 **PARTIAL**
 
-Both code layers are fixed, pinned by tests and shipped in installed build **324**. The packaged
-daemon test then exposed a third, independent defect: every block dropped its first output rows
-because the block was anchored at `cursor + 1` after the echo had already scrolled the cursor
-down. That is fixed by anchoring at the last trusted `OSC 133;A` prompt row (`prompt + 1`); the
-real `brew upgrade` smoke test remains. The manual follow-up also traced the earlier row loss and
+Both code layers are fixed, pinned by tests and shipped in build **324**. The packaged daemon
+test then exposed a third, independent defect: every block dropped its first output rows because
+the block was anchored at `cursor + 1` after the echo had already scrolled the cursor down. That
+is fixed by anchoring at the last trusted `OSC 133;A` prompt row (`prompt + 1`); build **327**
+contains that fix plus the two operational fixes and is ready to install. The real `brew upgrade`
+smoke test remains. The manual follow-up also traced the earlier row loss and
 the unreliable Ctrl+C to the diagnostic probes, not the product. Two operational fixes are
 included: the GUI now retires a same-version daemon that started before the installed binary, and
 packaging no longer prompts for the optional Cactus runtime unless its feature is enabled (see the
@@ -282,7 +283,10 @@ Cactus license question and could acquire the optional runtime. The call is now 
 `/dev/null`. With the feature off, packaging never probes or prompts; with it on, a missing cache
 prints the explicit setup command and the build continues without local command tips.
 
-Verification: `nexus-client` lib tests (18) pass; the packaging feature gate was checked in bash.
+Verification: `nexus-client` lib tests (18) pass; the packaging feature gate was checked in bash;
+`./scripts/package-macos.sh` completes with `PACKAGE_EXIT=0`, produces build 0.1.159 (327), passes
+all 19 verifier checks, and prints no Cactus/license prompt (the runtime is skipped when the
+feature is off).
 
 ## Notes for the next iteration
 

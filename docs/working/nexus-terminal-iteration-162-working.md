@@ -1,7 +1,7 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: in progress (wrapper + extent + late-anchor fixes ready; daemon update + packaging fixes ready; packaging + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 21:40
+> Document status: in progress (wrapper + extent + late-anchor + daemon update + packaging fixes ready; build 327 packaged; install + real brew pending)
+> Started: 2026-12-10 · Last updated: 2026-12-10 22:05
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. The wrapper, extent and late-anchor fixes are ready; the daemon update and packaging fixes are in the working tree.
 
@@ -664,6 +664,7 @@ command tips.
 | 2026-12-10 | `scripts/check.sh` (final, after the late-anchor fix) | passed | `CHECK_EXIT=0` |
 | 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-client --lib` | passed | 18 tests, including `daemon_started_before_the_installed_binary_is_outdated` |
 | 2026-12-10 | `bash -c ... bundle_feature_enabled cactus` | passed | `cactus` is off by default and on only when `NEXUS_BUNDLE_EXTRA_FEATURES` names it; packaging skips the license probe when off |
+| 2026-12-10 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (327); 19 verifier checks; no Cactus/license prompt |
 
 ## 9. Step log
 
@@ -700,7 +701,12 @@ command tips.
   below the submit floor. Anchored the block at the last trusted `A` prompt row (`prompt + 1`);
   added the late-anchor and early-marker regressions; verified on the daemon backend at 128x31
   (`seq 1 40` 40 lines first `1`; `sync 8` 10 lines including the service line and all six rows).
-- Next: package the late-anchor fix, stop the old daemon once, rerun the probes and one real
+- 2026-12-10 — Added the client/server update check (daemon start time vs installed daemon binary
+  mtime; GUI `ReplaceOutdated`, CLI `IdleOnly`) and made packaging skip the Cactus probe unless the
+  feature is enabled. `scripts/check.sh` is green, `nexus-client` tests pass, and
+  `./scripts/package-macos.sh` produced build 0.1.159 (327) with 19 verifier checks and no Cactus
+  prompt.
+- Next: install build 327 with the old daemon stopped, launch once, rerun the probes and one real
   `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade`.
 
 ### 9.1 References
