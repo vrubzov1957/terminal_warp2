@@ -444,7 +444,12 @@ impl PartialEq for ScoredPath {
 /// obvious result stays on top. Every whitespace-separated token must match; scattered
 /// subsequences ("drea" inside a long unrelated name) do not.
 fn path_match_score(query: &str, relative_path: &Path) -> Option<i64> {
-    let display = relative_path.to_string_lossy().to_lowercase();
+    // Windows paths use `\\`, but users type `/`; compare one normalized form so `crates/ne`
+    // narrows a Windows path just like a Unix one.
+    let display = relative_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
     let leaf = relative_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -461,7 +466,7 @@ fn path_match_score(query: &str, relative_path: &Path) -> Option<i64> {
     let mut score = 0_i64;
     let mut tokens = 0_usize;
     for token in query.split_whitespace() {
-        let token = token.to_lowercase();
+        let token = token.replace('\\', "/").to_lowercase();
         if token.is_empty() {
             continue;
         }
@@ -1065,6 +1070,16 @@ mod tests {
             ],
             "full-path matches are ranked and only files are offered"
         );
+    }
+
+    #[test]
+    fn path_matching_normalizes_separators_in_query_and_path() {
+        let windows_path = Path::new("crates\\nexus-app\\src\\main.rs");
+        assert!(path_match_score("crates/ne", windows_path).is_some());
+        assert!(path_match_score("crates\\ne", windows_path).is_some());
+        assert!(path_match_score("main.rs", windows_path).is_some());
+        assert!(path_match_score("crates/ne", Path::new("crates/nexus-app/src/main.rs")).is_some());
+        assert!(path_match_score("zzz/nope", windows_path).is_none());
     }
 
     #[test]

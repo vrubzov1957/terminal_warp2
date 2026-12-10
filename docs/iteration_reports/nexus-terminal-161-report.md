@@ -56,7 +56,10 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
     on every keystroke and refilled it after the debounce, which looked frozen. The previous result
     pool is now filtered locally (case-insensitive substring, then in-order subsequence) and shown
     at once; the first batch of the new generation replaces the pool, so the preview cannot leak
-    stale rows, and an empty final batch is what shows "no results".
+    stale rows, and an empty final batch is what shows "no results". The panel keeps one muted
+    line (`Searching…` / `No matching files`) instead of collapsing while a query is typed, while
+    an untouched Cmd+T shows no panel at all, and path scoring normalizes `\` to `/` so a slash
+    query works on Windows.
 11. **Documentation** — **done**. ADR-0069, the working document, this report and the changelog.
 
 ## Changed and new files
@@ -127,8 +130,10 @@ and `gci` are not treated as missing. `scripts/check.sh` is green.
   the same sequence left the whole draft white.
 - Quick Open: Cmd+T, `crates`, then `/ne` — the rows already show `crates/ne` matches 0.5 s after
   the keystroke (local pool filter), and the authoritative batch matches them
-  (`tmp/visual-161-qo2/`). `quick_open_local_filter_answers_typing_immediately` covers the matcher
-  and the result cap.
+  (`tmp/visual-161-qo2/`). A no-match query shows `No matching files` rather than an empty panel
+  (`tmp/visual-161-qo4/`), and `path_matching_normalizes_separators_in_query_and_path` covers the
+  Windows separator fix. `quick_open_local_filter_answers_typing_immediately` covers the matcher and
+  the result cap.
 - macOS package: `scripts/package-macos.sh` passed and `verify-package.py` reported 19 checks plus
   the archive; `0.1.159 (312)` and `Resources/completions` are present.
 - Windows bench at `aaa7dbb`: `cargo test -p nexus-ergonomics` passed 45 tests (the Unix-only

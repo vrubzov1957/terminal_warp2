@@ -20551,7 +20551,26 @@ impl PaneView {
         // the prompt is noise, so the panel collapses to a zero-height key catcher until there is
         // something to show. It must stay mounted: `Esc`, arrows and `Enter` are bound here.
         let minimal = picker_is_composer_inverted(overlay.picker.kind);
-        let empty_minimal = minimal && overlay.picker.ranked.is_empty();
+        // A workspace search keeps one muted line instead of collapsing: the query is typed in
+        // the composer, so a vanishing panel reads as "the search died" (reported on Windows
+        // while the debounced batch was still running).
+        // An untouched Cmd+T must show no panel at all; the placeholder only explains the absence
+        // of rows once the user has actually typed a query.
+        let workspace_search_query_empty = self.composer.read(cx).value().trim().is_empty();
+        let workspace_search_placeholder = if overlay.picker.kind == OverlayKind::WorkspaceSearch
+            && overlay.picker.ranked.is_empty()
+            && !workspace_search_query_empty
+        {
+            Some(if overlay.picker.loading {
+                "Searching\u{2026}"
+            } else {
+                "No matching files"
+            })
+        } else {
+            None
+        };
+        let empty_minimal =
+            minimal && overlay.picker.ranked.is_empty() && workspace_search_placeholder.is_none();
         // Tab completion shares the compact single-line geometry of the composer-attached
         // selectors (Cmd+T quick open, command history): one row per candidate, no header,
         // footer or two-sided badges. It keeps its own filter input because the completion
@@ -20598,7 +20617,11 @@ impl PaneView {
             rows.reverse();
         }
         let viewport_height = if rows.is_empty() {
-            0.0
+            if workspace_search_placeholder.is_some() {
+                row_height
+            } else {
+                0.0
+            }
         } else {
             row_height * rows.len() as f32
         };
@@ -20791,6 +20814,20 @@ impl PaneView {
                     .h(px(viewport_height))
                     .id("overlay-scroll")
                     .overflow_hidden()
+                    .when_some(workspace_search_placeholder, |this, placeholder| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(px(row_height))
+                                .flex_shrink_0()
+                                .px_2()
+                                .text_size(px(row_text_size))
+                                .text_color(Palette::muted())
+                                .font_family(font_family.clone())
+                                .child(placeholder),
+                        )
+                    })
                     .children(rows.into_iter().map(|(index, row)| {
                         let id = row.item.id.clone();
                         let is_selected = selected.as_ref() == Some(&id);
@@ -34399,7 +34436,15 @@ mod tests {
         let third = super::git_watch_signature(directory.path()).expect("signature");
         assert_ne!(second, third);
         std::fs::remove_dir_all(&git).expect("remove git");
-        assert_eq!(super::git_watch_signature(directory.path()), None);
+        // The lookup walks up to the nearest repository, and a developer home may itself be one
+        // (the Windows bench home is). The removed temp repo must stop contributing either way.
+        let removed = super::git_watch_signature(directory.path());
+        assert!(
+            removed.as_deref().is_none_or(
+                |signature| !signature.starts_with(&directory.path().display().to_string())
+            ),
+            "the removed .git must not contribute a signature: {removed:?}"
+        );
     }
 
     #[test]

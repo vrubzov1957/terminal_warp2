@@ -146,6 +146,9 @@ shows the next words that shell would accept, and commands that cannot run are v
 | 2026-12-10 | macOS visual: Cmd+T Quick Open, type `crates`, then `/ne` (`tmp/visual-161-qo`, `-qo2`) | passed | rows answer the keystroke from the local pool; the batch replaces them |
 | 2026-12-10 | Windows `nexus-ergonomics` | passed | 45 tests (the unix-only scan test is skipped) |
 | 2026-12-10 | Windows visual (`tmp/win161-*`) | passed | `sleep` green via the PowerShell alias catalog; `Get-ChildItem -` lists native parameters; `docker compose ` nested; `cd `/`touch ` directories with `\\`, accent + semibold; unknown red |
+| 2026-12-10 | macOS visual: Cmd+T, `crates/ne` and `zzqqnope` (`tmp/visual-161-qo3`, `-qo4`) | passed | `/` narrows paths; an empty list shows `No matching files`, an untouched Cmd+T shows no panel |
+| 2026-12-10 | Windows `nexus-ui` | 278/279, one environment-dependent test | `iteration_159_git_watch_signature_tracks_head_and_ref` found the bench home's own `.git` after the temp repo was removed; the test now asserts the removed repo stops contributing instead of assuming no ancestor repo |
+| 2026-12-10 | `nexus-workspace-search` `path_matching_normalizes_separators_in_query_and_path` | passed | `crates/ne` and `crates\\ne` both score a `crates\\nexus-app\\src\\main.rs` path |
 
 ## 9. Step log
 

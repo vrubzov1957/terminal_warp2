@@ -36,7 +36,9 @@
   are now pre-filtered locally from the previous result pool (case-insensitive substring and
   subsequence), the debounced search replaces that preview with authoritative results, and only a
   confirmed empty batch shows "no results". Same principle as zsh completion: a cached pool filters
-  instantly, the expensive lookup runs behind it.
+  instantly, the expensive lookup runs behind it. The selector also stops vanishing while it
+  searches: an empty list shows `Searching…`, then `No matching files`, instead of collapsing to a
+  zero-height card. On Windows, `/` in a query now narrows `\`-separated paths.
 - **Directories read as directories.** Completion rows for directories carry the platform
   separator and an accent, semibold style, and Tab sorts by class then name instead of grouping
   every file ahead of every directory.
