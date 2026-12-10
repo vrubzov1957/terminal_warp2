@@ -7,8 +7,9 @@
 
 **PARTIAL**
 
-Both code layers are fixed and pinned by tests; the installed rebuild and the real `brew upgrade`
-smoke test remain.
+Both code layers are fixed, pinned by tests and shipped in installed build **324**; only the real
+`brew upgrade` smoke test remains. The manual follow-up also traced the reported row loss and the
+unreliable Ctrl+C to the diagnostic probes, not the product (see the follow-up section).
 
 The first defect — a missing render-state acknowledgement in the Ghostty wrapper — explained the
 original one-row freeze and is fixed. The packaged build test then showed a **second layer**: on a
@@ -17,9 +18,9 @@ discards per-row damage), and `update_extent` ignored damage whenever `scrolled_
 extent stopped at the rows that fit before the first scroll. That layer is now fixed too:
 `update_extent` extends the extent to the post-write bottom row on a scroll, and `write_tracked`
 now actually reports a scroll (it previously returned the trim delta, which is 0 on a scroll below
-the scrollback cap). Two session tests and one wrapper test pin the behaviour. The installed app
-still contains only the first fix, so the rebuilt-package probe and the real brew run are the
-remaining verification. Details: working document §4.7 and §8.1.
+the scrollback cap). Two session tests and one wrapper test pin the behaviour. Build **324** (packaged after
+`b8af7da`) contains both layers; the corrected probes keep all six rows live and at completion.
+Details: working document §4.7, §4.10 and §8.1.
 
 ## What was done
 
@@ -48,7 +49,7 @@ remaining verification. Details: working document §4.7 and §8.1.
 5. **No temporary instrumentation shipped** — **done**. The diagnostic logging used during the
    investigation (`ghostty advance`, `ghostty live block frame`, pane live-output log) was removed
    before the fix was applied; the diff contains only the fix, tests and docs.
-6. **Second layer: bottom-anchored scrolling frame** — **code done, installed check pending**.
+6. **Second layer: bottom-anchored scrolling frame** — **done and installed**.
    `update_extent` now extends `max` to the post-write bottom row when `scrolled_rows > 0`, keeping
    `min` and the completion clamp unchanged. `write_tracked` counts a scroll as
    `(history_after - history_before) + tracked_delta`, so the rule fires; the tracked-row delta alone
@@ -152,15 +153,19 @@ scripts/package-macos.sh
 
 ## Not done and limitations
 
-- **Installed verification is pending.** The second layer is fixed in code and covered by tests,
-  but the packaged app still contains build 318 (first layer only). Rebuild/install, rerun the
-  corrected probe (`sync` with free rows and `tall` at the bottom) and one real
-  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` to close it.
+- **Real-world smoke test is pending.** Build **324** contains both layers and the corrected probes
+  keep every row live and at completion, but one real
+  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` on the installed app is still the last check.
 - **The probe screenshots are not evidence of missing live rows.** The old probe printed its summary
-  inside the block (the completion clamp then cut the rows below it) and entered raw mode before
-  printing the fillers (`OPOST` off made the `tall` staircase). The corrected probe prints the
-  prologue in cooked mode, restores the exact tty state in an `ensure`, and puts the summary below
-  the block; it must be re-run on the next build.
+  inside the block (the completion clamp then cut the rows below it) and left the block with
+  `CSI B`, which clamps at the bottom margin and overwrote the last bar. The corrected probe prints
+  the prologue in cooked mode, restores the exact tty state in an `ensure`, and leaves the block
+  with line feeds. Re-run on build 324: all six rows live and at completion (`full 12` and
+  `sync 8`).
+- **Ctrl+C was probe-specific.** Ruby 2.6's `IO#raw!` takes no arguments and always clears `ISIG`,
+  so `raw!(intr: true)` was ignored and the probe consumed the interrupt byte as input. With
+  `stty raw -echo isig` the same key path interrupts the probe; a cooked `sleep 30` is interrupted
+  by the app too.
 - `terminal_wakeup_synchronized=0` while DEC 2026 markers are emitted remains unexplained as a
   *metric*; it is not needed for the fix and did not reproduce as a cursor or frame defect.
 
@@ -182,18 +187,44 @@ scripts/package-macos.sh
   means "this row continues on the next", matching `StyledLine.wrapped`; `Terminal.linefeed` does not
   return the column unless LNM is set; any terminal/screen dirty flag (including a scroll) forces a
   full render-state rebuild and `dirty = FULL`; `ghostty_render_state_clean` clears both layers.
-- `tmp/nexus-render-probe.rb` was corrected: prologue and fillers print in cooked mode before
-  `raw!`, the exact tty state is captured with `stty -g` and restored in an `ensure`, the summary
-  prints below the block, and `cpr_live` is included.
+- `tmp/nexus-render-probe.rb` was corrected: prologue and fillers print in cooked mode before raw
+  mode, the exact tty state is captured with `stty -g` and restored in an `ensure`, raw mode keeps
+  `ISIG` (`stty raw -echo isig`), the summary prints below the block, and `cpr_live` is included.
+
+## Follow-up: completion shape and Ctrl+C (2026-12-10)
+
+Build **324** was packaged after `b8af7da` and installed. The corrected probes show all six rows
+both live and in the completed block, so the remaining reports of "swallowed rows" were the old
+probes:
+
+- `CSI 6 B` (cursor down) clamps at the bottom margin and never scrolls (Ghostty
+  `Terminal.zig:2561`); from the first bar it lands on the last one, and the summary overwrote
+  row6. Line feeds scroll instead (`Terminal.zig:2530`).
+- The progress script printed `DONE` on the row after the first bar, i.e. inside the block. The
+  completion clamp ends the block at `prompt_absolute_line - 1`, so the rows below the summary are
+  outside the block by design.
+- Ctrl+C: Ruby 2.6's `IO#raw!` accepts no arguments and always clears `ISIG`; `raw!(intr: true)` is
+  silently ignored (`stty -a` shows `-isig`). The probe consumed the interrupt byte as input.
+  `stty raw -echo isig` fixes it, and the app interrupts both the probe and a cooked `sleep 30`.
+
+Verification (visual harness, debug build with the same product code):
+
+| Run | Live | Completed |
+|---|---|---|
+| `nexus-progress-test.rb full 12` | six rows | six rows + `DONE full after 12.0s`, exit 0 |
+| `nexus-render-probe.rb sync 8` | six rows | six rows + `probe-done …` |
+| `sleep 30` + Ctrl+C | — | `3.48 s · interrupted` |
+| `nexus-render-probe.rb sync 30` + Ctrl+C | — | interrupted, six rows preserved |
+
+New regression: `completed_frame_keeps_every_row_when_the_summary_is_below_the_block`. The
+temporary trace used for the experiments was removed before the gate; `scripts/check.sh` passed
+with `CHECK_EXIT=0`.
 
 ## Notes for the next iteration
 
-- Implement the `update_extent` bottom-row rule from working document §5.3, add the session test
-  for a scrolling six-row frame, run `scripts/check.sh`, rebuild once and repeat the corrected probe
-  on the installed app (`sync` with free rows and `tall` at the bottom must both show six rows
-  during the live hold). Then install the packaged build and run
-  `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once, capturing the pane performance sample, to close the
-  real-world verification.
+- Run `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade` once on build 324, capturing the pane performance
+  sample, to close the real-world verification. The corrected probes already pass on the same
+  product code (`full 12`, `sync 8`: six rows live and at completion).
 - If a genuine FULL report (resize, reflow, `clear`) is ever observed mid-block in the field, the
   cursor-bounded extent is still correct for it; only consider a defensive "unknown damage"
   fallback if a real reproducer appears — do not add it speculatively.

@@ -1,7 +1,7 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: in progress (both code layers shipped; installed rebuild + real brew pending)
-> Started: 2026-12-10 · Last updated: 2026-12-10 19:05
+> Document status: in progress (both code layers shipped and installed in build 324; manual probe + real brew pending)
+> Started: 2026-12-10 · Last updated: 2026-12-10 20:40
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. The wrapper fix is shipped; the second-layer extent rule is still open.
 
@@ -436,6 +436,52 @@ Probe changes already made (diagnostic only, no product code):
 4. The defect reproduces in a deterministic synthetic run; no display/vsync dependency.
 5. Screen recording is no longer needed for diagnosis; keep one for the before/after record.
 
+### 4.10 Completion-shape experiments (manual test follow-up)
+
+The installed build **324** (packaged after `b8af7da`) shows six live rows for both scripts. The
+rows missing at completion are a **probe artifact**, not a product defect:
+
+- `nexus-render-probe.rb` left the block with `CSI 6 B`. Ghostty's `cursorDown`
+  (`Terminal.zig:2561`) clamps at the bottom margin and **never scrolls**, so from the first row it
+  lands on the last bar and the summary overwrites row6. `linefeed` (`Terminal.zig:2530`) is the
+  operation that scrolls.
+- `nexus-progress-test.rb` printed `DONE` on the row after the first bar, i.e. *inside* the block.
+  `frame_for_completed_block` ends the block at `prompt_absolute_line - 1`
+  (`ghostty_surface.rs:552-559`); rows below the prompt are not block output, so the block ended at
+  `DONE`.
+- Ctrl+C: Ruby 2.6's `IO#raw!` takes **no arguments** and always clears `ISIG`; `raw!(intr: true)`
+  is silently ignored (verified with `stty -a`: `-isig`). The probe therefore turned the Ctrl+C
+  byte into program input and never saw `SIGINT`. `stty raw -echo isig` keeps `ISIG` on; with it the
+  harness Ctrl+C interrupts the probe (`interrupted`, `Interrupt` backtrace, rows preserved). A
+  cooked-mode control (`sleep 30`) was interrupted through the same key path, so the product's
+  interrupt path is correct.
+
+Controlled session experiments (all in `ghostty_surface.rs`):
+
+| Shape | Completed frame | Verdict |
+|---|---|---|
+| Probe as written (`CSI 6 B` + summary) | rows 1-5 + summary | row6 overwritten by the summary; probe artifact |
+| Progress script as written (`\nDONE` on row2) | row1 + `DONE` | the prompt clamp ends the block at the summary; rows below are outside the block by design |
+| Corrected shape (six line feeds, then summary) | all six rows + summary | **product correct**; new regression test |
+
+Verified with the corrected probes on the debug build (`target/debug/nexus-terminal`: the same
+product code as build 324, plus the temporary trace):
+
+| Run | Live frame | Completed block |
+|---|---|---|
+| `nexus-progress-test.rb full 12` | six rows | six rows + `DONE full after 12.0s`, exit 0 |
+| `nexus-render-probe.rb sync 8` | six rows | six rows + `probe-done …` |
+
+The old shapes still reproduce the artifact: `CSI 6 B` lands on the last bar, and `\nDONE` from the
+first row overwrites row2. Both match Ghostty's `cursorDown`/`linefeed` semantics; they are not
+Nexus block-clamp defects.
+
+New regression: `completed_frame_keeps_every_row_when_the_summary_is_below_the_block`.
+
+Probe fixes (local `tmp/`, not committed): both scripts leave the block with line feeds instead of
+`CSI B`, so the summary is printed below the last bar; the render probe enters raw mode with
+`stty raw -echo isig` so Ctrl+C still delivers `SIGINT`.
+
 ## 5. Work plan
 
 - [x] Map the pipeline and the wakeup/render gates in code.
@@ -530,6 +576,12 @@ Probe changes already made (diagnostic only, no product code):
 | 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-vt-ghostty --features libghostty-vt` | passed | adds `scrolling_write_reports_full_damage`; 5 unit + 2 conformance + 3 dirty tests |
 | 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | 92 tests, including the new scrolling-frame and scrollback-cap regressions |
 | 2026-12-10 | `scripts/check.sh` | passed | `CHECK_EXIT=0` after the second-layer changes; 82 `test result: ok` lines |
+| 2026-12-10 | `NEXUS_LIBGHOSTTY_VT=1 scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | 93 tests, including the corrected-completion regression |
+| 2026-12-10 | `python3 scripts/visual_test.py ... --command ".../nexus-progress-test.rb full 12"` | passed | live `tmp/verify-full/initial.png` and completed `tmp/verify-full/done.png`: six rows + `DONE`, exit 0 |
+| 2026-12-10 | `python3 scripts/visual_test.py ... --command ".../nexus-render-probe.rb sync 8"` | passed | live `tmp/verify-sync/initial.png` and completed `tmp/verify-sync/done.png`: six rows + `probe-done` |
+| 2026-12-10 | `python3 scripts/visual_test.py ... --command "sleep 30" --input key:ctrl-c` | passed | block shows `3.48 s · interrupted`; the app's interrupt path works in cooked mode |
+| 2026-12-10 | `python3 scripts/visual_test.py ... --command ".../nexus-render-probe.rb sync 30" --input key:ctrl-c` | passed | after `stty raw -echo isig` the probe is interrupted (`Interrupt` backtrace, six rows preserved) |
+| 2026-12-10 | `scripts/check.sh` (after removing the trace) | passed | `CHECK_EXIT=0`; 82 `test result: ok` lines |
 
 ## 9. Step log
 
@@ -550,8 +602,18 @@ Probe changes already made (diagnostic only, no product code):
   Added `running_frame_covers_every_row_of_a_scrolling_in_place_redraw`,
   `writing_past_the_scrollback_cap_advances_the_trim_base` and
   `scrolling_write_reports_full_damage`; the crate suites and `scripts/check.sh` pass.
-- Next: rebuild/install the packaged app, rerun the corrected probe (`sync` with free rows and `tall`
-  at the bottom) and one real `HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade`.
+- 2026-12-10 — Manual test on installed build **324** (packaged after `b8af7da`): six live rows
+  confirmed. The rows missing at completion were reproduced in session experiments and traced to
+  the probes, not the product: `CSI B` clamps at the bottom (Ghostty `cursorDown`), and the
+  progress script printed `DONE` inside the block, so the prompt clamp ended the block there.
+  Added `completed_frame_keeps_every_row_when_the_summary_is_below_the_block`.
+- 2026-12-10 — Fixed both probes to leave the block with line feeds, then found the Ctrl+C
+  failure: Ruby 2.6's `IO#raw!` ignores `intr:` and always clears `ISIG`, so the probe consumed the
+  Ctrl+C byte instead of receiving `SIGINT`. `stty raw -echo isig` fixes it; the same key path
+  interrupts a cooked `sleep 30`, proving the product side is correct. Verified the corrected
+  probes in the visual harness: `full 12` and `sync 8` keep all six rows live and at completion.
+- Next: rerun the corrected probes in a fresh tab and one real `HOMEBREW_NO_AUTO_UPDATE=1 brew
+  upgrade`.
 
 ### 9.1 References
 

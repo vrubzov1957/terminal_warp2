@@ -1306,6 +1306,42 @@ mod tests {
     }
 
     #[test]
+    fn completed_frame_keeps_every_row_when_the_summary_is_below_the_block() {
+        let surface = surface();
+        surface
+            .advance(b"filler 1\r\nfiller 2\r\nfiller 3\r\nfiller 4\r\nfiller 5\r\nfiller 6\r\n");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"$ brew\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        let _ = surface.frame_for_active_block(5_000);
+        surface.advance(
+            b"\x1b[?2026h\rprogress 1\n\rprogress 2\n\rprogress 3\n\rprogress 4\n\rprogress 5\n\rprogress 6\x1b[5F\x1b[?2026l",
+        );
+        // Leave the block by line feeds, not `CSI B`: Ghostty's cursor-down clamps at the bottom
+        // margin and never scrolls, so `CSI 6 B` from the first row lands on the last row and the
+        // summary overwrites it. Six line feeds scroll the block up and leave a fresh row.
+        surface.advance(b"\x1b[0G\n\n\n\n\n\n\rprobe-done mode=sync\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines = plain_lines(&frame);
+        for row in [
+            "progress 1",
+            "progress 2",
+            "progress 3",
+            "progress 4",
+            "progress 5",
+            "progress 6",
+            "probe-done",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(row)),
+                "missing `{row}` in the completed block: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn running_frame_keeps_the_live_tail_and_reports_dropped_prefix() {
         let surface = surface();
         let block = BlockId::new();
