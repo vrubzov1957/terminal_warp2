@@ -5,18 +5,19 @@
 
 ## Status
 
-**SUCCESS**
+**PARTIAL**
 
-Homebrew's download block (six progress rows redrawn in place with synchronized output and a cursor
-parked on the first row) now renders and advances while the command runs on the Ghostty engine. The
-defect was a missing render-state acknowledgement in the engine wrapper, not the renderer or the
-wakeup pipeline: the wrapper read Ghostty's dirty report but never cleared it, so every later write
-looked like a global redraw and the live block extent collapsed to the cursor row. The fix is one
-FFI binding plus one call, pinned by two wrapper tests and one session test. `scripts/check.sh` is
-green.
+The first defect — a missing render-state acknowledgement in the Ghostty wrapper — is fixed and
+pinned by tests, and it explains the original one-row freeze. The packaged build test then showed a
+**second layer**: the installed app renders four of six rows (record `output_lines=4`) and brew's
+frames still do not stay live. The wakeup/paint pipeline is current (paint revision equals the model
+revision), and the block extent is where the remaining four-row limit appears. The investigation is
+recorded in the working document (§4.6, §5.1) with a six-dialect probe script for the installed
+build. No further code change was made: the working tree was cleaned and the next build is
+expensive, so the probe data comes first.
 
-A single-line `\r` meter never showed the bug, and Alacritty never did — which is why earlier
-synthetic checks passed.
+The wrapper fix itself is correct and stays: a single-line `\r` meter never showed the bug,
+Alacritty never did, and the debug harness now renders all six rows.
 
 ## What was done
 
@@ -82,6 +83,8 @@ synthetic checks passed.
 | `python3 scripts/visual_test.py --out tmp/visual-162-fixed --binary target/debug/nexus-terminal --command ".../nexus-progress-test.rb full 12"` | passed | six rows, `t=7.1s`, all counters advancing; screenshot `tmp/visual-162-fixed/shot.png` |
 | `scripts/check.sh` | passed | `CHECK_EXIT=0` (static validators, `cargo fmt --check`, check, clippy `-D warnings`, full test suite) |
 | `scripts/package-macos.sh` | passed | build **318**; `verify-package.py` 19 checks + `dist/Nexus-Terminal-macos-unsigned.zip`; installed to `/Applications/Nexus Terminal.app` |
+| Installed build 318 with `nexus-progress-test.rb full 45` | failed | four of six rows; block record `output_lines=4`; pane paint revision current; see working document §4.6 |
+| `ruby tmp/nexus-render-probe.rb <mode> 6` (six dialects) | not run | prepared and validated in a local PTY; awaiting runs in the installed app |
 
 **Pre-existing errors:** none found. One `scripts/check.sh` attempt failed with
 `No space left on device` while writing an rmeta file; after freeing build artifacts the same gate
@@ -126,7 +129,27 @@ scripts/package-macos.sh
 
 ## Not done and limitations
 
-None.
+- **Second layer is open.** On the installed build the block still exposes only four of six rows
+  (`output_lines=4`). The evidence points at the live extent when the block sits on the last PTY
+  rows / frames are not delivered atomically (`terminal_wakeup_synchronized=0` while the script
+  emits DEC 2026). Hypotheses H9-H13 and the discriminating probe are in the working document.
+- The six probe runs on the installed app, the `nexus.log` samples, and the eventual second fix
+  are follow-ups; packaging a second build was intentionally deferred.
+
+## Follow-up: second layer (2026-12-10)
+
+- Installed build **318** (GUI started 08:55, hash equals `dist`) with
+  `tmp/nexus-progress-test.rb full 45`: two blocks, both `output_lines=4`; `pty=128x31`;
+  `interaction_mode=InlinePassthrough`; `terminal_wakeup_output=64`,
+  `terminal_wakeup_synchronized=0`; `requested = paint = model_after = 226`; `scroll_events=12`
+  in the following sample.
+- The block sits on the bottom rows of a 31-row PTY, so a frame's final LF can scroll; on a scroll
+  the extent intentionally ignores damage and takes only the cursor. That is the leading hypothesis
+  (H9), followed by non-atomic DEC 2026 delivery (H10) and history rows missing from `dirty_rows`
+  (H11).
+- `tmp/nexus-render-probe.rb` (validated in a local PTY) runs `single`, `cpl`, `sync`, `cuu`,
+  `slow`, `tall`, labels rows 1-6, prints DSR cursor samples and leaves the frozen block for a
+  screenshot.
 
 ## Notes for the next iteration
 

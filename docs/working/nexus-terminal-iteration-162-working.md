@@ -1,6 +1,7 @@
 # Working document: iteration 162 — live progress bars freeze (brew)
 
-> Document status: implemented and verified · Started 2026-12-10 · Updated 2026-12-10.
+> Document status: first fix landed; second layer under investigation · Started 2026-12-10 ·
+> Updated 2026-12-10.
 > Branch: `main` at `8508faf`. The fix, two regression tests, this document and the iteration
 > report are the deliverables.
 > This is the iteration's memory. After context compaction, re-read it in full and compare it
@@ -146,6 +147,40 @@ multi-line `\r` meters, spinners with a status block. A single-line `\r` meter (
 only row) still looked fine, which is why it was not caught earlier. Alacritty is unaffected: it uses
 `TermDamage` taken per advance, with no sticky render-state flags.
 
+### 4.6 Second layer: the installed build renders 4 of 6 rows
+
+The packaged build **318** (GUI started 08:55 local, binary hash equals `dist`) was tested with
+`tmp/nexus-progress-test.rb full 45` and still showed **four** rows instead of six. The app log from
+that run (`~/Library/Application Support/dev.nexus.NexusTerminal/logs/nexus.log`, 05:55Z) gives the
+facts:
+
+| Fact | Value |
+|---|---|
+| Blocks | `fc90bbf2` (60-byte command, running 7.2 s then interrupted), `8303b0d3` (1.6 s) |
+| Block record at interrupt | `output_lines=4`, `effective_output_lines=4` on both |
+| Interaction mode during the run | `InlinePassthrough` (both) |
+| PTY | `pty_cols=128`, `pty_rows=31` |
+| Wakeups (5 s sample during the run) | `terminal_wakeup_output=64`, `terminal_wakeup_synchronized=0` |
+| Paint currency | `terminal_requested_revision = terminal_paint_revision = terminal_model_revision_after_snapshot = 226` |
+| Damage / repaints | `output_damage_rows=524`, `snapshot_repaints=8`, `snapshot_output_only_updates=63` |
+| Scroll | first sample `scroll_events=0`; the next 5 s sample `scroll_events=12`, `scroll_rows=19` |
+
+So the wakeup/paint pipeline is current; a fixed **four-row extent** reaches the block, and the
+record keeps four lines after completion. The debug harness never reproduced this because its
+blocks had free rows below them (composer footer), while the real pane is 31 rows and the block sits
+at the bottom.
+
+Two details are suspicious on their own:
+
+- `terminal_wakeup_synchronized=0` although the script emits `\e[?2026h`/`\e[?2026l` every 50 ms.
+  Either the framer is not recognizing the markers in this run (split/consumed), or the metric does
+  not count what it appears to count. A frame delivered as several `Output` advances allows samples
+  between the rewritten rows and the final cursor-up.
+- `InlinePassthrough` is *normal* for any running command
+  (`nexus-terminal/src/projection.rs::command_started` sets it), so it is not a clue by itself.
+  The probe still records it per mode to make sure nothing unusual happens with the control
+  (`single`).
+
 ## 5. Pipeline map (context)
 
 ```
@@ -165,6 +200,43 @@ PTY reader → synchronized-output framer (150 ms watchdog) → terminal model (
 | **Ghostty extent** | `ghostty_surface.rs:625-660, 761-825` | **defect: FULL damage clamps extent to the cursor row** |
 | **Dirty consumption** | `nexus-vt-ghostty/src/lib.rs:1368-1396` | **defect: no `ghostty_render_state_clean` → sticky FULL** |
 | Alacritty | `terminal_surface.rs:995-1030` | unaffected (damage taken and reset per advance) |
+
+## 5.1 Second-layer hypotheses
+
+| # | Hypothesis | Signature the probe can produce |
+|---|---|---|
+| H9 | The block's last row is the bottom PTY row, so a frame's final `\n` scrolls the screen; on a scroll `update_extent` deliberately ignores damage rows and takes only the cursor, so `max_absolute_line` stops at the cursor and the rows below never enter the extent | `tall`/brew modes lose rows, `single` and a block with free rows below keep all; `scroll_events` > 0 during the run |
+| H10 | DEC 2026 is not recognized (`synchronized=0`), so a frame arrives as several advances and samples land mid-frame; partial frames keep re-clamping the extent | `sync` worse than `cpl`; DSR cursor row changes between samples within a frame |
+| H11 | Rows that scroll into history are filtered out of `dirty_rows()` (`viewport_y >= 0`), so after a scroll the extent loses the top rows even though the completion snapshot could still read them | missing rows are the **top** ones; `scrollback > 0`; DSR is correct |
+| H12 | `CSI N F` (CPL) vs `CSI N A` (CUU) land differently in libghostty-vt, moving the parked cursor one row off and changing which rows are rewritten | `cuu` keeps six rows while `cpl` loses rows (or vice versa) |
+| H13 | `output_lines=4` is the capture/preview record, not the live frame; the UI may be right and only the frozen record is truncated | visible rows during the run differ from the frozen block; labels show different counts |
+
+## 5.2 Probe script
+
+`tmp/nexus-render-probe.rb` (validated in a local PTY: raw mode, DSR replies, frame loop and the
+final summary all work) runs the same six-row block in six dialects and prints machine-readable
+state:
+
+```sh
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb single 6   # control: one row
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb cpl    6   # rows + CR/LF + CSI 5 F, no DEC 2026
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb sync   6   # brew-exact (DEC 2026)
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb cuu    6   # rows + CSI 5 A instead of F
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb slow   6   # brew-exact at 5 Hz
+ruby ~/Dev/terminal_warp2/tmp/nexus-render-probe.rb tall   6   # 28 filler lines, then brew-exact
+```
+
+Each run ends with a line such as
+
+```
+probe-done mode=sync frames=112 pty=128x31 cpr_before=25;1 cpr_after_first=25;1 cpr_after=25;1
+```
+
+and leaves the six labelled rows (`row1`..`row6`) frozen in the completed block. The labels show
+**which** rows are lost; `cpr_*` shows whether the engine's cursor is where the frame expects it.
+
+After each run, the block lifecycle line and the pane sample in `nexus.log` add
+`output_lines=`, `terminal_wakeup_synchronized=`, `scroll_events=`, and the interaction mode.
 
 ## 6. Hypotheses: what was ruled out
 
@@ -227,6 +299,8 @@ Risks / must not break:
 - [x] Package with `scripts/package-macos.sh` (build 318, 19 verifier checks) and install to
   `/Applications/Nexus Terminal.app`.
 - [ ] Real `brew upgrade` smoke test on the installed build — follow-up.
+- [ ] Second layer: collect probe runs on the installed build, choose H9-H13, fix, re-run the gate.
+  Do not rebuild until the probe data is in (target was cleaned; the build is expensive).
 
 ## 9. Open questions (answered)
 
