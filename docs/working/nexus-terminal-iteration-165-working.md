@@ -1,7 +1,7 @@
 # Working document: iteration 165 — Rex-parity polish across chrome, terminal capture, remote hosts and settings
 
 > Document status: in progress
-> Started: 2026-12-11 · Last updated: 2026-12-11 21:05
+> Started: 2026-12-11 · Last updated: 2026-12-11 21:30
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
 
@@ -21,7 +21,7 @@ screenshots live in `tmp/`: `head_run_color.png`, `nex_line_cut.png` + `rex_line
 | 4 | Classic capture in Line scroll mode must hide the partial bottom row (Rex behaviour) | In `ScrollMode::Line` the capture scene is clipped to whole rows; Smooth keeps pixel rows | 165-D | done (code; visual pending) | capture paint clips to the surface bounds and floors the bottom to whole rows in `ScrollMode::Line` (`clip_to_whole_rows`) |
 | 5 | Windows sometimes shows the raw command as the first output row | A completed ConPTY block never begins with the echoed command; first 1–2 real rows are not lost | 165-E | done (code; Windows check pending) | `freeze_surface_output` drops exactly one leading echoed command row on ConPTY surfaces; `terminal.boundary_clamps_to_submit_floor()` getter added |
 | 6 | Remote host add/connect is unusable: the address field does not focus; Rex uses a separate internal dialog | `Add Remote Host…` keeps the session switcher visible, highlights that row, and opens a focused endpoint field beside the switcher (Rex layout, not a centred modal); typing works, Enter adds/connects, Esc returns to the switcher | 165-F | done (code + visual; Enter-add verified) | `render_remote_add_dialog` is now an anchored popover beside the switcher (`remote-add-popover`), row gets the accent fill, label field removed (label derived from the endpoint), endpoint focused via `window.defer`; evidence `tmp/visual-165-v` (popover), `tmp/visual-165-y` (Esc keeps switcher), `tmp/visual-165-z` (typed), `tmp/visual-165-ao` (`accept remote add`, host added) |
-| 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Can't reach {label}` / `The server is unreachable. Check the connection and try again.`; daemon-missing alert: `Nexus daemon is not installed on {label}` / `The server is reachable. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
+| 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Server unavailable` / `Check the connection to the server and try again.` (host-agnostic: the same alert serves daemon-backed sessions and plain SSH tabs); daemon-missing alert: `Nexus daemon is not installed` / `The server is reachable, but the daemon is not running. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
 | 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `95.182.114.99`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code; live check pending) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane |
 | 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | partial (footer and spacing added; exact Rex parity not claimed) | palette footer hints, 420 px max height, magnifier in the placeholder; still the gpui-component row metrics |
 | 10 | Cmd+T quick open finds nothing; it must filter first-level entries of the current directory and insert the chosen name on Enter | Typing filters the current directory's entries; Enter inserts the selected name into the prompt without executing | 165-J | done (code + visual) | `open_quick_open` routes to `open_files`. Visual: `tmp/visual-165-g`/`-i`/`-k` — unfiltered list is the cwd's first-level entries, typing `Cargo.toml` narrows it, Enter inserts `Cargo.toml` into the prompt. Deeper paths may also match after typing (recursive scan ranks them after the top-level hits); this is the pre-existing `OpenFiles` behaviour, not a new regression. |
@@ -186,3 +186,15 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     `tmp/visual-165-unreach/app-captures/app-0023.png` (unreachable). Clicking the pill copied the
     full `nexus server install ssh://root@95.182.114.99` string (verified with `pbpaste`).
   - Daemon reinstalled on `95.182.114.99` (0.1.159, protocol 4) after the check.
+
+- 2026-12-11 21:30 — Alert wording finalised and the Windows branch flow.
+  - Per user feedback, the unreachable title no longer embeds the host label ("Can't reach bad" read
+    as unclear). It is now the host-agnostic `Server unavailable`, which fits both the daemon-backed
+    remote session and a plain classic SSH tab. The daemon-missing alert is `Nexus daemon is not
+    installed` with the short action line and the copyable command pill.
+  - Evidence: `tmp/visual-165-unreach2/app-captures/app-0024.png` (Server unavailable),
+    `tmp/visual-165-daemon12/app-captures/app-0027.png` (daemon missing).
+  - Windows flow: iteration changes were committed to `iteration-165` and pushed to GitHub; the
+    builder at `192.168.3.60` reset, fetched and checked out the same branch. `cargo check -p
+    nexus-app` with `./scripts/cargo-nexus.sh` (which materializes the Windows-only patched
+    `portable-pty`) passes on Windows.
