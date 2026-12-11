@@ -1237,6 +1237,16 @@ def main() -> int:
             "--relaunch this proves the daemon and its PTY survive a window close"
         ),
     )
+    parser.add_argument(
+        "--seed-file",
+        action="append",
+        default=[],
+        metavar="SOURCE=DEST",
+        help=(
+            "copy SOURCE into the isolated HOME at DEST (a path relative to HOME) before launch; "
+            "repeatable. Used to seed init.lua and other config fixtures."
+        ),
+    )
     parser.add_argument("--keep-home", action="store_true", help="keep the isolated HOME tree")
     parser.add_argument(
         "--capture-interval-ms",
@@ -1325,6 +1335,16 @@ def main() -> int:
         seed_ssh_host_folder(home, spec)
     for spec in args.seed_remote_host:
         seed_remote_host(home, spec)
+    for spec in args.seed_file:
+        source, separator, destination = spec.partition("=")
+        if not separator or not source or not destination:
+            raise SystemExit(f"invalid --seed-file {spec!r}; expected SOURCE=DEST")
+        source_path = Path(source).expanduser()
+        if not source_path.is_file():
+            raise SystemExit(f"--seed-file source does not exist: {source_path}")
+        destination_path = home / destination
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source_path, destination_path)
     seeded_project_workspaces = [
         str(seed_project_workspace(home, spec)) for spec in args.seed_project_workspace
     ]

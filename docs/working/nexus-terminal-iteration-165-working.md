@@ -1,7 +1,7 @@
 # Working document: iteration 165 — Rex-parity polish across chrome, terminal capture, remote hosts and settings
 
-> Document status: in progress
-> Started: 2026-12-11 · Last updated: 2026-12-11 22:55
+> Document status: complete
+> Started: 2026-12-11 · Last updated: 2026-12-12 00:45
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
 
@@ -23,10 +23,11 @@ screenshots live in `tmp/`: `head_run_color.png`, `nex_line_cut.png` + `rex_line
 | 6 | Remote host add/connect is unusable: the address field does not focus; Rex uses a separate internal dialog | `Add Remote Host…` keeps the session switcher visible, highlights that row, and opens a focused endpoint field beside the switcher (Rex layout, not a centred modal); typing works, Enter adds/connects, Esc returns to the switcher | 165-F | done (code + visual; Enter-add verified) | `render_remote_add_dialog` is now an anchored popover beside the switcher (`remote-add-popover`), row gets the accent fill, label field removed (label derived from the endpoint), endpoint focused via `window.defer`; evidence `tmp/visual-165-v` (popover), `tmp/visual-165-y` (Esc keeps switcher), `tmp/visual-165-z` (typed), `tmp/visual-165-ao` (`accept remote add`, host added) |
 | 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Server unavailable` / `Check the connection to the server and try again.` (host-agnostic: the same alert serves daemon-backed sessions and plain SSH tabs); daemon-missing alert: `Nexus daemon is not installed` / `The server is reachable, but the daemon is not running. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
 | 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `95.182.114.99`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code + live check) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane; `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@95.182.114.99` (`reused == true`) |
-| 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | partial (remaining: custom palette for exact row/selection parity) | palette footer hints, 360 px max height, magnifier in the placeholder; still the gpui-component row metrics |
+| 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | done (code + unit test + visual) | local palette: 460 pt panel, 40 pt rows, full-width `Palette::accent()` selection, keycaps, `↑↓ navigate   ↩ run` footer, magnifier in the query row; `tmp/visual-165-rows2-full` (full list, 40 pt rows), `tmp/visual-165-rows2-few` (filtered list, same 40 pt rows), `tmp/visual-165-q-split` (filter), `tmp/visual-165-lua13` (Esc) |
 | 10 | Cmd+T quick open finds nothing; it must filter first-level entries of the current directory and insert the chosen name on Enter | Typing filters the current directory's entries; Enter inserts the selected name into the prompt without executing | 165-J | done (code + visual) | `open_quick_open` routes to `open_files`. Visual: `tmp/visual-165-g`/`-i`/`-k` — unfiltered list is the cwd's first-level entries, typing `Cargo.toml` narrows it, Enter inserts `Cargo.toml` into the prompt. Deeper paths may also match after typing (recursive scan ranks them after the top-level hits); this is the pre-existing `OpenFiles` behaviour, not a new regression. |
 | 11 | Remove the Settings button from the main window top-right | No sliders/Settings button in the top bar; `Cmd+,` and the menu still open Settings | 165-K | done (code) | top-bar sliders button removed; static contract rejects `id("open-settings")` and `sliders.svg` |
 | 12 | Narrow-width resizing produces duplicate/garbage text at line starts | Reproduce the narrow resize; the transient overlay/reflow artefact is removed or bounded, without losing the first output rows | 165-L | done (code + regression test; visual) | Ghostty reflow reanchors the running block at the cursor and appends repeated carry-over captures; static contract covers both lines |
+| 13 | Are the palette's commands related to Rex's Lua configs? If yes, implement the relation; if not, say what "commands" meant | `init.lua` may define `nexus.action { name, title, run, … }`; those actions appear in the palette, filter by title/category/description/keywords, run their Lua function on Enter and dispatch the built-in ids they queue with `nexus.invoke`; metadata loads once, `run` executes on demand | 165-M | done (code + tests + visual) | `nexus-config`: `LuaAction`, `nexus.action`, `nexus.invoke`, `run_action` (fresh bounded VM per run); `nexus-ui/keymap.rs`: `CustomAction` + `run_custom_action`; `workspace.rs`: `PaletteEntry::{Builtin,Custom}`; evidence `tmp/visual-165-lua11` (custom row filtered), `tmp/visual-165-lua12` (Enter split + `Documentation opened` toast), `tmp/visual-165-lua13` (Esc) |
 
 States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` ·
 `not done (reason: …)`
@@ -63,9 +64,10 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | H3 | Classic capture clips to `window.content_mask().bounds`, so the last row paints under the composer | read `render_capture` | confirmed: the paint closure passes window content bounds | confirmed |
 | H4 | Windows block starts at the echoed command row because ConPTY keeps the submit floor | read `begin_block`/`reanchor`; reproduce on Windows | confirmed: PowerShell echoes prompt+command, sometimes wrapped over two rows | fixed in `freeze_surface_output`; Windows integration tests pass |
 | H5 | Remote host form loses focus because it is rendered inside the switcher overlay and the click path re-focuses the filter | reproduce in harness | confirmed: the inline form lost focus and the centred modal did not match Rex | replaced with the anchored popover + deferred focus; visual checks pass |
-| H6 | Palette mismatch is mostly width/row height/blue selection | compare `tmp/nex_panel3.png` and `tmp/rex_panel3.png` | partially confirmed: footer/height/magnifier fixed, row metrics remain theme-driven | recorded as partial (165-I) |
+| H6 | Palette mismatch is mostly width/row height/blue selection | compare `tmp/nex_panel3.png` and `tmp/rex_panel3.png` | confirmed: the reference is a 2x capture resized by ~0.713, so Rex rows are ~39–40 pt; the gpui-component rows were 34 pt and its selection is not full-width | replaced by a local palette (165-I): 40 pt rows, full-width accent selection |
 | H7 | Cmd+T opens the workspace-search path mode, which opens review on Enter instead of inserting | read `open_quick_open` | confirmed | confirmed |
 | H8 | Narrow resize garbage is stale prompt/echo rows folded into a running block extent | compare with 162/163 records; reproduce | confirmed: stale rows were folded into the running extent after reflow | fixed by reanchoring the running block at the cursor; regression test passes |
+| H9 | Rex palette commands are separate from its Lua configs | inspect installed Rex (`Rex.sdef`, binary strings), the Rex docs over the SOCKS proxies, and `~/.config/rex/init.lua` | relation confirmed: Rex docs define `rex.action { name, title, run, … }`, and `Rex.sdef` says the `perform` list includes "every titled action that takes no arguments, including those your init.lua defines" | implemented the same relation: Lua actions are palette rows (165-M) |
 
 ## 5. Work plan
 
@@ -77,7 +79,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - [x] 165-F — Rex-style anchored Add Remote Host popover with working focus (visual: layout/focus/Esc)
 - [x] 165-G — remote failure taxonomy and copyable install command (code + live check)
 - [x] 165-H — remote session reuse (code + live check)
-- [~] 165-I — command palette parity (footer/spacing done; exact parity open)
+- [x] 165-I — local command palette with Rex row geometry, selection and footer
+- [x] 165-M — `init.lua` custom actions in the palette (Rex `rex.action` relation)
 - [x] 165-J — quick open filtering/insert (code + visual)
 - [x] 165-K — remove top-bar Settings button
 - [x] 165-L — narrow resize artefact (code; regression test passes)
@@ -91,8 +94,19 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 - Decision: keep each stage small and independently testable; one final commit per stage group.
 - Decision: do not rewrite the terminal core for item 5/12 without a reproduction; record the exact
   shape before touching anchors.
-- Risk: the command palette is a `gpui-component` widget whose selection colour is global `accent`;
-  matching Rex may require a local palette rather than a style override.
+- Decision: the palette is local GPUI (`workspace.rs`), not `gpui-component::Command`; query is an
+  `InputState`, filtering is a pure function, rows are 40 pt with `.flex_shrink_0()` so the full and
+  filtered lists never differ, selection is full-width `accent`, and there is no fade (Rex opens
+  instantly; a frame-driven spring could freeze an idle window mid-fade). This avoids patching the
+  widget's private row metrics and keeps the code small.
+- Decision: Lua actions keep metadata at startup and re-evaluate `init.lua` in a fresh bounded Lua
+  VM on every run (`run_action`). The app never holds a long-lived Lua state, and an edited action
+  takes effect without a restart. `nexus.invoke` queues built-in action ids; the palette dispatches
+  them through `dispatch_named_action` with a 16-invocation cap.
+- Decision: the palette owns the keyboard while open via the workspace root capture (Esc/↑/↓/Enter).
+  Do not put a blanket `on_key_down(stop_propagation)` on the overlay: GPUI inserts text in a second
+  `dispatch_keystroke` phase that is skipped when a key handler stops propagation, so the query
+  would silently swallow every character.
 - Must not break: block first-row anchoring (iteration 162), partial-row clipping in timeline mode
   (iteration 154), remote reattach (`pane_key`), settings window identity by handle id (158),
   independent light/dark theme slots.
@@ -103,8 +117,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 - Question: item 8 — does "другом терминале" mean a second Nexus window, a second tab, or a second
   app process? Cautious option: verify the persisted-`pane_key` reattach path (second app process
   sharing the data dir) and the same-host session reuse path, then record exactly what works.
-- Question: item 9 — "exactly like Rex" includes the footer hints and neutral selection; proceeding
-  with a local palette that matches the reference screenshots.
+- Resolved: item 9 — the reference capture is 2x scaled to 1826 px, so Rex rows are ~39–40 pt; the
+  local palette now uses 40 pt rows and a 460 pt panel. No open question remains.
 
 ## 8. Verification log
 
@@ -117,6 +131,12 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
 | 2026-12-11 22:45 | `./scripts/check.sh` | passed | Final run on `70b6278`; `CHECK_EXIT=0`, log `tmp/check-165-full7.log`. |
 | 2026-12-11 22:55 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; `dist/Nexus-Terminal-macos-unsigned.zip`. |
+| 2026-12-11 23:20 | `./scripts/cargo-nexus.sh test -p nexus-config` | passed | 15 tests, including the new `nexus.action` metadata, invalid/duplicate names, `run_action` + `nexus.invoke`, and first-line error extraction. |
+| 2026-12-11 23:35 | `./scripts/cargo-nexus.sh test -p nexus-ui --lib --features lua-config` | passed | 305 tests, including palette filtering, custom-action matching and `run_custom_action_at` against a temp `init.lua`. |
+| 2026-12-11 23:45 | Visual harness (Lua fixture via `--seed-file`) | passed | `tmp/visual-165-lua11` custom row filtered; `tmp/visual-165-lua12` Enter splits and shows the `Documentation opened` toast; `tmp/visual-165-lua13` Esc closes; `tmp/visual-165-q-split` built-in filter. |
+| 2026-12-11 23:55 | Visual harness row-height check | passed | `tmp/visual-165-rows2-full` and `-few`: search field and selection band both 80 px (40 pt) at 2×; full list and filtered list are identical; palette is fully opaque without animation frames. |
+| 2026-12-12 00:40 | `./scripts/check.sh` | passed | `CHECK_EXIT=0`; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
+| 2026-12-12 00:45 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; `dist/Nexus-Terminal-macos-unsigned.zip`, log `tmp/package-165-lua.log`. |
 
 ## 9. Step log
 
@@ -224,6 +244,39 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     `output_start_line == 0`. This also keeps a real output row that merely ends with the command
     text from being dropped.
   - Rerunning the full Windows `nexus-session` suite and the local gate.
+
+- 2026-12-11 23:50 — Rex palette ↔ Lua configs (165-I replacement + 165-M).
+  - Investigation: Rex's `Rex.sdef` lists `perform` actions including "every titled action that
+    takes no arguments, including those your init.lua defines"; the docs
+    (`https://www.superlogical.com/rex/docs/customize/actions`, read over SOCKS 2081) define
+    `rex.action { name, title, run, description?, category?, keywords?, args? }`. So yes, the
+    palette and the Lua config are related: custom actions are palette rows.
+  - `nexus-config`: `LuaAction` metadata, `nexus.action`, `nexus.invoke`, `run_action`; the action
+    table is stored in the Lua registry (the sandbox freezes the globals table), and errors are
+    split on the first line so a Rust-callback failure no longer hides its cause.
+  - `nexus-ui`: `keymap::CustomAction`/`run_custom_action`, `PaletteEntry::{Builtin,Custom}`,
+    `custom_action_matches`; custom rows are sorted by category then title after the built-ins.
+  - Focus finding: the earlier palette build swallowed text because the overlay's
+    `on_key_down(stop_propagation)` skips GPUI's second `dispatch_keystroke` text phase. Removing
+    that listener restores typing; the palette input was focused all along (`input_focused=true` in
+    the temporary trace).
+  - Row height: the Rex reference is a 2x capture resized to 1826 px (scale ≈0.713), so its rows are
+    ~39–40 pt, not 23.5 pt. Rows are now 40 pt, header 40 pt, panel cap 480 pt.
+  - Uniformity finding (user report): the full list rendered at ~21 pt per row while a filtered list
+    stayed at 40 pt. Cause: Taffy's default `flex_shrink: 1` compressed the fixed-height row items
+    when the list hit `max_h`. Fix: `.flex_shrink_0()` on the row (with a comment marking it as a
+    fixed-height item). `tmp/visual-165-rows2-full` and `-few` now both measure 80 px (40 pt) at 2×.
+  - Fade finding: `palette_opacity` was a `SpringValue` whose `step` advances only when frames are
+    pumped; an idle window froze it mid-fade (the harness capture showed a ~25% opaque palette).
+    Rex opens instantly, so the spring field and its reset/set_target/step calls were removed and
+    `SpringValue::reset` (now unused) was deleted. This also removes a moving part from the palette.
+  - Evidence names: `tmp/visual-165-rows2-full` (full list), `tmp/visual-165-rows2-few` (filter),
+    `tmp/visual-165-lua11`…`-lua13` (Lua action row/run/Esc).
+  - Harness: added `--seed-file SOURCE=DEST` (copies into the isolated HOME) so a Lua fixture can be
+    seeded after the harness wipes `home`; used for all Lua visual runs.
+  - Evidence: `tmp/visual-165-lua11` (filtered custom row), `tmp/visual-165-lua12` (split + toast),
+    `tmp/visual-165-lua13` (Esc), `tmp/visual-165-lua14` (40 pt empty query),
+    `tmp/visual-165-q-split` (built-in filter).
 
 - 2026-12-11 22:35 — Windows suite green; gate follow-ups.
   - The full Windows `nexus-session` suite passes: 5/5 `windows_powershell_integration` tests

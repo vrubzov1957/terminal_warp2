@@ -16,9 +16,7 @@ use crate::{
         shortcut_display, validate_shortcut,
     },
     font_family_available,
-    motion::{
-        SpringValue, close_config, floating_config, focus_config, overlay_config, split_config,
-    },
+    motion::{SpringValue, close_config, floating_config, focus_config, split_config},
     native_window, normalized_font_family_names,
     pane::{GitBadge, TabActivity, migrate_snapshot_output_to_store},
     resolve_runtime_terminal_font_family,
@@ -1733,7 +1731,6 @@ pub struct WorkspaceView {
     command_palette_query: Entity<InputState>,
     command_palette_index: usize,
     command_palette_scroll: ScrollHandle,
-    palette_opacity: SpringValue,
     tab_opacity: HashMap<TabId, SpringValue>,
     /// Per-tab pill widths. The width target changes when the tab count changes, so the spring
     /// makes remaining tabs grow while a removed pill shrinks, instead of snapping to the new
@@ -3030,7 +3027,6 @@ impl WorkspaceView {
             command_palette_query,
             command_palette_index: 0,
             command_palette_scroll: ScrollHandle::new(),
-            palette_opacity: SpringValue::new(0.0, overlay_config()),
             tab_opacity: HashMap::new(),
             tab_widths: HashMap::new(),
             tab_widths_seeded: false,
@@ -9144,9 +9140,6 @@ impl WorkspaceView {
         self.command_palette_open = true;
         self.command_palette_index = 0;
         self.command_palette_scroll.scroll_to_item(0);
-        self.palette_opacity.reset(0.0);
-        self.palette_opacity
-            .set_target(1.0, self.config.appearance.reduced_motion);
         self.notifications_open = false;
         self.tab_menu = None;
         self.command_palette_query
@@ -17065,17 +17058,34 @@ impl WorkspaceView {
             )
     }
 
-    fn filtered_commands(&self, cx: &App) -> Vec<&'static CommandSpec> {
+    fn filtered_commands(&self, cx: &App) -> Vec<PaletteEntry> {
         let query = self
             .command_palette_query
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
-        crate::actions::COMMANDS
+        let mut rows: Vec<PaletteEntry> = crate::actions::COMMANDS
             .iter()
             .filter(|spec| command_palette_matches(spec, &query))
-            .collect()
+            .map(PaletteEntry::Builtin)
+            .collect();
+        // Custom `nexus.action` entries follow the built-ins, grouped by category then title so
+        // the list is stable no matter how `init.lua` orders its definitions.
+        let runtime = crate::keymap::current();
+        let mut custom: Vec<_> = runtime
+            .lua_actions()
+            .iter()
+            .filter(|action| custom_action_matches(action, &query))
+            .cloned()
+            .collect();
+        custom.sort_by(|left, right| {
+            left.category
+                .cmp(&right.category)
+                .then_with(|| left.title.cmp(&right.title))
+        });
+        rows.extend(custom.into_iter().map(PaletteEntry::Custom));
+        rows
     }
 
     fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -17097,14 +17107,53 @@ impl WorkspaceView {
 
     fn run_command_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.filtered_commands(cx);
-        let Some(spec) = rows.get(self.command_palette_index).copied() else {
+        let Some(entry) = rows.get(self.command_palette_index).cloned() else {
             return;
         };
+        self.run_palette_entry(entry, window, cx);
+    }
+
+    /// Run one palette row: a built-in command dispatches immediately; a `nexus.action` runs its
+    /// Lua function and then dispatches the built-in ids it queued with `nexus.invoke`.
+    fn run_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.command_palette_open = false;
         if self.screen == WorkspaceScreen::Terminal {
             self.focus_active(window, cx);
         }
-        window.dispatch_action(spec.action(), cx);
+        match entry {
+            PaletteEntry::Builtin(spec) => window.dispatch_action(spec.action(), cx),
+            PaletteEntry::Custom(action) => match crate::keymap::run_custom_action(&action.name) {
+                Ok(outcome) => {
+                    // A custom action can only queue named app actions, so one pass is enough;
+                    // the cap keeps a runaway script from flooding the UI.
+                    const MAX_INVOCATIONS: usize = 16;
+                    for id in outcome.invocations.iter().take(MAX_INVOCATIONS) {
+                        crate::actions::dispatch_named_action(id, window, cx);
+                    }
+                    if let Some(value) = outcome.value.filter(|value| !value.trim().is_empty()) {
+                        self.push_toast(
+                            action.title.clone(),
+                            value,
+                            NotificationLevel::Success,
+                            None,
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.push_toast(
+                        format!("{} failed", action.title),
+                        error,
+                        NotificationLevel::Error,
+                        None,
+                    );
+                }
+            },
+        }
         cx.notify();
     }
 
@@ -17113,40 +17162,33 @@ impl WorkspaceView {
     /// `gpui-component::Command` widget is intentionally not used here: its row metrics and
     /// selection chrome are private, so Rex-level fonts, colours and padding could not be matched
     /// without patching the library.
-    fn render_command_palette(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_command_palette(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.command_palette_open {
             return div().into_any_element();
         }
         let rows = self.filtered_commands(cx);
         let selected = self.command_palette_index.min(rows.len().saturating_sub(1));
-        self.palette_opacity
-            .set_target(1.0, self.config.appearance.reduced_motion);
-        let moving = self
-            .palette_opacity
-            .step(self.config.appearance.reduced_motion);
-        if moving {
-            window.request_animation_frame();
-        }
         let list = div()
             .id("command-palette-rows")
             .flex()
             .flex_col()
-            .max_h(px(360.0))
+            .max_h(px(400.0))
             .track_scroll(&self.command_palette_scroll)
             .overflow_y_scrollbar()
-            .children(rows.iter().copied().enumerate().map(|(index, spec)| {
+            .children(rows.iter().cloned().enumerate().map(|(index, entry)| {
                 let active = index == selected;
-                let keycap = command_palette_keycap(spec);
+                let keycap = entry.keycap();
+                let title = entry.title();
                 div()
                     .id(("command-palette-row", index))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(34.0))
+                    .h(px(40.0))
+                    // A row is a fixed-height item: without this, the flex list shrinks every
+                    // row to fit `max_h`, so the full list renders at ~21 pt while a filtered
+                    // list renders at 40 pt. Rex keeps one row height in both cases.
+                    .flex_shrink_0()
                     .px_3()
                     .cursor_pointer()
                     .when(active, |this| {
@@ -17156,14 +17198,9 @@ impl WorkspaceView {
                         this.hover(|this| this.bg(Palette::surface_muted()))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.command_palette_open = false;
-                        if this.screen == WorkspaceScreen::Terminal {
-                            this.focus_active(window, cx);
-                        }
-                        window.dispatch_action(spec.action(), cx);
-                        cx.notify();
+                        this.run_palette_entry(entry.clone(), window, cx);
                     }))
-                    .child(div().text_size(px(13.0)).child(nexus_i18n::tr(spec.label)))
+                    .child(div().text_size(px(13.0)).child(title))
                     .when_some(keycap, |this, keycap| {
                         this.child(
                             div()
@@ -17193,14 +17230,8 @@ impl WorkspaceView {
             .justify_center()
             .items_start()
             .pt(px(110.0))
-            .opacity(self.palette_opacity.position().clamp(0.0, 1.0))
             .bg(rgba_opacity(Palette::background(), 0.42))
             .occlude()
-            // Text keys are handled by the focused palette input; stop the bubble here so the
-            // workspace's terminal/composer key routing never sees them.
-            .on_key_down(cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -17213,7 +17244,7 @@ impl WorkspaceView {
                 div()
                     .w(px(460.0))
                     .max_w_full()
-                    .max_h(px(430.0))
+                    .max_h(px(480.0))
                     .flex()
                     .flex_col()
                     .rounded_lg()
@@ -17230,7 +17261,7 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(36.0))
+                            .h(px(40.0))
                             .flex_shrink_0()
                             .px_3()
                             .border_b_1()
@@ -22611,7 +22642,7 @@ impl Render for WorkspaceView {
                 this.child(self.render_session_close_confirmation(cx))
             })
             .when(self.command_palette_open, |this| {
-                this.child(self.render_command_palette(window, cx))
+                this.child(self.render_command_palette(cx))
             })
             .when(self.remote_add_open, |this| {
                 this.child(self.render_remote_add_dialog(window, cx))
@@ -23550,6 +23581,30 @@ fn settings_section_icon(section: SettingsSection) -> impl IntoElement {
         )
 }
 
+/// One row in the command palette: a built-in command or a `nexus.action` from `init.lua`.
+#[derive(Clone, Debug)]
+enum PaletteEntry {
+    Builtin(&'static CommandSpec),
+    Custom(crate::keymap::CustomAction),
+}
+
+impl PaletteEntry {
+    fn title(&self) -> String {
+        match self {
+            Self::Builtin(spec) => nexus_i18n::tr(spec.label).to_owned(),
+            Self::Custom(action) => action.title.clone(),
+        }
+    }
+
+    fn keycap(&self) -> Option<String> {
+        match self {
+            Self::Builtin(spec) => command_palette_keycap(spec),
+            // Custom actions are not bindable yet, so they carry no keycap.
+            Self::Custom(_) => None,
+        }
+    }
+}
+
 /// Case-insensitive multi-term match over a command's label and keywords.
 ///
 /// The table is 44 static entries, so a linear scan per keystroke is instant and keeps the palette
@@ -23560,6 +23615,23 @@ fn command_palette_matches(spec: &CommandSpec, query: &str) -> bool {
         return true;
     }
     let haystack = format!("{} {}", spec.label, spec.keywords.join(" ")).to_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(term))
+}
+
+/// The same matcher for a custom action: title, category, description and keywords.
+fn custom_action_matches(action: &crate::keymap::CustomAction, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        action.title,
+        action.category,
+        action.description,
+        action.keywords.join(" ")
+    )
+    .to_lowercase();
     query.split_whitespace().all(|term| haystack.contains(term))
 }
 
@@ -25606,10 +25678,10 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, PaneId, SettingsSection, SplitAxis, SshTabPresence, TabColor,
+        FloatingRect, PaletteEntry, PaneId, SettingsSection, SplitAxis, SshTabPresence, TabColor,
         ai_provider_selection_label, closing_divider_factor, command_palette_matches,
-        default_floating_rect, displayed_ssh_host_platform, ellipsize_middle,
-        ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
+        custom_action_matches, default_floating_rect, displayed_ssh_host_platform,
+        ellipsize_middle, ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
         floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
         hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
         layout_batch_key, lerp_floating_rect, maximize_transition_rects, pane_header_fit,
@@ -25650,6 +25722,27 @@ mod tests {
         let theme =
             crate::actions::command_for("toggle-vertical-tabs").expect("vertical tabs command");
         assert!(command_palette_matches(theme, "vertical"));
+    }
+
+    #[test]
+    fn iteration_165_command_palette_matches_custom_lua_actions() {
+        let action = crate::keymap::CustomAction {
+            name: "open_docs".to_owned(),
+            title: "Open Docs".to_owned(),
+            description: "Open the documentation".to_owned(),
+            category: "Web".to_owned(),
+            keywords: vec!["docs".to_owned(), "help".to_owned()],
+            source: "init.lua:2".to_owned(),
+        };
+        assert!(custom_action_matches(&action, ""));
+        assert!(custom_action_matches(&action, "docs"));
+        assert!(custom_action_matches(&action, "DOCS"));
+        assert!(custom_action_matches(&action, "web documentation"));
+        assert!(custom_action_matches(&action, "help"));
+        assert!(!custom_action_matches(&action, "split"));
+        let entry = PaletteEntry::Custom(action);
+        assert_eq!(entry.title(), "Open Docs");
+        assert_eq!(entry.keycap(), None);
     }
 
     #[test]

@@ -13,8 +13,13 @@
 //! - a malformed entry becomes a diagnostic and costs only that entry; a fatal Lua error leaves
 //!   defaults and recorded Settings bindings intact.
 //!
-//! `nexus.config` data overrides and `nexus.command` are deliberately not part of this first
-//! stage; they need a two-writer config story that the keymap does not.
+//! Iteration 165 adds `nexus.action` and `nexus.invoke`, the Rex relation between the command
+//! palette and the Lua config. Startup keeps only action metadata; [`run_action`] evaluates the
+//! file again in a fresh bounded VM and calls one action's `run` function, so the app never holds
+//! a long-lived Lua state.
+//!
+//! `nexus.config` data overrides and `nexus.command` are deliberately not part of this layer; they
+//! need a two-writer config story that the keymap and actions do not.
 
 use mlua::{Lua, Table, Value, VmState};
 use nexus_keymap::{Binding, Diagnostic, KeySequence, Layer};
@@ -37,6 +42,7 @@ pub struct KeymapLayer {
     /// still returned, but the caller must keep the previous layer if it wants an atomic reload.
     pub fatal: bool,
     pub bindings: Vec<Binding>,
+    pub actions: Vec<LuaAction>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -48,6 +54,28 @@ impl KeymapLayer {
             .filter(|binding| binding.kind == nexus_keymap::BindingKind::Bind)
             .count()
     }
+}
+
+/// One `nexus.action { ... }` definition from `init.lua`.
+///
+/// Only the metadata is kept in the startup layer. The `run` function lives in the Lua state and is
+/// evaluated on demand by [`run_action`], so the app never holds a long-lived Lua VM.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LuaAction {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub keywords: Vec<String>,
+    pub source: String,
+}
+
+/// The result of running one custom action: built-in action ids it queued via `nexus.invoke`, plus
+/// an optional string result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub invocations: Vec<String>,
+    pub value: Option<String>,
 }
 
 /// `init.lua` sits next to `config.toml` in the platform config directory.
@@ -111,8 +139,9 @@ pub fn load_keymap_layer(path: &Path) -> KeymapLayer {
                 .push(error_diagnostic(&source_name, &error));
         }
     }
-    let (bindings, diagnostics) = state.take();
+    let (bindings, actions, diagnostics) = state.take();
     layer.bindings = bindings;
+    layer.actions = actions;
     layer.diagnostics.extend(diagnostics);
     if layer.diagnostics.len() > MAX_DIAGNOSTICS {
         layer.diagnostics.truncate(MAX_DIAGNOSTICS);
@@ -132,12 +161,26 @@ const MAX_DIAGNOSTICS: usize = 64;
 #[derive(Default)]
 struct LoaderState {
     bindings: Mutex<Vec<Binding>>,
+    actions: Mutex<Vec<LuaAction>>,
+    invocations: Mutex<Vec<String>>,
     diagnostics: Mutex<Vec<Diagnostic>>,
 }
 
 impl LoaderState {
     fn bindings(&self) -> std::sync::MutexGuard<'_, Vec<Binding>> {
         self.bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn actions(&self) -> std::sync::MutexGuard<'_, Vec<LuaAction>> {
+        self.actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn invocations(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.invocations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -152,14 +195,24 @@ impl LoaderState {
         self.diagnostics().push(diagnostic);
     }
 
-    fn take(&self) -> (Vec<Binding>, Vec<Diagnostic>) {
+    fn take(&self) -> (Vec<Binding>, Vec<LuaAction>, Vec<Diagnostic>) {
         let bindings = std::mem::take(&mut *self.bindings());
+        let actions = std::mem::take(&mut *self.actions());
         let diagnostics = std::mem::take(&mut *self.diagnostics());
-        (bindings, diagnostics)
+        (bindings, actions, diagnostics)
+    }
+
+    fn take_invocations(&self) -> Vec<String> {
+        std::mem::take(&mut *self.invocations())
     }
 }
 
-fn evaluate(source: &str, source_name: &str, state: &Arc<LoaderState>) -> Result<(), mlua::Error> {
+/// Registry slot that holds one `nexus.action` definition table.
+fn action_key(name: &str) -> String {
+    format!("nexus.action.{name}")
+}
+
+fn prepare_lua(source_name: &str, state: &Arc<LoaderState>) -> Result<Lua, mlua::Error> {
     let lua = Lua::new();
     lua.set_memory_limit(MEMORY_LIMIT_BYTES)?;
     install_safe_environment(&lua)?;
@@ -178,7 +231,55 @@ fn evaluate(source: &str, source_name: &str, state: &Arc<LoaderState>) -> Result
         Ok(VmState::Continue)
     });
     lua.sandbox(true)?;
+    Ok(lua)
+}
+
+fn evaluate(source: &str, source_name: &str, state: &Arc<LoaderState>) -> Result<(), mlua::Error> {
+    let lua = prepare_lua(source_name, state)?;
     lua.load(source).set_name(format!("@{source_name}")).exec()
+}
+
+/// Evaluate `init.lua` again and call one `nexus.action` by name.
+///
+/// The startup layer only keeps action metadata; a fresh bounded Lua VM executes the action on
+/// demand. This keeps the app free of a long-lived, non-`Send` Lua state and means an edited
+/// `init.lua` is picked up the next time the action runs.
+pub fn run_action(path: &Path, name: &str) -> Result<ActionOutcome, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| format!("unable to read init.lua: {error}"))?;
+    let source_name = source_label(path);
+    let state = Arc::new(LoaderState::default());
+    let lua = prepare_lua(&source_name, &state).map_err(|error| error.to_string())?;
+    lua.load(&source)
+        .set_name(format!("@{source_name}"))
+        .exec()
+        .map_err(|error| error_diagnostic(&source_name, &error).message)?;
+    let action: Table = lua
+        .named_registry_value(&action_key(name))
+        .map_err(|_| format!("no action named \u{201c}{name}\u{201d}"))?;
+    let run: mlua::Function = action
+        .get("run")
+        .map_err(|error| format!("action {name} has no run function: {error}"))?;
+    let ctx = lua.create_table().map_err(|error| error.to_string())?;
+    ctx.set("origin", "palette")
+        .map_err(|error| error.to_string())?;
+    let args = lua.create_table().map_err(|error| error.to_string())?;
+    let value: Value = run
+        .call((ctx, args))
+        .map_err(|error| error_diagnostic(&source_name, &error).message)?;
+    let value = match value {
+        Value::String(value) => Some(
+            value
+                .to_str()
+                .map_err(|error| error.to_string())?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    Ok(ActionOutcome {
+        invocations: state.take_invocations(),
+        value,
+    })
 }
 
 fn install_safe_environment(lua: &Lua) -> mlua::Result<()> {
@@ -292,9 +393,102 @@ fn install_api(lua: &Lua, source_name: &str, state: &Arc<LoaderState>) -> mlua::
         Ok(())
     })?;
 
+    let action_state = Arc::clone(state);
+    let action_source = source_name.to_owned();
+    let action = lua.create_function(move |lua, definition: Table| {
+        let source = call_site(lua, &action_source);
+        let Ok(name) = definition.get::<String>("name") else {
+            action_state.push(Diagnostic::error(
+                source,
+                "nexus.action needs a string name",
+            ));
+            return Ok(());
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+        {
+            action_state.push(Diagnostic::error(
+                source,
+                "nexus.action name must use lowercase letters, digits and underscores only",
+            ));
+            return Ok(());
+        }
+        let title: String = match definition.get::<String>("title") {
+            Ok(title) if !title.trim().is_empty() => title,
+            _ => {
+                action_state.push(Diagnostic::error(
+                    source,
+                    "nexus.action needs a non-empty title",
+                ));
+                return Ok(());
+            }
+        };
+        // The definition is stored whole below, so only its type is checked here.
+        if definition.get::<mlua::Function>("run").is_err() {
+            action_state.push(Diagnostic::error(
+                source,
+                "nexus.action needs a run function",
+            ));
+            return Ok(());
+        }
+        let description = definition
+            .get::<Option<String>>("description")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let category = definition
+            .get::<Option<String>>("category")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Actions".to_owned());
+        let keywords = definition
+            .get::<Option<Vec<String>>>("keywords")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Ok(Value::Table(_)) = definition.get::<Value>("args") {
+            action_state.push(Diagnostic::warning(
+                source.clone(),
+                "nexus.action args are not supported yet and were ignored",
+            ));
+        }
+        let mut actions = action_state.actions();
+        if actions.iter().any(|action| action.name == name) {
+            action_state.push(Diagnostic::warning(
+                source.clone(),
+                format!("nexus.action \u{201c}{name}\u{201d} is defined twice; the later definition wins"),
+            ));
+            actions.retain(|action| action.name != name);
+        }
+        actions.push(LuaAction {
+            name: name.clone(),
+            title,
+            description,
+            category,
+            keywords,
+            source,
+        });
+        // The global table is frozen by `lua.sandbox(true)`, so the definition lives in the
+        // registry instead; `run_action` reads it back from there.
+        lua.set_named_registry_value(&action_key(&name), definition)?;
+        Ok(())
+    })?;
+
+    let invoke_state = Arc::clone(state);
+    let invoke = lua.create_function(move |_, action: String| {
+        if !action.trim().is_empty() {
+            invoke_state.invocations().push(action);
+        }
+        Ok(())
+    })?;
+
     let nexus = lua.create_table()?;
     nexus.set("bind", bind)?;
     nexus.set("unbind", unbind)?;
+    nexus.set("action", action)?;
+    nexus.set("invoke", invoke)?;
     nexus.set("platform", std::env::consts::OS)?;
     nexus.set("version", env!("CARGO_PKG_VERSION"))?;
     lua.globals().set("nexus", nexus)?;
@@ -347,9 +541,11 @@ fn split_lua_error(source_name: &str, message: &str) -> (String, String) {
         .strip_prefix("runtime error: ")
         .or_else(|| message.trim().strip_prefix("syntax error: "))
         .unwrap_or(message.trim());
-    let marker = source_name;
-    if let Some(position) = trimmed.find(marker) {
-        let after = &trimmed[position + marker.len()..];
+    // Only the first line carries `source:line: message`; the rest is a traceback that would
+    // otherwise hide the actual reason (a Rust callback error has no position of its own).
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    if let Some(position) = first_line.find(source_name) {
+        let after = &first_line[position + source_name.len()..];
         let after = after.strip_prefix("\"]").unwrap_or(after);
         let after = after.strip_prefix(':').unwrap_or(after);
         let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
@@ -360,7 +556,7 @@ fn split_lua_error(source_name: &str, message: &str) -> (String, String) {
             }
         }
     }
-    (source_name.to_owned(), trimmed.to_owned())
+    (source_name.to_owned(), first_line.to_owned())
 }
 
 #[cfg(test)]
@@ -502,6 +698,164 @@ nexus.bind("cmd+j", "new-tab")
             "{:?}",
             layer.diagnostics
         );
+    }
+
+    #[test]
+    fn actions_keep_metadata_and_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"
+nexus.action {
+    name = "open_docs",
+    title = "Open Docs",
+    description = "Open the Nexus documentation",
+    category = "Web",
+    keywords = { "docs", "help" },
+    run = function(ctx, args) return "opened" end,
+}
+nexus.action {
+    name = "plain",
+    title = "Plain",
+    run = function() end,
+}
+"#,
+        );
+        let layer = load_keymap_layer(&path);
+        assert!(layer.loaded);
+        assert!(!layer.fatal, "{:?}", layer.diagnostics);
+        assert!(layer.diagnostics.is_empty(), "{:?}", layer.diagnostics);
+        assert_eq!(layer.actions.len(), 2);
+        let docs = &layer.actions[0];
+        assert_eq!(docs.name, "open_docs");
+        assert_eq!(docs.title, "Open Docs");
+        assert_eq!(docs.description, "Open the Nexus documentation");
+        assert_eq!(docs.category, "Web");
+        assert_eq!(docs.keywords, vec!["docs".to_owned(), "help".to_owned()]);
+        assert_eq!(docs.source, "init.lua:2");
+        let plain = &layer.actions[1];
+        assert_eq!(plain.category, "Actions");
+        assert!(plain.description.is_empty());
+        assert!(plain.keywords.is_empty());
+    }
+
+    #[test]
+    fn actions_reject_invalid_names_and_missing_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"
+nexus.action { name = "Bad Name", title = "Bad", run = function() end }
+nexus.action { title = "No Name", run = function() end }
+nexus.action { name = "no_title", run = function() end }
+nexus.action { name = "no_run", title = "No Run" }
+"#,
+        );
+        let layer = load_keymap_layer(&path);
+        assert!(layer.loaded);
+        assert!(!layer.fatal);
+        assert!(layer.actions.is_empty());
+        let messages: Vec<&str> = layer
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert!(messages.iter().any(|message| message.contains("lowercase")));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("string name"))
+        );
+        assert!(messages.iter().any(|message| message.contains("title")));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("run function"))
+        );
+    }
+
+    #[test]
+    fn duplicate_action_names_keep_the_later_definition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"
+nexus.action { name = "same", title = "First", run = function() end }
+nexus.action { name = "same", title = "Second", run = function() end }
+"#,
+        );
+        let layer = load_keymap_layer(&path);
+        assert_eq!(layer.actions.len(), 1);
+        assert_eq!(layer.actions[0].title, "Second");
+        assert!(
+            layer
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("defined twice"))
+        );
+    }
+
+    #[test]
+    fn action_args_are_reported_as_unsupported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"nexus.action { name = "with_args", title = "With Args", args = { one = "1" }, run = function() end }"#,
+        );
+        let layer = load_keymap_layer(&path);
+        assert_eq!(layer.actions.len(), 1);
+        assert!(
+            layer
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("args"))
+        );
+    }
+
+    #[test]
+    fn run_action_executes_the_lua_function_and_collects_invocations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"
+nexus.action {
+    name = "split_and_focus",
+    title = "Split and Focus",
+    run = function(ctx, args)
+        nexus.invoke("split-right")
+        nexus.invoke("focus-pane-right")
+        return ctx.origin .. ":done"
+    end,
+}
+nexus.action {
+    name = "silent",
+    title = "Silent",
+    run = function() end,
+}
+"#,
+        );
+        let outcome = run_action(&path, "split_and_focus").expect("action runs");
+        assert_eq!(
+            outcome.invocations,
+            vec!["split-right".to_owned(), "focus-pane-right".to_owned()]
+        );
+        assert_eq!(outcome.value.as_deref(), Some("palette:done"));
+        let silent = run_action(&path, "silent").expect("silent action runs");
+        assert!(silent.invocations.is_empty());
+        assert_eq!(silent.value, None);
+    }
+
+    #[test]
+    fn run_action_reports_missing_actions_and_lua_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_lua(
+            &dir,
+            r#"nexus.action { name = "boom", title = "Boom", run = function() error("kaboom") end }"#,
+        );
+        let missing = run_action(&path, "nope").expect_err("missing action");
+        assert!(missing.contains("no action named"), "{missing}");
+        let failed = run_action(&path, "boom").expect_err("failing action");
+        assert!(failed.contains("kaboom"), "{failed}");
     }
 
     #[test]

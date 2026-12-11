@@ -978,6 +978,28 @@ def iteration_156c_lifecycle_contracts() -> None:
         if marker not in client:
             fail(f"iteration-156C lifecycle contract: client marker lost ({marker!r})")
 
+    keymap = (ROOT / "crates/nexus-ui/src/keymap.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct CustomAction",
+        "pub fn run_custom_action(",
+    ):
+        if marker not in keymap:
+            fail(f"iteration-165 contract: keymap marker lost ({marker!r})")
+
+    config = (ROOT / "crates/nexus-config/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct LuaAction",
+        "pub fn run_action(",
+        'nexus.set("action", action)',
+        'nexus.set("invoke", invoke)',
+    ):
+        if marker not in config:
+            fail(f"iteration-165 contract: nexus-config marker lost ({marker!r})")
+
     remote = (ROOT / "crates/nexus-client/src/remote.rs").read_text(
         encoding="utf-8", errors="replace"
     )
@@ -2435,6 +2457,10 @@ def iteration_165_contracts() -> None:
         "fn push_command_toast",
         '"nexus-toast-copy"',
         "↑↓ navigate   ↩ run",
+        "fn run_palette_entry",
+        "PaletteEntry::Custom",
+        "fn custom_action_matches",
+        "// A row is a fixed-height item",
     ):
         if marker not in workspace:
             fail(f"iteration-165 contract: workspace marker lost ({marker!r})")
@@ -2469,6 +2495,28 @@ def iteration_165_contracts() -> None:
     )
     if "dropped the echoed command rows from a ConPTY block" not in session:
         fail("iteration-165 contract: the ConPTY echoed-command drop is lost")
+
+    keymap = (ROOT / "crates/nexus-ui/src/keymap.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct CustomAction",
+        "pub fn run_custom_action(",
+    ):
+        if marker not in keymap:
+            fail(f"iteration-165 contract: keymap marker lost ({marker!r})")
+
+    config = (ROOT / "crates/nexus-config/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub struct LuaAction",
+        "pub fn run_action(",
+        'nexus.set("action", action)',
+        'nexus.set("invoke", invoke)',
+    ):
+        if marker not in config:
+            fail(f"iteration-165 contract: nexus-config marker lost ({marker!r})")
 
     remote = (ROOT / "crates/nexus-client/src/remote.rs").read_text(
         encoding="utf-8", errors="replace"

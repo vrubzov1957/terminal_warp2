@@ -10,6 +10,8 @@ use gpui::App;
 use nexus_keymap::{
     Binding, Diagnostic, KeySequence, Layer, Resolution, ResolvedBinding, Severity,
 };
+#[cfg(feature = "lua-config")]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -20,6 +22,7 @@ pub struct KeymapRuntime {
     pub resolution: Resolution,
     pub diagnostics: Vec<Diagnostic>,
     lua_bindings: Vec<Binding>,
+    lua_actions: Vec<CustomAction>,
     lua_diagnostics: Vec<Diagnostic>,
     lua_loaded: bool,
     lua_fatal: bool,
@@ -62,15 +65,42 @@ impl KeymapRuntime {
         self.resolution.primary_for(action, context)
     }
 
+    /// The `nexus.action` entries the palette offers, in definition order.
+    #[must_use]
+    pub fn lua_actions(&self) -> &[CustomAction] {
+        &self.lua_actions
+    }
+
     #[must_use]
     pub fn diagnostics_for_display(&self) -> Vec<&Diagnostic> {
         self.diagnostics.iter().take(8).collect()
     }
 }
 
+/// One custom action from `init.lua` as the palette sees it: metadata only. The `run` function is
+/// evaluated on demand by [`run_custom_action`], never at startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomAction {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub keywords: Vec<String>,
+    pub source: String,
+}
+
+/// What one custom action asked the app to do: built-in command ids it queued with
+/// `nexus.invoke`, plus the optional string the Lua function returned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomActionOutcome {
+    pub invocations: Vec<String>,
+    pub value: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LuaLayer {
     bindings: Vec<Binding>,
+    actions: Vec<CustomAction>,
     diagnostics: Vec<Diagnostic>,
     loaded: bool,
     fatal: bool,
@@ -94,6 +124,7 @@ pub fn refresh(cx: &mut App, overrides: &BTreeMap<String, String>) -> KeymapRunt
     let previous = current();
     let lua = LuaLayer {
         bindings: previous.lua_bindings,
+        actions: previous.lua_actions,
         diagnostics: previous.lua_diagnostics,
         loaded: previous.lua_loaded,
         fatal: previous.lua_fatal,
@@ -109,8 +140,11 @@ pub fn refresh(cx: &mut App, overrides: &BTreeMap<String, String>) -> KeymapRunt
 pub fn reload(cx: &mut App, overrides: &BTreeMap<String, String>) -> KeymapRuntime {
     let previous = current();
     let mut lua = load_lua_layer();
-    if lua.fatal && !previous.lua_bindings.is_empty() {
-        lua.bindings = previous.lua_bindings;
+    if lua.fatal {
+        if !previous.lua_bindings.is_empty() {
+            lua.bindings = previous.lua_bindings;
+        }
+        lua.actions = previous.lua_actions;
     }
     let runtime = resolve_runtime(overrides, lua);
     install(cx, &runtime);
@@ -194,6 +228,7 @@ fn resolve_runtime(overrides: &BTreeMap<String, String>, lua: LuaLayer) -> Keyma
         resolution,
         diagnostics,
         lua_bindings: lua.bindings,
+        lua_actions: lua.actions,
         lua_diagnostics,
         lua_loaded: lua.loaded,
         lua_fatal: lua.fatal,
@@ -306,10 +341,51 @@ fn load_lua_layer() -> LuaLayer {
     let layer = nexus_config::load_default_keymap_layer();
     LuaLayer {
         bindings: layer.bindings,
+        actions: layer.actions.into_iter().map(custom_action).collect(),
         diagnostics: layer.diagnostics,
         loaded: layer.loaded,
         fatal: layer.fatal,
     }
+}
+
+#[cfg(feature = "lua-config")]
+fn custom_action(action: nexus_config::LuaAction) -> CustomAction {
+    CustomAction {
+        name: action.name,
+        title: action.title,
+        description: action.description,
+        category: action.category,
+        keywords: action.keywords,
+        source: action.source,
+    }
+}
+
+/// Run one `nexus.action` from the user's `init.lua`.
+///
+/// The file is re-evaluated in a fresh bounded Lua VM on every run, so an edited action takes
+/// effect without restarting the app and no long-lived Lua state is kept in the UI process.
+pub fn run_custom_action(name: &str) -> Result<CustomActionOutcome, String> {
+    #[cfg(feature = "lua-config")]
+    {
+        let path = nexus_config::default_init_path()
+            .ok_or_else(|| "unable to locate init.lua".to_owned())?;
+        run_custom_action_at(&path, name)
+    }
+    #[cfg(not(feature = "lua-config"))]
+    {
+        let _ = name;
+        Err("Lua config support is not compiled into this build".to_owned())
+    }
+}
+
+/// [`run_custom_action`] against an explicit `init.lua`; used by tests.
+#[cfg(feature = "lua-config")]
+pub fn run_custom_action_at(path: &Path, name: &str) -> Result<CustomActionOutcome, String> {
+    let outcome = nexus_config::run_action(path, name)?;
+    Ok(CustomActionOutcome {
+        invocations: outcome.invocations,
+        value: outcome.value,
+    })
 }
 
 #[cfg(not(feature = "lua-config"))]
@@ -415,6 +491,54 @@ mod tests {
             LuaLayer::default(),
         );
         assert_eq!(runtime.resolution.bindings.len(), SHORTCUTS.len());
+    }
+
+    #[test]
+    fn lua_actions_reach_the_runtime() {
+        let lua = LuaLayer {
+            actions: vec![CustomAction {
+                name: "open_docs".to_owned(),
+                title: "Open Docs".to_owned(),
+                description: "Open the documentation".to_owned(),
+                category: "Web".to_owned(),
+                keywords: vec!["docs".to_owned()],
+                source: "init.lua:3".to_owned(),
+            }],
+            loaded: true,
+            ..LuaLayer::default()
+        };
+        let runtime = resolve_runtime(&BTreeMap::new(), lua);
+        assert_eq!(runtime.lua_actions().len(), 1);
+        assert_eq!(runtime.lua_actions()[0].title, "Open Docs");
+    }
+
+    #[cfg(feature = "lua-config")]
+    #[test]
+    fn run_custom_action_at_runs_a_temp_init_lua() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("init.lua");
+        std::fs::write(
+            &path,
+            r#"
+nexus.action {
+    name = "split_twice",
+    title = "Split Twice",
+    run = function()
+        nexus.invoke("split-right")
+        nexus.invoke("split-down")
+        return "done"
+    end,
+}
+"#,
+        )
+        .expect("write init.lua");
+        let outcome = run_custom_action_at(&path, "split_twice").expect("action runs");
+        assert_eq!(
+            outcome.invocations,
+            vec!["split-right".to_owned(), "split-down".to_owned()]
+        );
+        assert_eq!(outcome.value.as_deref(), Some("done"));
+        assert!(run_custom_action_at(&path, "missing").is_err());
     }
 
     #[test]

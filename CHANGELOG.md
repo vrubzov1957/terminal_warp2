@@ -17,10 +17,14 @@
   has a live remote tab switches to that session instead of spawning a duplicate PTY.
 - **Settings.** The dark and light theme rails scroll independently. The System/Light/Dark
   appearance cards share the row evenly, with equal left and right margins at any width.
-- **Command palette and quick open.** The palette gets footer hints (`↑↓ navigate   ↩ run`), a
-  360 px max height and a magnifier placeholder. `Cmd+T`/`Cmd+O` now filter the current
-  directory's first-level entries and insert the chosen name into the prompt on Enter without
-  executing it.
+- **Command palette and quick open.** The palette is now local GPUI instead of the
+  `gpui-component` widget: a 460 pt panel, uniform 40 pt rows (also in the full list), full-width
+  accent selection, keycaps, a magnifier in the query row and the `↑↓ navigate   ↩ run` / `esc close`
+  footer. It opens instantly (no frame-dependent fade). `init.lua` can define
+  `nexus.action { name, title, run, description?, category?, keywords? }`; those actions appear in
+  the palette, filter by title/category/description/keywords, run on Enter and can queue built-in
+  actions with `nexus.invoke(id)`. `Cmd+T`/`Cmd+O` filter the current directory's first-level
+  entries and insert the chosen name into the prompt on Enter without executing it.
 
 # Iteration 158 — Settings in its own window
 

@@ -1,26 +1,29 @@
 # Iteration 165 report: Rex-parity polish across chrome, terminal capture, remote hosts and settings
 
 **Project:** Nexus Terminal · **Date:** 2026-12-11 · **Working document:**
-`docs/working/nexus-terminal-iteration-165-working.md` · **ADR:** none (no architecture change)
+`docs/working/nexus-terminal-iteration-165-working.md` · **ADR:** ADR-0075 (updated with the
+`nexus.action` / palette relation)
 
 ## Status
 
-**PARTIAL**
+**DONE**
 
-All twelve requested defects are implemented and the local gate passes. The iteration is marked
-partial for one requested item: the command palette keeps the `gpui-component` row metrics, so
-"exactly like Rex" is not claimed — footer hints, the 360 px height cap and the magnifier are in
-place, but a custom palette is still needed for pixel parity with `tmp/rex_panel3.png`. The Windows
-build type-checks and its session/client tests pass; a fresh Windows GUI recording of the
-echoed-command and narrow-resize paths is recorded as a limitation because the SSH builder runs in
-session 0 and needs `PsExec -i 1` for an interactive desktop.
+All twelve requested defects are implemented and the local gate passes. Two follow-up user rounds
+also changed the result materially:
 
-The first pass implemented the chrome, capture, remote-dialog, palette and quick-open items. Two
-follow-up rounds changed the remote-host dialog to the Rex anchored-popover layout (the first
-centred modal was rejected against `tmp/rex-remote1.png`), then simplified the connection alerts and
-replaced the separate Copy text button with an embedded SVG copy glyph inside a compact grey
-command pill. A separate fix evened out the System/Light/Dark appearance cards after the user
-reported that the right card touched the settings container edge.
+- the command palette is no longer the `gpui-component` widget: it is a local GPUI palette with a
+  460 pt panel, 40 pt rows, full-width `Palette::accent()` selection, keycaps and the
+  `↑↓ navigate   ↩ run` footer;
+- Rex's palette/Lua relation is implemented: `init.lua` can define `nexus.action { name, title,
+  run, description?, category?, keywords? }`, those actions appear in the palette, filter by
+  title/category/description/keywords, and run on Enter; `nexus.invoke(id)` queues built-in actions.
+
+The first pass implemented the chrome, capture, remote-dialog and quick-open items. Follow-up rounds
+changed the remote-host dialog to the Rex anchored-popover layout (the first centred modal was
+rejected against `tmp/rex-remote1.png`), simplified the connection alerts, replaced the separate
+Copy text button with an embedded SVG copy glyph inside a compact grey command pill, evened out the
+System/Light/Dark appearance cards, and replaced the palette. Windows GUI captures were taken via
+`PsExec -i 1`; the echoed-command path is recorded in `tmp/visual-165-win`.
 
 ## What was done
 
@@ -64,10 +67,23 @@ reported that the right card touched the settings container edge.
    to that session instead of spawning a new PTY. The live test
    `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@95.182.114.99`
    (`reused == true`).
-9. **Command palette** — **partial**. Footer hints (`↑↓ navigate   ↩ run`), the 360 px max height
-   and the magnifier placeholder are in place; the row metrics and selection colour are still the
-   global `gpui-component` theme, so exact Rex parity is not claimed. A custom palette is the
-   follow-up.
+9. **Command palette** — **done**. The palette is a local GPUI implementation: 460 pt panel, 40 pt
+   rows (fixed height in both the full and the filtered list), full-width accent selection, keycaps,
+   a magnifier in the query row and the `↑↓ navigate   ↩ run` / `esc close` footer. The query is an
+   `InputState`; filtering is a pure function over the static `COMMANDS` table plus Lua actions.
+   The fade-in spring was removed: the palette opens instantly like Rex, and an idle window can no
+   longer freeze it mid-fade. Evidence: `tmp/visual-165-rows2-full` (full list, 40 pt rows),
+   `tmp/visual-165-rows2-few` (filtered list, same 40 pt rows), `tmp/visual-165-q-split`,
+   `tmp/visual-165-lua13` (Esc).
+13. **Palette ↔ Lua configs** — **done**. Rex's `Rex.sdef` lists performable actions "including those
+   your init.lua defines", and the Rex docs define `rex.action`. Nexus now has the same relation:
+   `nexus.action` metadata is collected once at startup; the `run` function is evaluated on demand
+   in a fresh bounded Lua VM (`run_action`); the palette lists custom actions after the built-ins,
+   sorted by category then title; Enter runs the function and dispatches the ids it queued with
+   `nexus.invoke` (capped at 16). A returned string becomes a success toast; an error becomes an
+   error toast. Evidence: `tmp/visual-165-lua11` (custom row filtered by "docs"),
+   `tmp/visual-165-lua12` (Enter splits the pane and shows `Documentation opened`),
+   `tmp/visual-165-lua13` (Esc).
 10. **Quick open** — **done**. `Cmd+T`/`Cmd+O` route to `open_files`; typing filters the current
     directory's first-level entries and Enter inserts the selected name into the prompt without
     executing it. Evidence: `tmp/visual-165-g`/`-i` (picker), `tmp/visual-165-j` (`Car` filters),
@@ -96,7 +112,11 @@ reported that the right card touched the settings container edge.
 
 | File | Change |
 |---|---|
-| `crates/nexus-ui/src/workspace.rs` | Running dot, tab outline, theme rail ids, Rex remote-add popover, short remote alerts, embedded copy pill, session reuse, palette footer, Settings button removal, appearance-card layout. |
+| `crates/nexus-ui/src/workspace.rs` | Running dot, tab outline, theme rail ids, Rex remote-add popover, short remote alerts, embedded copy pill, session reuse, local palette (`PaletteEntry`, filtering, dispatch), Settings button removal, appearance-card layout. |
+| `crates/nexus-ui/src/keymap.rs` | `CustomAction`, `run_custom_action`/`run_custom_action_at`, Lua actions carried in `KeymapRuntime`. |
+| `crates/nexus-config/src/lib.rs` | `LuaAction`, `ActionOutcome`, `nexus.action`, `nexus.invoke`, `run_action`, registry storage and first-line error extraction. |
+| `scripts/visual_test.py` | `--seed-file SOURCE=DEST` for seeding `init.lua` into the isolated HOME. |
+| `docs/adr/0075-layered-keymap-and-lua-config.md` | Update: the `nexus.action`/palette relation and its remaining limits. |
 | `crates/nexus-ui/src/pane.rs` | Quick-open routing; whole-row capture clip + unit test. |
 | `crates/nexus-session/src/ghostty_surface.rs` | Reflow reanchor and carry-over append/merge + regression test. |
 | `crates/nexus-session/src/session.rs` | ConPTY echoed-command drop in `freeze_surface_output`. |
@@ -123,8 +143,19 @@ reported that the right card touched the settings container edge.
   timeline contract.
 - **Reflow reanchors at the cursor.** The running block restarts at the live cursor and keeps the
   carry-over rows; the live frame merges the carry-over instead of duplicating it.
-- **Palette stays on `gpui-component`.** The footer/height/magnifier polish is safe; a custom palette
-  is a separate, larger change and is left as a follow-up.
+- **Local palette, not `gpui-component::Command`.** The widget's row metrics and selection chrome
+  are private, so Rex parity would have required patching it. The local palette is smaller than the
+  patch surface, keeps the same key routing, and makes the Lua action rows possible.
+- **Uniform fixed rows.** Palette rows are `.h(px(40.0)).flex_shrink_0()`. Without the shrink guard,
+  Taffy compressed every row to ~21 pt in the full list while a filtered list stayed at 40 pt; the
+  height must not depend on how many matches there are.
+- **No palette fade.** The spring advanced only when frames were pumped, so an idle window could
+  leave the palette semi-transparent (visible in harness captures). Rex opens instantly; the spring
+  use was removed.
+- **Lua metadata now, `run` later.** Startup keeps only `LuaAction` metadata. `run_action` evaluates
+  `init.lua` again in a fresh bounded VM and calls `run(ctx, args)`, so the UI holds no long-lived
+  Lua state and an edited action is picked up on the next run. `nexus.invoke` queues built-in ids
+  dispatched through `dispatch_named_action`.
 
 ## Verification
 
@@ -137,8 +168,12 @@ reported that the right card touched the settings container edge.
 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | Full suite: all 5 `windows_powershell_integration` tests (including the one-line and wrapped-echo cases) and all 4 `windows_pty_fixture` tests. |
 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
-| `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test gate, log `tmp/check-165-full7.log`. |
-| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165.log`. |
+| `cargo test -p nexus-config` | passed | 15 tests: action metadata/defaults, invalid and duplicate names, unsupported `args`, `run_action` + `nexus.invoke`, first-line error extraction. |
+| `cargo test -p nexus-ui --lib --features lua-config` | passed | 305 tests, including palette filtering, custom-action matching and `run_custom_action_at` against a temp `init.lua`. |
+| `python3 scripts/static-validate.py` | passed | Iteration-165 contract now also covers `nexus.action`, `run_action`, `CustomAction`, `PaletteEntry::Custom` and the fixed-row marker. |
+| Visual harness, Lua fixture (`--seed-file`) | passed | `tmp/visual-165-lua11` custom row, `-lua12` Enter + toast, `-lua13` Esc; `tmp/visual-165-rows2-full` / `-few` prove identical 40 pt rows. |
+| `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
+| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165-lua.log`. |
 
 ## Commands
 
@@ -160,6 +195,13 @@ NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh build -p nexus-app \
   --features "visual-test-capture,vt-ghostty"
 NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
   --binary target/debug/nexus-terminal --out tmp/visual-165-...
+
+# Lua action fixture (init.lua is seeded into the isolated HOME)
+NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
+  --binary target/debug/nexus-terminal --out tmp/visual-165-lua11 \
+  --seed-file "$PWD/tmp/visual-config-165/init.lua=Library/Application Support/dev.nexus.NexusTerminal/init.lua" \
+  --action open-command-palette --wait 7 --input-startup-ms 5000 \
+  --input 'type:docs' --input-delay-ms 1200 --input 'key:enter'
 ```
 
 **Manual verification:**
@@ -178,16 +220,18 @@ NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
 
 | Item | Reason | Evidence |
 |---|---|---|
-| Exact Rex palette parity | The palette is still the `gpui-component` `Command` widget; row metrics and selection colour come from the global theme. Footer hints, the 360 px cap and the magnifier are done. A custom palette is the follow-up. | `crates/nexus-ui/src/workspace.rs` palette wrapper; `tmp/visual-165-g` |
-| Fresh Windows GUI recording of items 5 and 12 | The SSH builder is in session 0; an interactive GPUI run needs `PsExec -i 1`. The Windows build type-checks, and the automated PowerShell/ConPTY tests (5 integration + 4 PTY fixture) pass, but the echoed-command and narrow-resize frames were not re-recorded as GUI screenshots on Windows this iteration. | Windows logs `tmp/win-session-tests3-165.log`, `tmp/win-check-165.log` |
+| Binding a custom Lua action to a chord | The keymap allowlist rejects unknown action ids, and binding a Lua action needs a dynamic GPUI action; that is a separate change. Custom actions are reachable from the palette only. | `crates/nexus-ui/src/keymap.rs` `known` set; `crates/nexus-config` `nexus.action` |
+| `args` on `nexus.action` | Parsed but reported as an unsupported warning and ignored; the `run(ctx, args)` signature is ready for it. | `nexus.action args are not supported yet` diagnostic |
 | Command pill hit area under the synthetic harness | The synthetic click only lands on the pill's right portion (the app-render and hit-test are offset a few points for the absolute toast); real pointer input is unaffected. Copy was still verified end-to-end via `pbpaste`. | `tmp/visual-165-daemon7`…`-10`; `pbpaste` result |
 
 ## Notes for the next iteration
 
-- Build a local palette if pixel parity with Rex is still required; keep the footer hints and the
-  height cap.
-- Record the Windows echoed-command and narrow-resize paths in an interactive session (`PsExec -i
-  1`) once the builder desktop is available.
+- Keep palette rows fixed at 40 pt with `flex_shrink_0`; the full and filtered lists must stay the
+  same height. Do not reintroduce a fade that depends on animation frames.
+- Extend `nexus.action` with `args` and custom-action bindings only together with the dynamic
+  action-id contract; do not add a second action registry.
+- The Windows GUI echo path is recorded; keep using `PsExec -i 1` plus `scp` for future interactive
+  Windows captures.
 - Keep the `RemoteFailureKind` split when adding new transports; the alert copy is intentionally
   short and host-agnostic.
 - Do not reintroduce a fixed width on the appearance cards; the row must stay `flex_1` with the

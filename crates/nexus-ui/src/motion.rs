@@ -46,16 +46,6 @@ impl SpringValue {
         self.state.position
     }
 
-    /// Set both position and target immediately, used when a fresh overlay opens.
-    pub fn reset(&mut self, value: f32) {
-        self.state = SpringState {
-            position: value,
-            velocity: 0.0,
-        };
-        self.target = value;
-        self.last_step = Instant::now();
-    }
-
     /// Retarget without dropping velocity. Returns `true` when the target actually changed.
     pub fn set_target(&mut self, target: f32, reduce_motion: bool) -> bool {
         if (self.target - target).abs() <= f32::EPSILON {
@@ -149,12 +139,6 @@ pub fn focus_config() -> SpringConfig {
 #[must_use]
 pub fn floating_config() -> SpringConfig {
     SpringConfig::new(420.0, 41.0, 1.0)
-}
-
-/// Palette open/close: fast and without overshoot.
-#[must_use]
-pub fn overlay_config() -> SpringConfig {
-    SpringConfig::new(700.0, 60.0, 1.0)
 }
 
 #[cfg(test)]

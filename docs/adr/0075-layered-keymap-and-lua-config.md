@@ -83,3 +83,30 @@ keymap, and the shipped binary must stay free of `mlua` unless the user builds t
   context/key filtering. Any new context must be added to the Settings/runtime allowlist.
 - Known limit: the keycap recorder writes a single chord; multi-step sequences are authored in
   `init.lua`. The GPUI prefix/timeout integration tests are still missing.
+
+## Update — iteration 165: `nexus.action` and the palette
+
+Rex defines custom actions in `init.lua` with `rex.action { name, title, run, description?,
+category?, keywords? }`; its AppleScript dictionary says the performable list includes "every
+titled action that takes no arguments, including those your init.lua defines". The command palette
+and the Lua config are therefore the same feature, not two systems. This iteration adds the minimal
+version of that relation:
+
+- `nexus-config` gains `nexus.action` (metadata plus a `run` function), `nexus.invoke(id)` and
+  `run_action(path, name)`. Startup keeps only `LuaAction` metadata; the definition table lives in
+  the Lua registry (the sandbox freezes globals), and `run_action` evaluates the file again in a
+  fresh bounded VM and calls `run(ctx, args)`. No Lua state is held by the UI, and an edited action
+  takes effect on the next run.
+- `nexus-ui` turns each action into a palette row (`PaletteEntry::Custom`) after the built-in
+  `COMMANDS`; filtering covers title, category, description and keywords. On Enter the action runs
+  and the ids it queued with `nexus.invoke` are dispatched through `dispatch_named_action`, capped
+  at 16 per run. A returned string becomes a success toast; an error becomes an error toast.
+- The palette is local GPUI with a fixed 40 pt row, full-width accent selection and a 460 pt panel.
+  Its key ownership is the workspace root capture (Esc/↑/↓/Enter); there is deliberately no blanket
+  `on_key_down(stop_propagation)` on the overlay because that skips GPUI's second
+  `dispatch_keystroke` text phase and silently swallows typed characters.
+
+Still a follow-up, unchanged from the original decision: binding a custom action to a chord (the
+keymap allowlist rejects unknown ids), `args` on actions (reported as a diagnostic and ignored), and
+running Lua off the UI thread for long actions. These need the action-id and execution contracts
+that this iteration did not invent.
