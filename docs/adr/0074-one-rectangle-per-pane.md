@@ -18,6 +18,9 @@ and the header changed in three steps (focus fade, width re-layout, chip pop).
 The reference implementation does not animate flex around an overlay. It keeps one rectangle per
 pane and morphs the four edges together.
 
+A later review in the same iteration extended the decision to tiled maximize/restore, a live header
+width during motion and a guard against stale fallback timers (points 4 and 6–8).
+
 ## Decision
 
 1. **One progress spring and two rectangle maps per motion.** Before the first frame, compute
@@ -32,7 +35,10 @@ pane and morphs the four edges together.
    its springs are untouched outside those roughly 200 ms.
 3. **The split tree is restructured once, before the first frame.** A dock calls `dock_at` and a
    float leaves the leaf in its old slot; the rect maps are captured from the resulting trees.
-   There is no per-frame slot presence state to keep in sync with the card.
+   The insertion side is chosen from the moving card centre against the visible leaf rectangles:
+   the horizontal centre band docks left/right, the outer vertical quarters dock top/bottom, and
+   the nearest leaf is used when the centre is outside. There is no per-frame slot presence state
+   to keep in sync with the card.
 4. **Zoom stays a floating pane; maximize reuses the same rectangles.** `⤢` on a floating card
    animates its rectangle to the whole tab body and back to the stored `restore_rect`. The pane is
    never re-parented into the tiled maximized layout, so the return trip always lands on the same
@@ -80,5 +86,8 @@ pane and morphs the four edges together.
 - Harder or more costly: transition frames allocate and paint an absolute layer for all leaves;
   this is limited to the ~200 ms motion and does not affect normal frames.
 - Must be maintained: `floating_*` tests pin the default rectangle, the dock side and the rect
-  lerp; `floating_spring_crosses_the_morph_in_about_200_ms` pins the motion window. A future
-  animated split/close can reuse the same rect-map layer if the flex contract stops being useful.
+  lerp; `maximize_and_restore_swap_only_the_moving_rect` pins that only the moving pane swaps
+  between its split rectangle and the body; `floating_spring_crosses_the_morph_in_about_200_ms`
+  pins the motion window; `SplitTree::dock_at` tests pin the tree move. The header-width contract
+  lives in `render_pane_header` and the transition body. A future animated split/close can reuse
+  the same rect-map layer if the flex contract stops being useful.

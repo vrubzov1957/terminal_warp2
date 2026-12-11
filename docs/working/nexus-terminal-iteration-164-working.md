@@ -1,7 +1,7 @@
 # Working document: iteration 164 — Rex-quality floating pane mode
 
-> Document status: done (three known limitations in the report)
-> Started: 2026-12-11 · Last updated: 2026-12-12 02:10
+> Document status: partial (three known limitations and one unverified visual in the report)
+> Started: 2026-12-11 · Last updated: 2026-12-12 02:30
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with `git status`. It must describe the real state of the working tree, not intentions.
 
 ## 1. Task
@@ -40,7 +40,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 
 | File / module | Responsibility | What to change | What to verify |
 |---|---|---|---|
-| `crates/nexus-ui/src/workspace.rs` | Tab layout, split tree rendering, floating card, header | Add `occlude`, smart dock, float transition state, slot presence in the axis renderer, accent/shadow/dedupe | Unit tests for pure placement/rect helpers; `cargo test -p nexus-ui` |
+| `crates/nexus-ui/src/workspace.rs` | Tab layout, split tree rendering, floating card, header | Add `occlude`, smart dock, one rect transition per pane, live header width, maximize/restore, accent/shadow/dedupe | Unit tests for pure placement/rect helpers; `cargo test -p nexus-ui` |
 | `crates/nexus-ui/src/split_tree.rs` | Recursive split tree and flex model | Add `dock_at` that moves an existing leaf next to a target with equal shares | Tree unit tests |
 | `crates/nexus-ui/src/motion.rs` | Spring helpers | Reuse `SpringValue`; no new animation engine | `cargo test -p nexus-ui motion` |
 | `crates/nexus-ui/src/pane.rs` | Pane view, target width, PTY sizing | No structural change expected; the existing target-width path is the contract | Existing split target tests |
@@ -51,7 +51,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 |---|---|---|---|---|
 | H1 | Click-through and background selection happen because the floating card root is not an occluding element, so the background pane also receives the mouse-down that starts the drag. | Inspect `render_floating_pane`; compare with other overlays in the same file that call `.occlude()`. | confirmed by code: overlays use `.occlude()`, the floating card does not | Add `.occlude()` to the card root and keep the header drag on the card. |
 | H2 | Dock ignores position because `dock_floating_pane` only drops the presentation entry and leaves the leaf in its original tree slot. | Read `dock_floating_pane` and `toggle_floating_pane`. | confirmed | Compute the target leaf and insertion side from the visible tiled rectangles, then move the leaf with a tree operation. |
-| H3 | Float/Dock stutters because the old slot disappears in one frame and every pane reflows with no target width. | Read the axis renderer: the floating child is skipped with `continue`, and no target widths are published on toggle. | confirmed by code | Animate a slot-presence factor in the same axis and publish target widths at `t=0`. |
+| H3 | Float/Dock stutters because the old slot disappears in one frame and every pane reflows with no target width. | Read the axis renderer: the floating child is skipped with `continue`, and no target widths are published on toggle. | confirmed in the first pass | The first pass animated a slot-presence factor; ADR-0074 replaced it with per-pane start/target rectangles and one progress, and target widths are now derived from those rectangles. |
 | H4 | `>_ / /` is two independent fields: the pane title falls back to `/` at the filesystem root and the cwd chip also prints `/`. | Read `tab_directory_name` and the header children. | confirmed: root has no `file_name()` and the cwd chip is unconditional | Return `/` as the directory name once and suppress the cwd chip when it equals the title. |
 
 ## 5. Work plan
@@ -66,29 +66,46 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
   transition body, so all four edges of the card and the survivor move on one progress.
 - [x] Step 8 — Follow-up: floating zoom, one-step header width freeze, instant terminal dim with a
   single-group header fade.
+- [x] Step 9 — Follow-up after the video review: live header width during float/dock/zoom/maximize,
+  tiled maximize/restore through the same rectangle transition, `cx.notify()` in the moving frame,
+  and a generation guard for stale layout-fallback timers.
 
 Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 
 ## 6. Decisions, risks, must-not-break
 
-- Decision: one float transition per active tab, driven by a single `SpringValue` progress; the card
-  rectangle is interpolated and the tiled slot presence is `1-p` (float) or `p` (dock). ADR-0074.
+- Decision: one geometry transition per active tab, driven by a single `SpringValue` progress.
+  Every leaf gets explicit `start_rects` and `target_rects`; transition frames render
+  `lerp(start, target, progress)` in an absolute body, and the flex path only renders settled
+  geometry. There is no slot-presence model. ADR-0074.
+- Decision: a tiled `⤢` uses the same `PaneTransitionKind::Maximize` / `Restore` transition as
+  float and dock, swapping only the moving pane's rectangle; the target maximized state is set on
+  the click so the icon lights immediately. ADR-0074 §4.
+- Decision: live motion passes the current card width to the header each frame (minus the painted
+  border), so controls stay inside; a split keeps the one-step frozen header and a closing card
+  keeps its pre-close content width. ADR-0074 §6.
+- Decision: the terminal focus dim is instant, while the always-mounted header right block keeps a
+  single-group opacity fade. ADR-0074 §7.
+- Decision: `SpringValue` clamps each step to one display frame; the transition loop requests a
+  frame and notifies the root; `layout_animation_generation` rejects stale 1200 ms fallbacks.
+  ADR-0074 §8.
 - Decision: the PTY keeps the iteration-163 contract: publish one target content width at `t=0`,
   defer live geometry for the motion, flush rows once at settle. No per-frame resize.
 - Decision: smart placement is used for the explicit Float/Dock toggle only. Internal callers that
   dock before split/maximize keep the leaf in its existing slot to avoid surprising tree moves.
-- Risk: the card morph and the slot spring share one progress value; if the slot changes axis
-  (vertical dock), only heights move and widths stay valid. Target widths are therefore a no-op
-  there, rows settle once.
+- Risk: transition frames allocate and paint an absolute layer for every leaf; this is limited to
+  the roughly 200 ms motion and does not affect normal frames. The header width must subtract the
+  painted card border(s), and a stale fallback timer must not finish a newer transition (generation
+  guard).
 - Must not break: split open/close motion, maximize restore, persisted layout (same schema),
   terminal focus/ids during float, mouse interaction inside the floating pane.
 
 ## 7. Open questions
 
-- Question: should releasing a dragged card on a screen half dock it automatically? → cautious
-  option: no; keep explicit Dock. Implement only the placement decision for the Dock action.
-- Question: should the floating default size be 58% or the current 68%×62%? → use 58% of the body
-  in both axes, as in the reference recommendation, and keep restoring the persisted rect.
+- Question: should releasing a dragged card on a screen half dock it automatically? → resolved: no;
+  keep explicit Dock. The placement decision is applied to the Dock action only.
+- Question: should the floating default size be 58% or the current 68%×62%? → resolved: 58% of the
+  body in both axes, as in the reference recommendation; the persisted rect is restored as is.
 
 ## 8. Verification log
 
@@ -102,6 +119,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-11 23:00 | `tmp/visual-164-dockright2` | passed | right dock; synchronized survivor/card |
 | 2026-12-12 02:05 | `scripts/check.sh` | pass (`CHECK_EXIT=0`) | `tmp/check-iter164-h.log`; 297 nexus-ui tests |
 | 2026-12-12 02:10 | `scripts/package-macos.sh` | pass (`PACKAGE_EXIT=0`) | 19 package checks; `tmp/package-iter164-e.log` |
+| 2026-12-12 02:15 | `scripts/visual-test.sh --out tmp/visual-164-max3` | failed | exit 3, `no on-screen window found for the process`; pre-existing capture/tooling limitation |
 | 2026-12-12 00:05 | `tmp/visual-164-final2` | passed | zoom in then out returns to the floating rect |
 
 ## 9. Step log
@@ -124,3 +142,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 - 2026-12-12 02:10 — Final full gate (`tmp/check-iter164-h.log`, `CHECK_EXIT=0`) and package
   (`tmp/package-iter164-e.log`, 19 checks, archive created) pass on the final code. Working tree is
   ready for review; nothing committed.
+- 2026-12-12 02:30 — Documentation brought to the iteration standard: the report now has the
+  required sections and honest PARTIAL status (maximize visual not captured because the window
+  capture/tooling path fails), ADR-0074 covers maximize, live header width and the motion guard.
+  `check_report.py` reports no contradictions.
