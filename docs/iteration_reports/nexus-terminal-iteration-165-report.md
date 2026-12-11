@@ -23,7 +23,10 @@ changed the remote-host dialog to the Rex anchored-popover layout (the first cen
 rejected against `tmp/rex-remote1.png`), simplified the connection alerts, replaced the separate
 Copy text button with an embedded SVG copy glyph inside a compact grey command pill, evened out the
 System/Light/Dark appearance cards, and replaced the palette. Windows GUI captures were taken via
-`PsExec -i 1`; the echoed-command path is recorded in `tmp/visual-165-win`.
+`PsExec -i 1` and copied back over SSH: the echoed-command path (`tmp/visual-165-win`), the Lua
+action running (`tmp/visual-165-win-lua`: split pane + `Documentation opened`) and the narrow
+520×400 resize (`tmp/visual-165-win-resize`: `win-line-1`…`win-line-20` intact, no duplicated line
+starts).
 
 ## What was done
 
@@ -172,6 +175,7 @@ System/Light/Dark appearance cards, and replaced the palette. Windows GUI captur
 | `cargo test -p nexus-ui --lib --features lua-config` | passed | 305 tests, including palette filtering, custom-action matching and `run_custom_action_at` against a temp `init.lua`. |
 | `python3 scripts/static-validate.py` | passed | Iteration-165 contract now also covers `nexus.action`, `run_action`, `CustomAction`, `PaletteEntry::Custom` and the fixed-row marker. |
 | Visual harness, Lua fixture (`--seed-file`) | passed | `tmp/visual-165-lua11` custom row, `-lua12` Enter + toast, `-lua13` Esc; `tmp/visual-165-rows2-full` / `-few` prove identical 40 pt rows. |
+| Windows GUI via `PsExec -i 1` + `scp` | passed | `tmp/visual-165-win` echo test; `tmp/visual-165-win-lua` Lua action split + success toast; `tmp/visual-165-win-resize` narrow 520×400 capture with all 20 lines intact. |
 | `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165-lua.log`. |
 
@@ -230,8 +234,8 @@ NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
   same height. Do not reintroduce a fade that depends on animation frames.
 - Extend `nexus.action` with `args` and custom-action bindings only together with the dynamic
   action-id contract; do not add a second action registry.
-- The Windows GUI echo path is recorded; keep using `PsExec -i 1` plus `scp` for future interactive
-  Windows captures.
+- The Windows GUI echo, Lua-action and narrow-resize paths are recorded; keep using `PsExec -i 1`
+  plus `scp` for future interactive Windows captures.
 - Keep the `RemoteFailureKind` split when adding new transports; the alert copy is intentionally
   short and host-agnostic.
 - Do not reintroduce a fixed width on the appearance cards; the row must stay `flex_1` with the

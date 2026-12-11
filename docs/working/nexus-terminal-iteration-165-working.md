@@ -137,6 +137,9 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-11 23:55 | Visual harness row-height check | passed | `tmp/visual-165-rows2-full` and `-few`: search field and selection band both 80 px (40 pt) at 2×; full list and filtered list are identical; palette is fully opaque without animation frames. |
 | 2026-12-12 00:40 | `./scripts/check.sh` | passed | `CHECK_EXIT=0`; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
 | 2026-12-12 00:45 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; `dist/Nexus-Terminal-macos-unsigned.zip`, log `tmp/package-165-lua.log`. |
+| 2026-12-12 01:05 | Windows `./scripts/cargo-nexus.sh build -p nexus-app --features "visual-test-capture,vt-ghostty,lua-config"` | passed | `BUILD_EXIT=0` on `0bbd57d`; log `tmp/win-build-165-lua.log` on the builder. |
+| 2026-12-12 01:10 | Windows GUI run via `PsExec -i 1` + `scp` | passed | `tmp/visual-165-win-lua/app-captures/app-0032.png`: custom action split the pane and showed the green `Documentation opened` toast. |
+| 2026-12-12 01:15 | Windows narrow-resize GUI run | passed | `tmp/visual-165-win-resize/app-captures/app-0040.png`: 520×400 window, `win-line-1`…`win-line-20` intact, no duplicated line-start text. |
 
 ## 9. Step log
 
