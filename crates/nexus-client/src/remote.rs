@@ -408,7 +408,20 @@ impl From<RemoteError> for DaemonError {
 /// input message uses the ordinary `nexus-ipc` protocol. The returned client owns the tunnel; the
 /// ssh child is killed when the client is closed or dropped.
 pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient, DaemonError> {
-    let tunnel = Arc::new(SshTunnel::open(endpoint)?);
+    connect_remote_via(endpoint, None, client_name)
+}
+
+/// Connect to a remote daemon through an intermediate SSH host.
+///
+/// The system OpenSSH client builds the tunnel with `-J <proxy>`, so the connection to `endpoint`
+/// originates on the proxy machine. The daemon protocol and the local socket forward are
+/// unchanged; only the transport gains one hop.
+pub fn connect_remote_via(
+    endpoint: &str,
+    proxy_endpoint: Option<&str>,
+    client_name: &str,
+) -> Result<DaemonClient, DaemonError> {
+    let tunnel = Arc::new(SshTunnel::open_via(endpoint, proxy_endpoint)?);
     let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
     let last = loop {
         tunnel_debug("connecting to the local forward");
@@ -466,6 +479,15 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
 
 /// Resolve an endpoint string that may be a local path, `unix://`, `ssh://` or an SSH host.
 pub fn connect_endpoint(endpoint: &str, client_name: &str) -> Result<DaemonClient, DaemonError> {
+    connect_endpoint_via(endpoint, None, client_name)
+}
+
+/// Like [`connect_endpoint`], but an `ssh://` endpoint is reached through `proxy_endpoint`.
+pub fn connect_endpoint_via(
+    endpoint: &str,
+    proxy_endpoint: Option<&str>,
+    client_name: &str,
+) -> Result<DaemonClient, DaemonError> {
     if endpoint.starts_with("https://") || endpoint.starts_with("http://") {
         return Err(DaemonError::RemoteFailure(RemoteFailure::other(
             endpoint,
@@ -473,7 +495,15 @@ pub fn connect_endpoint(endpoint: &str, client_name: &str) -> Result<DaemonClien
         )));
     }
     if endpoint.starts_with("ssh://") || looks_like_bare_ssh(endpoint) {
-        return connect_remote(endpoint, client_name);
+        return connect_remote_via(endpoint, proxy_endpoint, client_name);
+    }
+    if proxy_endpoint.is_some() {
+        // A jump host only makes sense for SSH. Silently ignoring it would hide a configuration
+        // mistake, so the caller gets a clear error instead.
+        return Err(DaemonError::RemoteFailure(RemoteFailure::other(
+            endpoint,
+            "an SSH jump host was requested for a non-SSH endpoint".to_owned(),
+        )));
     }
     if let Some(address) = endpoint.strip_prefix("tcp://") {
         let stream = platform::connect_tcp(address)?;
@@ -514,10 +544,11 @@ impl std::fmt::Debug for SshTunnel {
 }
 
 impl SshTunnel {
-    fn open(endpoint: &str) -> Result<Self, RemoteError> {
+    fn open_via(endpoint: &str, proxy_endpoint: Option<&str>) -> Result<Self, RemoteError> {
         let ssh = SshEndpoint::parse(endpoint)?;
+        let proxy = proxy_endpoint.map(SshEndpoint::parse).transpose()?;
         tunnel_debug(format!("endpoint parsed: {endpoint}"));
-        let remote_socket = remote_daemon_endpoint(&ssh)?;
+        let remote_socket = remote_daemon_endpoint(&ssh, proxy.as_ref())?;
         tunnel_debug(format!("remote socket: {remote_socket}"));
         if remote_socket.is_empty() {
             return Err(RemoteError::HelperMissing(ssh.destination.clone()));
@@ -537,7 +568,7 @@ impl SshTunnel {
             }
         }
 
-        let mut command = ssh_command(&ssh);
+        let mut command = ssh_command_via(&ssh, proxy.as_ref());
         for option in [
             "-N",
             "-T",
@@ -674,6 +705,10 @@ impl Drop for SshTunnel {
 }
 
 fn ssh_command(ssh: &SshEndpoint) -> Command {
+    ssh_command_via(ssh, None)
+}
+
+fn ssh_command_via(ssh: &SshEndpoint, proxy: Option<&SshEndpoint>) -> Command {
     // A GUI process must not allocate a console for every host check or tunnel. On Windows 11
     // with Windows Terminal as the default terminal, a plain `ssh.exe` spawn flashes an empty
     // black window; `silent_command` suppresses it without changing the SSH contract.
@@ -681,7 +716,18 @@ fn ssh_command(ssh: &SshEndpoint) -> Command {
     if let Some(port) = ssh.port {
         command.arg("-p").arg(port.to_string());
     }
+    if let Some(proxy) = proxy {
+        command.arg("-J").arg(proxy_jump_destination(proxy));
+    }
     command
+}
+
+/// `-J` takes `[user@]host[:port]`, not the `ssh://` form used by the inventory.
+fn proxy_jump_destination(proxy: &SshEndpoint) -> String {
+    match proxy.port {
+        Some(port) => format!("{}:{port}", proxy.destination),
+        None => proxy.destination.clone(),
+    }
 }
 
 /// Run a child process with a bounded wait and file-backed stdout/stderr.
@@ -745,8 +791,11 @@ pub fn capture_command(
 
 /// Ask the remote helper where its daemon socket lives. This is a single short-lived ssh command
 /// that never prints or stores credentials.
-fn remote_daemon_endpoint(ssh: &SshEndpoint) -> Result<String, RemoteError> {
-    let mut command = ssh_command(ssh);
+fn remote_daemon_endpoint(
+    ssh: &SshEndpoint,
+    proxy: Option<&SshEndpoint>,
+) -> Result<String, RemoteError> {
+    let mut command = ssh_command_via(ssh, proxy);
     if std::env::var_os("NEXUS_DEBUG_TUNNEL").is_some() {
         command.arg("-v");
     }
@@ -1511,6 +1560,18 @@ mod tests {
             assert!(!is_tcp, "Unix hosts keep the private Unix-socket forward");
             assert!(address.ends_with("d.sock"));
         }
+    }
+
+    #[test]
+    fn proxy_jump_destination_uses_ssh_syntax() {
+        assert_eq!(
+            proxy_jump_destination(&SshEndpoint::parse("ssh://me@build").unwrap()),
+            "me@build"
+        );
+        assert_eq!(
+            proxy_jump_destination(&SshEndpoint::parse("ssh://me@build:2222").unwrap()),
+            "me@build:2222"
+        );
     }
 
     #[test]

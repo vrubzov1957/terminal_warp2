@@ -186,6 +186,11 @@ pub fn apply_component_theme(cx: &mut gpui::App) {
     let background = Palette::background();
     let muted = Palette::surface_muted();
     let theme = gpui_component::Theme::global_mut(cx);
+    // Rex reads rounder than the component library default (6 px). Input fields and the other
+    // library surfaces share this token, so raising it here rounds every text field at once
+    // instead of overriding each `Input` call site.
+    theme.radius = gpui::px(10.0);
+    theme.radius_lg = gpui::px(14.0);
     let colors = &mut theme.colors;
     colors.background = background.into();
     colors.foreground = foreground.into();

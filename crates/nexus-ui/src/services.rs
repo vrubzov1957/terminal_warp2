@@ -206,36 +206,57 @@ impl AppServices {
         &self,
         host: &nexus_client::RemoteHost,
     ) -> Result<nexus_client::DaemonClient, nexus_client::DaemonError> {
+        self.remote_client_via(None, host)
+    }
+
+    /// Like [`Self::remote_client`], but reaches `host` through `proxy` with `ssh -J`.
+    ///
+    /// A session that lives on a remote daemon should not make its host connections from the
+    /// local machine. The proxy is the machine that owns the active session, so the second hop
+    /// originates there while the daemon protocol and local forward stay unchanged.
+    pub fn remote_client_via(
+        &self,
+        proxy: Option<&nexus_client::RemoteHost>,
+        host: &nexus_client::RemoteHost,
+    ) -> Result<nexus_client::DaemonClient, nexus_client::DaemonError> {
+        let key = remote_client_key(proxy, host);
         let connect_lock = {
             let mut locks = self.remote_connect_locks.lock();
             std::sync::Arc::clone(
                 locks
-                    .entry(host.id.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| std::sync::Arc::new(parking_lot::Mutex::new(()))),
             )
         };
-        // Held across ssh setup so only one tunnel per host can exist. The second caller then
-        // finds the fresh client in `remote_clients` instead of starting another ssh.
+        // Held across ssh setup so only one tunnel per host/proxy pair can exist. The second
+        // caller then finds the fresh client instead of starting another ssh.
         let _connect_guard = connect_lock.lock();
-        if let Some(client) = self.remote_clients.lock().get(&host.id).cloned()
+        if let Some(client) = self.remote_clients.lock().get(&key).cloned()
             && client.status().is_ok()
         {
             return Ok(client);
         }
-        self.remote_clients.lock().remove(&host.id);
+        self.remote_clients.lock().remove(&key);
         let endpoint = host.endpoint().ok_or_else(|| {
             nexus_client::DaemonError::Unavailable(format!("host {} has no endpoint", host.label))
         })?;
-        let client = nexus_client::connect_endpoint(endpoint, "nexus-terminal")?;
-        self.remote_clients
-            .lock()
-            .insert(host.id.clone(), client.clone());
+        let proxy_endpoint = match proxy {
+            Some(proxy) if proxy.id != host.id => proxy.endpoint(),
+            _ => None,
+        };
+        let client =
+            nexus_client::connect_endpoint_via(endpoint, proxy_endpoint, "nexus-terminal")?;
+        self.remote_clients.lock().insert(key, client.clone());
         Ok(client)
     }
 
-    /// Forget a cached tunnel so the next attempt opens a new one.
+    /// Forget cached tunnels for `host_id`, including any tunnel that used it as a jump host.
     pub fn invalidate_remote(&self, host_id: &str) {
-        self.remote_clients.lock().remove(host_id);
+        let suffix = format!(">{host_id}");
+        let prefix = format!("{host_id}>");
+        self.remote_clients.lock().retain(|key, _| {
+            key != host_id && !key.ends_with(&suffix) && !key.starts_with(&prefix)
+        });
     }
 
     /// Connect the workspace's bottom-right toast surface to pane notifications.
@@ -265,5 +286,42 @@ impl AppServices {
     #[must_use]
     pub fn daemon_client(&self) -> Option<nexus_client::DaemonClient> {
         self.session_backend.read().daemon().cloned()
+    }
+}
+
+/// Cache key for a tunnel. A direct host and the same host reached through a jump host must not
+/// share one `DaemonClient`, because each client owns its own ssh child and local forward.
+fn remote_client_key(
+    proxy: Option<&nexus_client::RemoteHost>,
+    host: &nexus_client::RemoteHost,
+) -> String {
+    match proxy {
+        Some(proxy) if proxy.id != host.id => format!("{}>{}", proxy.id, host.id),
+        _ => host.id.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(id: &str) -> nexus_client::RemoteHost {
+        nexus_client::RemoteHost {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            endpoints: vec![format!("ssh://{id}")],
+            created_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn remote_tunnel_keys_keep_direct_and_proxied_clients_apart() {
+        let target = host("target");
+        assert_eq!(remote_client_key(None, &target), "target");
+        assert_eq!(remote_client_key(Some(&target), &target), "target");
+        assert_eq!(
+            remote_client_key(Some(&host("proxy")), &target),
+            "proxy>target"
+        );
     }
 }

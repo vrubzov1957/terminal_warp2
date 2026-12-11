@@ -28,10 +28,10 @@ use crate::{
 use gpui::{
     AnimationExt as _, AnyElement, AnyWindowHandle, App, BoxShadow, ClipboardItem, Context,
     DragMoveEvent, Entity, ExternalPaths, FocusHandle, Interpolate as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    SpringAnimation, SpringConfig, Task, TextRun, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, hsla, point, prelude::*, px,
-    size,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, Task, TextRun, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, hsla,
+    point, prelude::*, px, size,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::Root;
@@ -774,14 +774,17 @@ impl TabColor {
     }
 
     fn swatch(self) -> gpui::Rgba {
+        // These are icon tints, not 1 px outlines: they need enough chroma to read at 14 pt on
+        // both the dark and light Rex themes. The earlier values were mixed for a hairline and
+        // looked muddy once they became the glyph colour.
         match self {
             Self::Standard => Palette::surface(),
-            Self::Ocean => gpui::rgb(0x0036_5b7d),
-            Self::Teal => gpui::rgb(0x0035_6c6a),
-            Self::Violet => gpui::rgb(0x005b_537d),
-            Self::Rose => gpui::rgb(0x0074_4f65),
-            Self::Amber => gpui::rgb(0x0071_5d3e),
-            Self::Moss => gpui::rgb(0x004f_684c),
+            Self::Ocean => gpui::rgb(0x004c_8dff),
+            Self::Teal => gpui::rgb(0x0019_b8a6),
+            Self::Violet => gpui::rgb(0x009b_7bf5),
+            Self::Rose => gpui::rgb(0x00e7_6587),
+            Self::Amber => gpui::rgb(0x00e3_a33c),
+            Self::Moss => gpui::rgb(0x006f_b35a),
         }
     }
 
@@ -809,12 +812,12 @@ impl TabColor {
         }
     }
 
-    /// Outline colour of a tab with a user-assigned colour.
+    /// User-assigned icon tint, if any.
     ///
-    /// The tab background stays neutral in both states; only the 1 px outline carries the user's
-    /// colour, matching the Rex-style chrome where the whole tab is never filled with an accent.
-    /// (Iteration 165 replaced the old bottom strip with the outline.)
-    fn strip(self) -> Option<gpui::Rgba> {
+    /// The tab body stays neutral in both states; the colour lives on the kind glyph. Iteration
+    /// 166 removed the outline in favour of this tint so connection state, not the border, is the
+    /// only thing the colour communicates.
+    fn tint(self) -> Option<gpui::Rgba> {
         match self {
             Self::Standard => None,
             custom => Some(custom.swatch()),
@@ -1321,16 +1324,12 @@ impl Render for TabDragPreview {
             .h(px(42.0))
             .flex_shrink_0()
             .overflow_hidden()
-            .rounded_md()
+            .rounded_full()
             .bg(Palette::surface())
             .border_1()
             .border_color(rgba_opacity(Palette::foreground(), 0.10))
             .text_size(px(11.0))
             .text_color(Palette::foreground())
-            .when_some(self.color.strip(), |this, strip| {
-                // Preview the tab exactly as it will land: the custom colour is the outline.
-                this.border_color(strip)
-            })
             .child(
                 div()
                     .absolute()
@@ -1356,7 +1355,7 @@ impl Render for TabDragPreview {
                     .justify_center()
                     .w(px(52.0))
                     .text_size(px(9.5))
-                    .text_color(Palette::muted())
+                    .text_color(self.color.tint().unwrap_or_else(Palette::muted))
                     .child(">_"),
             )
     }
@@ -1575,7 +1574,6 @@ struct PaneCloseTransition {
 struct ClosingTabGhost {
     index: usize,
     session_id: SessionId,
-    color: TabColor,
     title: SharedString,
     /// Rendered pill width when the tab was removed. Width is animated to zero; without this the
     /// ghost fell back to a 24 px minimum and left a small empty slot at the end of the strip.
@@ -1703,7 +1701,13 @@ pub struct WorkspaceView {
     last_draft_save_at: Option<Instant>,
     last_pressure_level: nexus_platform_memory::MemoryPressureLevel,
     background_metrics: WorkspaceBackgroundMetrics,
-    tab_scroll: ScrollHandle,
+    /// Horizontal offset of the tab strip, animated by the same spring helper as split panes.
+    tab_scroll_spring: SpringValue,
+    /// Maximum leftward offset of the strip in points, refreshed each render for wheel gestures.
+    tab_scroll_limit: Cell<f32>,
+    /// Global tab index that should be brought into the strip viewport on the next render.
+    /// Manual trackpad scrolling does not set it, so a user scroll is never snapped back.
+    tab_scroll_target: Cell<Option<usize>>,
     tab_menu: Option<TabMenuState>,
     tab_drag: Option<TabDragState>,
     /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
@@ -1871,6 +1875,8 @@ pub struct WorkspaceView {
     ssh_auth_response: Entity<InputState>,
     ssh_remember_password: bool,
     ssh_connecting: Option<SshHostId>,
+    /// The advisory OpenSSH probe runs once per window, not on every Hosts visit.
+    ssh_toolchain_checked: bool,
     transfers: HashMap<TransferId, TransferSnapshot>,
     remote_browser_host: Option<SshHostId>,
     remote_browser_path: Option<RemotePath>,
@@ -2048,15 +2054,11 @@ impl WorkspaceView {
     }
 
     fn scroll_active_tab_into_view(&self) {
-        if let Some(position) = self.visible_tab_position(self.active_tab) {
-            self.tab_scroll.scroll_to_item(position);
-        }
+        self.tab_scroll_target.set(Some(self.active_tab));
     }
 
     fn scroll_tab_into_view(&self, global_index: usize) {
-        if let Some(position) = self.visible_tab_position(global_index) {
-            self.tab_scroll.scroll_to_item(position);
-        }
+        self.tab_scroll_target.set(Some(global_index));
     }
 
     /// Rebuild the session→tab edge from the flat tab vector.
@@ -3010,7 +3012,9 @@ impl WorkspaceView {
             last_draft_save_at: None,
             last_pressure_level: nexus_platform_memory::MemoryPressureLevel::Normal,
             background_metrics: WorkspaceBackgroundMetrics::default(),
-            tab_scroll: ScrollHandle::new(),
+            tab_scroll_spring: SpringValue::new(0.0, split_config()),
+            tab_scroll_limit: Cell::new(0.0),
+            tab_scroll_target: Cell::new(None),
             tab_menu: None,
             tab_drag: None,
             floating_drag: None,
@@ -3139,6 +3143,7 @@ impl WorkspaceView {
             ssh_auth_response,
             ssh_remember_password: false,
             ssh_connecting: None,
+            ssh_toolchain_checked: false,
             transfers: HashMap::new(),
             remote_browser_host: None,
             remote_browser_path: None,
@@ -5034,6 +5039,7 @@ impl WorkspaceView {
         self.settings_notice = None;
         self.sync_tab_activity(cx);
         self.refresh_ssh_hosts(window, cx);
+        self.check_system_ssh(window, cx);
         cx.notify();
     }
 
@@ -5044,6 +5050,71 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.open_hosts_manager(window, cx);
+    }
+
+    /// One advisory probe of the system OpenSSH client.
+    ///
+    /// The host screen is where a missing or ancient client becomes actionable, so the alert
+    /// lives there. It runs off the UI thread through `SshService::capabilities` and never blocks
+    /// the screen; after the first visit the result is remembered for this window.
+    fn check_system_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ssh_toolchain_checked {
+            return;
+        }
+        self.ssh_toolchain_checked = true;
+        let receiver = match self.services.ssh.capabilities() {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.push_toast(
+                    "Could not check OpenSSH",
+                    format!("{error}. Install OpenSSH and make sure `ssh` is on PATH."),
+                    NotificationLevel::Warning,
+                    None,
+                );
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = receiver.recv_async().await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match outcome {
+                    Ok(Ok(capabilities)) => {
+                        let version = capabilities.version.trim().to_owned();
+                        if let Some((major, minor)) = openssh_version(&version)
+                            && (major, minor) < MINIMUM_OPENSSH
+                        {
+                            this.push_toast(
+                                "OpenSSH is out of date",
+                                format!(
+                                    "Found {version}. OpenSSH 8.0 or newer is recommended for \
+                                     reliable SSH sessions."
+                                ),
+                                NotificationLevel::Warning,
+                                None,
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.push_toast(
+                            "OpenSSH client not found",
+                            format!("{error}. Install OpenSSH and make sure `ssh` is on PATH."),
+                            NotificationLevel::Error,
+                            None,
+                        );
+                    }
+                    Err(_) => {
+                        this.push_toast(
+                            "Could not check OpenSSH",
+                            "The SSH capability worker stopped unexpectedly.",
+                            NotificationLevel::Warning,
+                            None,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
     }
 
     fn open_history_action(
@@ -6391,13 +6462,28 @@ impl WorkspaceView {
         };
         self.remote_connecting = Some(host.id.clone());
         cx.notify();
+        // A session that already runs on a remote daemon should reach another host from that
+        // machine. `ssh -J` makes the proxy the origin of the second hop without adding a
+        // daemon-side SSH service.
+        let proxy = self
+            .active_session_remote_host()
+            .filter(|proxy| proxy.id != host.id);
+        if let Some(proxy) = proxy.as_ref() {
+            tracing::info!(
+                host = %host.id,
+                proxy = %proxy.id,
+                "opening a remote host through the active remote session"
+            );
+        }
         let services = Arc::clone(&self.services);
         let (sender, receiver) = flume::bounded(1);
         let host_for_thread = host.clone();
+        let proxy_for_thread = proxy.clone();
         let spawn = std::thread::Builder::new()
             .name("nexus-remote-connect".to_owned())
             .spawn(move || {
-                let _ = sender.send(services.remote_client(&host_for_thread));
+                let _ = sender
+                    .send(services.remote_client_via(proxy_for_thread.as_ref(), &host_for_thread));
             });
         if let Err(error) = spawn {
             self.remote_connecting = None;
@@ -6565,6 +6651,19 @@ impl WorkspaceView {
                 SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
                 SessionEndpoint::Local => None,
             })
+    }
+
+    /// The inventory entry for the active session's remote daemon, if the session has one.
+    fn active_session_remote_host(&self) -> Option<nexus_client::RemoteHost> {
+        let SessionEndpoint::RemoteDaemon { host_id } =
+            &self.sessions.get(self.active_session)?.endpoint
+        else {
+            return None;
+        };
+        self.remote_hosts
+            .iter()
+            .find(|host| &host.id == host_id)
+            .cloned()
     }
 
     /// Restore a dormant tab whose owning session lives on a remote daemon. The archived screen
@@ -8656,7 +8755,6 @@ impl WorkspaceView {
         self.closing_tabs.push(ClosingTabGhost {
             index,
             session_id: tab.session_id,
-            color: tab.color,
             title: ghost_title,
             width: ghost_width,
             presence: SpringValue::new(1.0, close),
@@ -8901,7 +8999,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let zoom = self.config.appearance.zoom;
-        self.open_session_switcher(point(px(96.0 * zoom), px(44.0 * zoom)), window, cx);
+        let inset = traffic_light_inset(window, zoom);
+        self.open_session_switcher(point(px(inset + 14.0 * zoom), px(44.0 * zoom)), window, cx);
     }
 
     fn new_session_action(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
@@ -13187,8 +13286,11 @@ impl WorkspaceView {
             .sessions
             .get(self.active_session)
             .map_or("Session", |session| session.label.as_str());
+        // Content-sized so a short name like `Main` does not eat tab space, with a hard cap so a
+        // long label never pushes the strip aside. The chevron is gone, so the icon, gaps, dot
+        // and padding are all that remain around the text.
         let characters = label.chars().count().min(22) as f32;
-        (characters * 7.2 + 74.0).clamp(122.0, 246.0) * zoom
+        (characters * 8.2 + 64.0).clamp(96.0, 200.0) * zoom
     }
 
     /// Rex-style session selector: the leftmost pill in the tab strip. Clicking it opens the
@@ -13213,23 +13315,24 @@ impl WorkspaceView {
         } else {
             Palette::accent()
         };
+        let switcher_open = self.session_switcher.is_some();
         div()
             .id("workspace-session-pill")
             .group("workspace-session-pill")
             .flex()
             .items_center()
-            .gap_1p5()
-            .h(px(30.0 * zoom))
+            .gap_2()
+            .h(px(34.0 * zoom))
             .w(px(width))
             .max_w(px(width))
-            .my(px(5.0 * zoom))
-            .mr(px(6.0 * zoom))
-            .px(px(9.0 * zoom))
+            .my(px(3.0 * zoom))
+            .mr(px(8.0 * zoom))
+            .px(px(12.0 * zoom))
             .flex_shrink_0()
-            .rounded_lg()
-            .bg(Palette::surface_muted())
+            .rounded_full()
+            .when(switcher_open, |this| this.bg(Palette::surface_muted()))
             .cursor_pointer()
-            .hover(|this| this.bg(Palette::surface()))
+            .hover(|this| this.bg(Palette::surface_muted()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -13238,14 +13341,23 @@ impl WorkspaceView {
                     if this.session_switcher.is_some() {
                         this.close_session_switcher(window, cx);
                     } else {
-                        this.open_session_switcher(event.position, window, cx);
+                        // Anchor the panel to the pill's left edge, not to wherever inside the
+                        // pill the pointer happened to land; the two surfaces read as one menu.
+                        let zoom = this.config.appearance.zoom;
+                        let inset = traffic_light_inset(window, zoom);
+                        this.open_session_switcher(
+                            point(px(inset + 14.0 * zoom), event.position.y),
+                            window,
+                            cx,
+                        );
                     }
                 }),
             )
             .child(div().flex_shrink_0().child(tab_kind_icon(
-                TabKindIcon::Terminal,
+                TabKindIcon::Workspace,
                 1,
-                zoom * 0.92,
+                zoom * 1.12,
+                Palette::muted(),
             )))
             .child(
                 div()
@@ -13253,7 +13365,7 @@ impl WorkspaceView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.5 * zoom))
+                    .text_size(px(13.0 * zoom))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(Palette::foreground())
                     .child(label),
@@ -13267,16 +13379,10 @@ impl WorkspaceView {
                         .bg(dot_color),
                 )
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(10.0 * zoom))
-                    .text_color(Palette::faint())
-                    .child("⌄"),
-            )
             .into_any_element()
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_tab = self.active_tab;
         let zoom = self.config.appearance.zoom;
@@ -13307,15 +13413,25 @@ impl WorkspaceView {
         };
         let traffic_inset = traffic_light_inset(window, zoom);
         let side_button_width = 38.0 * zoom;
+        // The `+` is a 30 pt box with 4 pt side margins; it trails the strip and is part of the
+        // tab area budget rather than a fixed right-side control.
+        let plus_slot_width = 38.0 * zoom;
         let session_pill_width = px(self.session_pill_width(zoom));
+        // Reserve only what sits outside the tab area: traffic lights, the session pill and its
+        // right margin, the Hosts and palette buttons, the minimum draggable gap and the native
+        // caption buttons. `available_width` is then the whole plane where tabs and the trailing
+        // `+` may live, so the strip can run almost to the corner icons instead of stopping at
+        // the old over-reserved margin. The `+` is subtracted once below, never twice.
         let fixed_width = traffic_inset
             + f32::from(session_pill_width)
-            + (38.0 + 38.0 + 38.0 + 34.0 + 34.0) * zoom
+            + 8.0 * zoom
+            + (side_button_width + 42.0 + 8.0) * zoom
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
         let visible_tab_count = visible_tabs.len();
-        let tab_width = tab_slot_width(visible_tab_count, available_width, zoom);
+        let strip_max = f32::from(pixels_max(available_width - px(plus_slot_width), px(0.0)));
+        let tab_width = tab_slot_width(visible_tab_count, px(strip_max), zoom);
         let seed_at_target = !self.tab_widths_seeded;
         let mut tab_widths = HashMap::new();
         for tab_id in &tab_ids {
@@ -13332,13 +13448,51 @@ impl WorkspaceView {
         self.tab_widths
             .retain(|tab_id, _| self.tabs.iter().any(|tab| tab.id == *tab_id));
         self.tab_widths_seeded = true;
+        // Keep the requested tab in view without snapping a manual trackpad scroll back. The
+        // strip keeps the minimum slot width once the window is full; new tabs therefore push
+        // the content wider instead of shrinking every pill. The offset is a spring, so a tab
+        // inserted mid-strip slides left/right instead of jumping.
+        let content_width = visible_tab_count as f32 * (f32::from(tab_width) + 2.0 * zoom);
+        let viewport = content_width.min(strip_max);
+        let max_scroll = (content_width - viewport).max(0.0);
+        self.tab_scroll_limit.set(max_scroll);
+        if self.tab_scroll_spring.position() < -max_scroll {
+            self.tab_scroll_spring.set_position(-max_scroll);
+        } else if self.tab_scroll_spring.position() > 0.0 {
+            self.tab_scroll_spring.set_position(0.0);
+        }
+        if let Some(target_global) = self.tab_scroll_target.get()
+            && let Some(position) = visible_tabs
+                .iter()
+                .position(|index| *index == target_global)
+        {
+            let item_left = position as f32 * (f32::from(tab_width) + 2.0 * zoom);
+            let item_right = item_left + f32::from(tab_width);
+            let current = self.tab_scroll_spring.position();
+            let mut target = current;
+            if item_left + current < 0.0 {
+                target = -item_left;
+            } else if item_right + current > viewport {
+                target = viewport - item_right;
+            }
+            let target = target.clamp(-max_scroll, 0.0);
+            self.tab_scroll_spring.set_target(target, reduce_motion);
+        }
+        let scroll_running = self.tab_scroll_spring.step(reduce_motion);
+        if scroll_running {
+            tab_motion = true;
+        }
+        if self.tab_scroll_target.get().is_some() && !tab_motion && !scroll_running {
+            self.tab_scroll_target.set(None);
+        }
         if tab_motion {
             window.request_animation_frame();
         }
-        let tab_gutter = if tab_width < px(120.0 * zoom) {
+        let tab_offset = self.tab_scroll_spring.position();
+        let tab_gutter = if tab_width < px(100.0 * zoom) {
             (24.0 * zoom, 26.0 * zoom)
         } else {
-            (52.0 * zoom, 48.0 * zoom)
+            (30.0 * zoom, 30.0 * zoom)
         };
         let tab_drag_active = self.tab_drag.is_some();
         div()
@@ -13410,19 +13564,29 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .flex_shrink_0()
-                    .max_w(pixels_max(
-                        available_width - px(38.0 * zoom),
-                        px(0.0),
-                    ))
+                    .w(px(viewport))
                     .min_w_0()
-                    .h(px(30.0 * zoom))
-                    .my(px(5.0 * zoom))
-                    .p(px(2.0 * zoom))
-                    .rounded_lg()
-                    .bg(Palette::surface_muted())
-                    .border_1()
-                    .border_color(Palette::border())
+                    .h(px(34.0 * zoom))
+                    .my(px(3.0 * zoom))
                     .overflow_hidden()
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let delta = event.delta.pixel_delta(px(34.0));
+                        let dx = if delta.x.abs() > px(0.0) {
+                            delta.x
+                        } else {
+                            delta.y
+                        };
+                        if dx == px(0.0) {
+                            return;
+                        }
+                        let limit = this.tab_scroll_limit.get();
+                        let next =
+                            (this.tab_scroll_spring.position() + f32::from(dx)).clamp(-limit, 0.0);
+                        this.tab_scroll_spring.set_position(next);
+                        this.tab_scroll_target.set(None);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .on_drag_move::<TabDragPayload>(cx.listener(
                         move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
                             let (dragged_tab_id, dragged_width) = {
@@ -13459,7 +13623,7 @@ impl WorkspaceView {
                             }
 
                             let pointer_x = event.event.position.x;
-                            let strip_left = event.bounds.origin.x;
+                            let strip_left = event.bounds.origin.x - px(tab_offset);
                             let mut terminal_right = strip_left;
                             for _ in 0..visible.len() {
                                 terminal_right += tab_width;
@@ -13524,7 +13688,15 @@ impl WorkspaceView {
                             cx.notify();
                         },
                     ))
-                    .children({
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .flex_shrink_0()
+                            .left(px(tab_offset))
+                            .children({
                         let mut tab_slots: Vec<AnyElement> = Vec::new();
                         let session_id = self.active_session_id();
                         for index in self.visible_tab_indices() {
@@ -13607,8 +13779,11 @@ impl WorkspaceView {
                                                 | ConnectionStatus::Reconnecting
                                         )
                                 }));
+                        let connection_active = !dormant
+                            && matches!(status, SessionStatus::Starting | SessionStatus::Ready);
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
                         let tab_color = tab.color;
+                        let icon_color = tab_icon_color(tab_color, remote, connection_active);
                         let tab_id = tab.id;
                         let dragging_source = self
                             .tab_drag
@@ -13629,7 +13804,13 @@ impl WorkspaceView {
                             // closing ghost can fade that gap to zero in step with its width.
                             .mr(px(2.0 * zoom))
                             .overflow_hidden()
-                            .rounded_md()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected {
+                                rgba_opacity(Palette::foreground(), 0.08)
+                            } else {
+                                rgba_opacity(Palette::foreground(), 0.0)
+                            })
                             .cursor_pointer()
                             .text_size(px(
                                 TextScale::from_ui_font_size(
@@ -13642,15 +13823,10 @@ impl WorkspaceView {
                             } else {
                                 Palette::muted()
                             })
-                            .when(selected, |this| {
-                                this.bg(Palette::surface())
-                                    .border_1()
-                                    .border_color(rgba_opacity(Palette::foreground(), 0.10))
-                            })
-                            // A user colour is the outline of the whole tab, not a strip inside
-                            // it; it wins over the neutral selected border.
-                            .when_some(tab_color.strip(), |this, strip| {
-                                this.border_1().border_color(strip)
+                            .bg(if selected {
+                                Palette::surface()
+                            } else {
+                                rgba_opacity(Palette::foreground(), 0.035)
                             })
                             .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
                             .when(dragging_source, |this| this.opacity(0.0))
@@ -13785,6 +13961,7 @@ impl WorkspaceView {
                                                     icon_kind,
                                                     leaf_count,
                                                     zoom,
+                                                    icon_color,
                                                 ))
                                             }),
                                     )
@@ -13812,7 +13989,14 @@ impl WorkspaceView {
                                     .min_w(px(tab_gutter.1))
                                     .pl(px(2.0 * zoom))
                                     .pr(px(2.0 * zoom))
-                                    .when(draft, |this| this.child("✎"))
+                                    .when(draft, |this| {
+                                        this.child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .opacity(0.55)
+                                                .child("✎"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(("close-tab-button", index))
@@ -13822,8 +14006,8 @@ impl WorkspaceView {
                                             .size(px(22.0 * zoom))
                                             .rounded_md()
                                             .text_size(px(15.0 * zoom))
-                                            .text_color(Palette::faint())
-                                            .opacity(if selected { 0.72 } else { 0.0 })
+                                            .text_color(Palette::muted())
+                                            .opacity(if selected { 0.55 } else { 0.0 })
                                             .group_hover(tab_group, |this| {
                                                 this.opacity(1.0).text_color(Palette::foreground())
                                             })
@@ -13859,6 +14043,7 @@ impl WorkspaceView {
                         }
                         tab_slots
                     })
+                    )
             )
             .child(
                 div()
@@ -13893,7 +14078,7 @@ impl WorkspaceView {
                 div()
                     .id("workspace-tab-gap")
                     .flex_1()
-                    .min_w(px(24.0 * zoom))
+                    .min_w(px(8.0 * zoom))
                     .h_full()
                     .when(!tab_drag_active, |this| {
                         this.window_control_area(WindowControlArea::Drag)
@@ -14048,6 +14233,12 @@ impl WorkspaceView {
                     TabKindIcon::Terminal
                 };
                 let leaf_count = tab.group.leaf_count();
+                let connection_active = !pane.is_dormant()
+                    && matches!(
+                        pane.status(),
+                        SessionStatus::Starting | SessionStatus::Ready
+                    );
+                let icon_color = tab_icon_color(tab.color, remote, connection_active);
                 (
                     index,
                     tab.id,
@@ -14057,6 +14248,7 @@ impl WorkspaceView {
                     icon_kind,
                     leaf_count,
                     pane.tab_activity(),
+                    icon_color,
                 )
             })
             .collect::<Vec<_>>();
@@ -14100,7 +14292,9 @@ impl WorkspaceView {
             }))
             .child(session_pill);
         let session_id = self.active_session_id();
-        for (index, tab_id, title, color, pinned, icon_kind, leaf_count, activity) in rows {
+        for (index, tab_id, title, color, pinned, icon_kind, leaf_count, activity, icon_color) in
+            rows
+        {
             for ghost in self
                 .closing_tabs
                 .iter()
@@ -14120,6 +14314,12 @@ impl WorkspaceView {
                     .h(px(28.0 * zoom))
                     .px_2()
                     .rounded_md()
+                    .border_1()
+                    .border_color(if selected {
+                        rgba_opacity(Palette::foreground(), 0.08)
+                    } else {
+                        rgba_opacity(Palette::foreground(), 0.0)
+                    })
                     .cursor_pointer()
                     .overflow_hidden()
                     .text_size(px(TextScale::from_ui_font_size(
@@ -14131,20 +14331,12 @@ impl WorkspaceView {
                     } else {
                         Palette::muted()
                     })
-                    .when(selected, |this| {
-                        this.bg(Palette::surface())
-                            .border_1()
-                            .border_color(rgba_opacity(Palette::foreground(), 0.10))
-                    })
+                    .when(selected, |this| this.bg(Palette::surface()))
                     .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
-                    .when_some(color.strip(), |this, strip| {
-                        // The vertical rail uses the same outline language as the strip.
-                        this.border_1().border_color(strip)
-                    })
                     .child(
                         div()
                             .flex_shrink_0()
-                            .child(tab_kind_icon(icon_kind, leaf_count, zoom)),
+                            .child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color)),
                     )
                     .when(activity != TabActivity::Idle, |this| {
                         this.child(
@@ -14174,8 +14366,8 @@ impl WorkspaceView {
                             .size(px(18.0 * zoom))
                             .rounded_sm()
                             .text_size(px(13.0 * zoom))
-                            .text_color(Palette::faint())
-                            .opacity(if selected { 0.72 } else { 0.0 })
+                            .text_color(Palette::muted())
+                            .opacity(if selected { 0.55 } else { 0.0 })
                             .group_hover(format!("vertical-tab-group-{index}"), |this| {
                                 this.opacity(1.0).text_color(Palette::foreground())
                             })
@@ -14240,7 +14432,7 @@ impl WorkspaceView {
                     .build(window, cx)
             })
             .child(action_icon(
-                include_bytes!("../assets/icons/session.svg"),
+                include_bytes!("../assets/icons/workspace.svg"),
                 14.0 * zoom,
             ))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -16288,8 +16480,8 @@ impl WorkspaceView {
             return div().into_any_element();
         };
         let viewport = window.viewport_size();
-        let width = px(238.0);
-        let estimated_height = px(420.0);
+        let width = px(268.0);
+        let estimated_height = px(470.0);
         let left = clamp_pixels(
             switcher.anchor.x - px(14.0),
             px(8.0),
@@ -16376,7 +16568,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(34.0))
+                    .h(px(36.0))
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -16415,12 +16607,12 @@ impl WorkspaceView {
                             cx.notify();
                         }),
                     )
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child(div().flex_shrink_0().child(if endpoint_remote {
-                        tab_kind_icon(TabKindIcon::Ssh, 1, 1.0)
+                        tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent())
                     } else {
-                        tab_kind_icon(TabKindIcon::Terminal, 1, 1.0)
+                        tab_kind_icon(TabKindIcon::Workspace, 1, 1.0, Palette::muted())
                     }))
                     .child(
                         div()
@@ -16469,7 +16661,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(34.0))
+                    .h(px(36.0))
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -16481,7 +16673,7 @@ impl WorkspaceView {
                             this.open_remote_session(&host_id, window, cx);
                         }),
                     )
-                    .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0))
+                    .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent()))
                     .child(
                         div()
                             .flex_1()
@@ -16538,8 +16730,8 @@ impl WorkspaceView {
             .left(left)
             .top(top)
             .w(width)
-            .max_h(px(460.0))
-            .rounded_xl()
+            .max_h(px(500.0))
+            .rounded_2xl()
             .overflow_hidden()
             .border_1()
             .border_color(rgba_opacity(Palette::foreground(), 0.12))
@@ -16577,8 +16769,8 @@ impl WorkspaceView {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .h(px(30.0))
-                    .rounded_md()
+                    .h(px(32.0))
+                    .rounded_xl()
                     .bg(Palette::surface())
                     .child(
                         div()
@@ -16590,17 +16782,26 @@ impl WorkspaceView {
                         div().flex_1().min_w_0().child(
                             Input::new(&self.session_filter)
                                 .appearance(false)
-                                .text_size(px(11.5)),
+                                .text_size(px(12.0)),
                         ),
                     ),
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .mt_2()
                     .px_2()
                     .pb_1()
-                    .text_size(px(9.5))
+                    .text_size(px(10.0))
                     .text_color(Palette::faint())
+                    .child(tab_kind_icon(
+                        TabKindIcon::Workspace,
+                        1,
+                        0.9,
+                        Palette::faint(),
+                    ))
                     .child("This Mac"),
             )
             .child(
@@ -16609,7 +16810,7 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .h(px(
-                        f32::from(u16::try_from(rows.len().min(9)).unwrap_or(9)) * 34.0
+                        f32::from(u16::try_from(rows.len().min(9)).unwrap_or(9)) * 36.0
                     ))
                     .overflow_y_scrollbar()
                     .children(rows),
@@ -16622,7 +16823,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(32.0))
+                    .h(px(34.0))
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -16632,7 +16833,12 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(tab_kind_icon(TabKindIcon::Terminal, 1, 0.92))
+                            .child(tab_kind_icon(
+                                TabKindIcon::Workspace,
+                                1,
+                                1.0,
+                                Palette::faint(),
+                            ))
                             .child("New Session"),
                     )
                     .child(
@@ -16753,7 +16959,7 @@ impl WorkspaceView {
             .w(panel_width)
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded_2xl()
             .border_1()
             .border_color(rgba_opacity(Palette::foreground(), 0.12))
             .bg(Palette::surface_raised())
@@ -16769,7 +16975,7 @@ impl WorkspaceView {
                     .items_center()
                     .h(px(34.0))
                     .px_2()
-                    .rounded_md()
+                    .rounded_xl()
                     .border_1()
                     .border_color(if error.is_some() {
                         Palette::danger()
@@ -17247,7 +17453,7 @@ impl WorkspaceView {
                     .max_h(px(480.0))
                     .flex()
                     .flex_col()
-                    .rounded_lg()
+                    .rounded_2xl()
                     .border_1()
                     .border_color(rgba_opacity(Palette::foreground(), 0.12))
                     .bg(rgba_opacity(Palette::surface(), 0.97))
@@ -17258,14 +17464,17 @@ impl WorkspaceView {
                     })
                     .child(
                         div()
+                            .mx(px(8.0))
+                            .mt(px(8.0))
+                            .mb(px(4.0))
                             .flex()
                             .items_center()
                             .gap_2()
-                            .h(px(40.0))
+                            .h(px(38.0))
                             .flex_shrink_0()
                             .px_3()
-                            .border_b_1()
-                            .border_color(Palette::border())
+                            .rounded_xl()
+                            .bg(Palette::background())
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -18513,7 +18722,7 @@ impl WorkspaceView {
                     .p_3()
                     .child(
                         div()
-                            .rounded_lg()
+                            .rounded_full()
                             .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border())
@@ -18549,7 +18758,7 @@ impl WorkspaceView {
                                         .gap_2()
                                         .h(px(32.0))
                                         .px_2()
-                                        .rounded_lg()
+                                        .rounded_xl()
                                         .cursor_pointer()
                                         .text_size(px(12.0))
                                         .text_color(if active {
@@ -18987,7 +19196,7 @@ impl WorkspaceView {
                 .cursor_pointer()
                 .child(
                     div()
-                        .rounded(px(12.0))
+                        .rounded(px(16.0))
                         .p(px(1.5))
                         .bg(if selected {
                             Palette::accent()
@@ -18998,7 +19207,7 @@ impl WorkspaceView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .rounded(px(10.0))
+                                .rounded(px(12.0))
                                 .border_1()
                                 .border_color(border)
                                 .bg(background)
@@ -19783,7 +19992,7 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .w_full()
-            .rounded_xl()
+            .rounded_2xl()
             .border_1()
             .border_color(Palette::border())
             .bg(Palette::surface())
@@ -20416,7 +20625,7 @@ impl WorkspaceView {
                 .child(
                     div()
                         .mt_4()
-                        .rounded_lg()
+                        .rounded_2xl()
                         .border_1()
                         .border_color(Palette::border())
                         .bg(Palette::surface())
@@ -20874,7 +21083,7 @@ impl WorkspaceView {
                 .child(
                     div()
                         .mt_5()
-                        .rounded_lg()
+                        .rounded_2xl()
                         .border_1()
                         .border_color(Palette::border())
                         .bg(Palette::surface())
@@ -22617,6 +22826,10 @@ impl Render for WorkspaceView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
+                                    // The overlay sits above the session pill. Without stopping
+                                    // here, the same press would also reach the pill after the
+                                    // switcher closed and immediately reopen it.
+                                    cx.stop_propagation();
                                     this.close_session_switcher(window, cx);
                                 }),
                             )
@@ -23067,6 +23280,7 @@ enum TabKindIcon {
     Terminal,
     Ssh,
     Project,
+    Workspace,
 }
 
 /// Colour of the tab activity dot. Running is the accent (blue in every bundled theme),
@@ -23081,15 +23295,36 @@ fn tab_activity_color(activity: TabActivity) -> gpui::Rgba {
     }
 }
 
-fn tab_kind_icon(kind: TabKindIcon, leaf_count: usize, zoom: f32) -> impl IntoElement {
+/// Resolve the glyph tint for a tab.
+///
+/// The rule matches Rex: a disconnected SSH host is neutral even when it carries a user colour;
+/// a connected SSH host uses the user colour or the theme accent; local tabs (including tabs of a
+/// remote daemon session) use the user colour or the neutral faint tone.
+fn tab_icon_color(tab_color: TabColor, is_ssh_host: bool, connected: bool) -> gpui::Rgba {
+    if is_ssh_host && !connected {
+        return Palette::faint();
+    }
+    if let Some(tint) = tab_color.tint() {
+        return tint;
+    }
+    if is_ssh_host {
+        Palette::accent()
+    } else {
+        Palette::faint()
+    }
+}
+
+fn tab_kind_icon(
+    kind: TabKindIcon,
+    leaf_count: usize,
+    zoom: f32,
+    color: gpui::Rgba,
+) -> impl IntoElement {
     let data: &'static [u8] = match kind {
         TabKindIcon::Terminal => include_bytes!("../assets/icons/session.svg"),
         TabKindIcon::Ssh => include_bytes!("../assets/icons/ssh.svg"),
         TabKindIcon::Project => include_bytes!("../assets/icons/tab-project.svg"),
-    };
-    let color = match kind {
-        TabKindIcon::Ssh => Palette::accent(),
-        TabKindIcon::Terminal | TabKindIcon::Project => Palette::faint(),
+        TabKindIcon::Workspace => include_bytes!("../assets/icons/workspace.svg"),
     };
     let mut stack = div()
         .relative()
@@ -23135,7 +23370,7 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
         .mr(px(2.0 * zoom * presence))
         .overflow_hidden()
         .whitespace_nowrap()
-        .rounded_md()
+        .rounded_full()
         .bg(Palette::surface())
         .opacity(presence)
         .child(
@@ -23148,10 +23383,6 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
                 .text_color(Palette::muted())
                 .child(ghost.title.clone()),
         )
-        .when_some(ghost.color.strip(), |this, strip| {
-            // The disappearing pill keeps its custom outline while it fades.
-            this.border_1().border_color(strip)
-        })
         .into_any_element()
 }
 
@@ -23178,9 +23409,6 @@ fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
                 .text_color(Palette::muted())
                 .child(ghost.title.clone()),
         )
-        .when_some(ghost.color.strip(), |this, strip| {
-            this.border_1().border_color(strip)
-        })
         .into_any_element()
 }
 
@@ -23333,27 +23561,46 @@ fn tab_title_layout(
     rendered
 }
 
+/// Minimum system OpenSSH the app recommends. `ControlMaster` and `ProxyJump` are the features
+/// that make remote sessions reliable; older clients still work but get an advisory toast.
+const MINIMUM_OPENSSH: (u32, u32) = (8, 0);
+
+/// Parse the first numeric `major.minor` after the `OpenSSH` marker.
+///
+/// macOS reports `OpenSSH_9.8p1, LibreSSL ...`; Windows reports
+/// `OpenSSH_for_Windows_9.5p1, LibreSSL ...`. Both yield `(9, 8)` and `(9, 5)`.
+fn openssh_version(value: &str) -> Option<(u32, u32)> {
+    let marker = value.find("OpenSSH")?;
+    let rest = &value[marker..];
+    let digits = rest.find(|character: char| character.is_ascii_digit())?;
+    let token = rest[digits..]
+        .split(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .next()?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor))
+}
+
 /// Content-sized tab slot width (Rex model).
 ///
 /// A tab wants a comfortable reading width and only shrinks when the window cannot hold that
 /// width for every visible slot. The rest of the titlebar stays blank and draggable instead of
-/// stretching the pills. The inline `+` and the inter-slot gaps are subtracted first so the last
-/// slot's right edge and close cross never clip.
+/// stretching the pills. `strip_width` is the space owned by the pills alone (the trailing `+`
+/// was already removed from the area budget); inter-slot gaps are subtracted so the last slot's
+/// right edge and close cross never clip.
 #[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
-fn tab_slot_width(visible_tab_count: usize, available_width: Pixels, zoom: f32) -> Pixels {
+fn tab_slot_width(visible_tab_count: usize, strip_width: Pixels, zoom: f32) -> Pixels {
     if visible_tab_count == 0 {
         return px(0.0);
     }
-    let preferred_tab_width = px(176.0 * zoom);
+    let preferred_tab_width = px(192.0 * zoom);
     let gap_budget = px(visible_tab_count.saturating_sub(1) as f32 * 2.0 * zoom);
-    let tabs_available = pixels_max(
-        available_width - px(38.0 * zoom) - gap_budget - px(2.0 * zoom),
-        px(0.0),
-    );
+    let tabs_available = pixels_max(strip_width - gap_budget, px(0.0));
     let fitted = tabs_available / visible_tab_count as f32;
     clamp_pixels(
         fitted.min(preferred_tab_width),
-        px(44.0 * zoom),
+        px(64.0 * zoom),
         px(244.0 * zoom),
     )
 }
@@ -23898,7 +24145,7 @@ fn language_row(
             div()
                 .flex()
                 .w(px(260.0))
-                .rounded_lg()
+                .rounded_full()
                 .border_1()
                 .border_color(Palette::border())
                 .bg(Palette::background())
@@ -23956,7 +24203,7 @@ fn running_command_layout_row(
             div()
                 .flex()
                 .w(px(300.0))
-                .rounded_lg()
+                .rounded_full()
                 .border_1()
                 .border_color(Palette::border())
                 .bg(Palette::background())
@@ -24018,7 +24265,7 @@ fn cursor_style_row(
             div()
                 .flex()
                 .w(px(300.0))
-                .rounded_lg()
+                .rounded_full()
                 .border_1()
                 .border_color(Palette::border())
                 .bg(Palette::background())
@@ -24053,7 +24300,7 @@ fn running_command_layout_option(
     div()
         .id(id)
         .flex_1()
-        .rounded_md()
+        .rounded_full()
         .px_3()
         .py_2()
         .cursor_pointer()
@@ -24486,7 +24733,7 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .rounded_md()
+                .rounded_xl()
                 .border_1()
                 .border_color(Palette::border())
                 .bg(Palette::surface())
@@ -25678,19 +25925,19 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, PaletteEntry, PaneId, SettingsSection, SplitAxis, SshTabPresence, TabColor,
-        ai_provider_selection_label, closing_divider_factor, command_palette_matches,
+        FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis, SshTabPresence,
+        TabColor, ai_provider_selection_label, closing_divider_factor, command_palette_matches,
         custom_action_matches, default_floating_rect, displayed_ssh_host_platform,
         ellipsize_middle, ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
         floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
         hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
-        layout_batch_key, lerp_floating_rect, maximize_transition_rects, pane_header_fit,
-        parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
-        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        layout_batch_key, lerp_floating_rect, maximize_transition_rects, openssh_version,
+        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout,
+        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
         settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
-        tail_tab_title, vertical_tab_drop_index,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_icon_color,
+        tab_slot_width, tail_tab_title, vertical_tab_drop_index,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -26075,23 +26322,37 @@ mod tests {
     }
 
     #[test]
+    fn openssh_version_parses_macos_and_windows_strings() {
+        assert_eq!(
+            openssh_version("OpenSSH_9.8p1, LibreSSL 3.3.6"),
+            Some((9, 8))
+        );
+        assert_eq!(
+            openssh_version("OpenSSH_for_Windows_9.5p1, LibreSSL 3.4.6"),
+            Some((9, 5))
+        );
+        assert_eq!(openssh_version("OpenSSH_7.9"), Some((7, 9)));
+        assert_eq!(openssh_version("not an ssh client"), None);
+    }
+
+    #[test]
     fn tab_slot_width_holds_the_preferred_width_then_shrinks_with_the_window() {
         let wide = px(2000.0);
         for count in [1, 2, 6] {
             assert!(
-                (f32::from(tab_slot_width(count, wide, 1.0)) - 176.0).abs() < 0.01,
-                "count {count} should keep the preferred 176 px"
+                (f32::from(tab_slot_width(count, wide, 1.0)) - 192.0).abs() < 0.01,
+                "count {count} should keep the preferred 192 px"
             );
         }
         let twelve = f32::from(tab_slot_width(12, wide, 1.0));
-        assert!(twelve < 176.0 && twelve > 44.0, "12 tabs shrink: {twelve}");
+        assert!(twelve < 192.0 && twelve > 64.0, "12 tabs shrink: {twelve}");
         let six_narrow = f32::from(tab_slot_width(6, px(600.0), 1.0));
-        assert!((six_narrow - 550.0 / 6.0).abs() < 0.01);
+        assert!((six_narrow - 590.0 / 6.0).abs() < 0.01);
         let twelve_narrow = f32::from(tab_slot_width(12, px(600.0), 1.0));
-        assert!((twelve_narrow - 538.0 / 12.0).abs() < 0.01);
-        assert!((f32::from(tab_slot_width(1, px(40.0), 1.0)) - 44.0).abs() < 0.01);
+        assert!((twelve_narrow - 64.0).abs() < 0.01);
+        assert!((f32::from(tab_slot_width(1, px(40.0), 1.0)) - 64.0).abs() < 0.01);
         assert_eq!(f32::from(tab_slot_width(0, wide, 1.0)), 0.0);
-        assert!((f32::from(tab_slot_width(1, px(5000.0), 2.0)) - 352.0).abs() < 0.01);
+        assert!((f32::from(tab_slot_width(1, px(5000.0), 2.0)) - 384.0).abs() < 0.01);
     }
 
     #[test]
@@ -26321,14 +26582,27 @@ mod tests {
     }
 
     #[test]
-    fn custom_tab_colours_become_a_strip_not_a_background() {
-        assert!(TabColor::Standard.strip().is_none());
+    fn custom_tab_colours_tint_the_icon_not_the_outline() {
+        assert!(TabColor::Standard.tint().is_none());
         for color in TabColor::ALL
             .into_iter()
             .filter(|c| *c != TabColor::Standard)
         {
-            assert!(color.strip().is_some(), "{color:?} lost its strip accent");
+            assert_eq!(
+                color.tint(),
+                Some(color.swatch()),
+                "{color:?} lost its tint"
+            );
         }
+        let neutral = Palette::faint();
+        let accent = Palette::accent();
+        assert_eq!(tab_icon_color(TabColor::Standard, false, false), neutral);
+        assert_eq!(tab_icon_color(TabColor::Standard, true, false), neutral);
+        assert_eq!(tab_icon_color(TabColor::Standard, true, true), accent);
+        let custom = TabColor::Ocean.swatch();
+        assert_eq!(tab_icon_color(TabColor::Ocean, false, false), custom);
+        assert_eq!(tab_icon_color(TabColor::Ocean, true, false), neutral);
+        assert_eq!(tab_icon_color(TabColor::Ocean, true, true), custom);
     }
 
     #[test]

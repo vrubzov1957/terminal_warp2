@@ -9,8 +9,9 @@ pub mod remote;
 pub use remote::{
     HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteFailure,
     RemoteFailureKind, RemoteHost, RemoteHostStore, SshEndpoint, capture_command, check_hosts,
-    connect_endpoint, connect_remote, find_remote_helper, host_matches, linux_helper_candidates,
-    looks_like_endpoint, spawn_remote_helper_updater, update_remote_helper,
+    connect_endpoint, connect_endpoint_via, connect_remote, find_remote_helper, host_matches,
+    linux_helper_candidates, looks_like_endpoint, spawn_remote_helper_updater,
+    update_remote_helper,
 };
 
 use flume::{Receiver, Sender};

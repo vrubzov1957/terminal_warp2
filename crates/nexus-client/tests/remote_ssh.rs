@@ -11,7 +11,7 @@
 //! It proves that a pane created through the tunnel keeps running when the client detaches, and
 //! that a second client reattaches to the same `pane_key` with a fresh snapshot.
 
-use nexus_client::connect_endpoint;
+use nexus_client::{connect_endpoint, connect_endpoint_via};
 use nexus_domain::config::VtEngineKind;
 use nexus_domain::{ShellConfig, TerminalDimensions};
 use nexus_ipc::{PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
@@ -132,6 +132,68 @@ fn remote_pane_survives_detach_and_reattaches() {
     assert!(text.contains("nexus-remote-ok"), "capture was {text:?}");
 
     let _ = second.io.handle.terminate();
+    client.detach_pane(&pane_key);
+    client.close();
+}
+
+/// Proves the app-level `ssh -J <jump>` path, not just a direct connection.
+///
+/// Set the jump host and a target that only exists behind it (the jump host's own loopback is a
+/// good choice):
+///
+/// ```text
+/// NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@jump.example \
+/// NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 \
+///     cargo test -p nexus-client --test remote_ssh -- --nocapture
+/// ```
+///
+/// The target must be reachable from the jump host and its host key must already be in
+/// `known_hosts`, exactly like a real user's first connection. The test then creates a pane and
+/// reads its marker back, which can only happen if the tunnel was opened through the jump.
+#[test]
+fn remote_pane_reaches_a_host_through_the_ssh_jump() {
+    let Ok(proxy) = std::env::var("NEXUS_REMOTE_PROXY_TEST_ENDPOINT") else {
+        eprintln!("skipping ssh jump e2e: NEXUS_REMOTE_PROXY_TEST_ENDPOINT is not set");
+        return;
+    };
+    let target = std::env::var("NEXUS_REMOTE_PROXY_TEST_TARGET")
+        .unwrap_or_else(|_| "ssh://root@127.0.0.2".to_owned());
+    let pane_key = format!("remote-proxy-test-{}", uuid::Uuid::new_v4());
+
+    let client = connect_endpoint_via(&target, Some(&proxy), "nexus-proxy-test")
+        .expect("connect through the ssh jump host");
+    let attached = client
+        .attach_or_create(
+            &pane_key,
+            shell_spec(),
+            launch_settings(),
+            dimensions(),
+            "nexus".to_owned(),
+            PaneMeta::default(),
+        )
+        .expect("spawn remote pane through the jump");
+    assert!(
+        wait_for_text(&attached.io, "nexus-remote-ok"),
+        "pane opened through the jump never printed its marker"
+    );
+
+    let capture = client
+        .capture_pane(&pane_key)
+        .expect("capture pane through the jump");
+    let text = capture.viewport.as_ref().map_or_default(|frame| {
+        frame
+            .lines
+            .iter()
+            .map(nexus_domain::StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    assert!(
+        text.contains("nexus-remote-ok"),
+        "capture through the jump was {text:?}"
+    );
+
+    let _ = attached.io.handle.terminate();
     client.detach_pane(&pane_key);
     client.close();
 }

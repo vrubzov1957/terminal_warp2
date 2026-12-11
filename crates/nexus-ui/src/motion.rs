@@ -46,10 +46,25 @@ impl SpringValue {
         self.state.position
     }
 
+    /// Move the value immediately, for direct manipulation such as a trackpad gesture.
+    ///
+    /// The target follows the position so the next `step` does not pull the value back to a
+    /// stale target; velocity is cleared because the gesture, not the spring, owns the motion.
+    pub fn set_position(&mut self, value: f32) {
+        self.state.position = value;
+        self.state.velocity = 0.0;
+        self.target = value;
+    }
+
     /// Retarget without dropping velocity. Returns `true` when the target actually changed.
     pub fn set_target(&mut self, target: f32, reduce_motion: bool) -> bool {
         if (self.target - target).abs() <= f32::EPSILON {
             return false;
+        }
+        // A spring that sat at its target while the window was idle must start the new motion
+        // from this instant, not integrate the whole idle gap on the first painted frame.
+        if self.settled() {
+            self.last_step = Instant::now();
         }
         self.target = target;
         if reduce_motion {
@@ -67,15 +82,25 @@ impl SpringValue {
             return false;
         }
         let now = Instant::now();
-        let delta = now
+        let elapsed = now
             .saturating_duration_since(self.last_step)
             .as_secs_f32()
-            .min(MAX_SPRING_STEP);
+            .min(0.25);
         self.last_step = now;
-        if delta <= 0.0 {
+        if elapsed <= 0.0 || self.settled() {
             return !self.settled();
         }
-        self.advance(delta)
+        // Integrate the real frame gap in stable 1/60 s chunks. A window that painted slowly
+        // (or a test harness that samples every 600 ms) then reaches the same position a 120 Hz
+        // window would have reached, instead of moving one frame's worth per visible frame.
+        let mut remaining = elapsed;
+        let mut moving = true;
+        while remaining > 0.0 && moving {
+            let delta = remaining.min(MAX_SPRING_STEP);
+            moving = self.advance(delta);
+            remaining -= delta;
+        }
+        moving
     }
 
     /// Integrate one clamped step. Kept separate from `step` so tests can simulate a long idle

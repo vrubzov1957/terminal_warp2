@@ -1,3 +1,35 @@
+# Iteration 166 — Rex tab strip, icon tint, session selector and remote-host routing
+
+- **Tabs.** The strip is a row of capsule pills on the bare titlebar with an always-visible subtle
+  backing and a faint 1 px active outline. Every tab carries the same 1 px border (transparent when
+  inactive), so switching tabs no longer moves the icon or close cross. The close cross and the
+  draft pencil are theme greys. Custom tab colours now tint the leading icon instead of the outline:
+  local and disconnected-SSH icons stay grey by default, a connected SSH icon uses the accent, a
+  custom colour tints local icons and connected SSH icons, and a disconnected SSH icon stays grey.
+  The six custom swatches were re-mixed for a 14 pt glyph (they were tuned for a hairline) and now
+  read as saturated blue, teal, violet, rose, amber and moss on both Rex themes.
+  Preferred width is 192 pt, the measured Rex minimum is 64 pt, and the width never drops below it
+  even with a hundred tabs.
+- **Overflow and scrolling.** Tabs overflow the titlebar and scroll horizontally under the
+  trackpad/Magic Mouse. The offset is a spring in the project's motion style; opening, activating or
+  inserting a tab in the middle animates it fully into view and never clips the newest tab's right
+  edge. The `+` trails the active tab and the tab plane now runs to within 8 pt of the corner
+  controls instead of leaving a reserved hole.
+- **Session selector.** The pill is compact (no chevron, no width inflation for a short name, hard
+  cap for long names), uses the new workspace glyph, has no backing until hover/open, and its picker
+  is left-aligned with the pill. Clicking the pill while the picker is open now closes it.
+- **Rounder surfaces.** The session picker, `Cmd+P` panel and Settings cards use 16 pt corners; the
+  Settings search field, language/running-command segmented controls and the search fields in the
+  picker, command palette and Add Remote Host are capsules; value chips and Settings nav rows use
+  12 pt; the component theme raises its input radius from 6 to 10 pt. Colours stay on `Palette`
+  tokens so every bundled theme, including the Rex import, follows.
+- **Remote hosts.** Opening a host while the active session runs on a remote daemon now builds the
+  tunnel with `ssh -J <active session host>`, so the second hop originates on the remote machine
+  rather than the local one. Cache keys include the proxy. An opt-in e2e test proves the pane opens
+  through a jump host to a target that only exists on that host's loopback.
+- **OpenSSH advisory.** Opening the Hosts screen runs one cheap async `ssh` capability probe and
+  shows a corner toast when the client is missing or older than 8.0; nothing blocks paint.
+
 # Iteration 165 — Rex-parity polish across chrome, capture, remote hosts and settings
 
 - **Chrome.** The pane-header `● Running / Interrupt` dot now uses the same blue accent as the

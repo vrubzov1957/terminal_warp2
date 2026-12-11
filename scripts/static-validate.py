@@ -330,7 +330,8 @@ def iteration_151_contracts() -> None:
         "ellipsize_end",
         "open_git_review_split",
         "closing_tab_slot",
-        "fn strip",
+        # Iteration 166 replaced the outline helper (`strip`) with the icon tint helper.
+        "fn tint",
         "action_icon",
         "apply_component_theme(cx)",
         "split_grow_factors",
@@ -2447,7 +2448,8 @@ def iteration_165_contracts() -> None:
         fail("iteration-165 contract: the top-bar sliders glyph is back")
     for marker in (
         "// Same accent as the active tab's activity dot",
-        "// A user colour is the outline of the whole tab",
+        # Iteration 166 moved the user colour from the tab outline to the tab icon.
+        "fn tab_icon_color",
         "theme-rail-dark-scroll",
         "theme-rail-light-scroll",
         "fn render_remote_add_dialog",
