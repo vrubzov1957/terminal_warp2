@@ -39,6 +39,9 @@ of this change.
 7. **Harness.** `visual_test.py` gained `--window main|settings` and
    `--input-window main|settings`. The app writes `settings-NNNN.png` self-captures; the manifest
    contains `settings_captures` and `input_window`.
+8. **Small-window polish.** The settings content uses `overflow_y_scrollbar`, so the long pages
+   have a visible scrollbar. Search-result rows set `w_full`/`flex_1` on the text column, so a match
+   keeps normal line lengths instead of collapsing into one-character columns.
 
 ## Verification
 

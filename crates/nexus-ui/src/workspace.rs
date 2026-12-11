@@ -18293,7 +18293,7 @@ impl WorkspaceView {
                     .id("settings-scroll")
                     .flex_1()
                     .min_w_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px_10()
                     .py_8()
                     .child(div().w_full().max_w(px(560.0)).child(content)),
@@ -18874,6 +18874,7 @@ impl WorkspaceView {
                 div()
                     .id(("settings-search-result", index))
                     .flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
                     .gap_4()
@@ -18890,9 +18891,12 @@ impl WorkspaceView {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(scale.tab()))
                                     .text_color(Palette::accent())
                                     .child(entry.title),
@@ -18900,6 +18904,8 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .mt_1()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(scale.pane_header()))
                                     .text_color(Palette::muted())
                                     .child(entry.keywords),

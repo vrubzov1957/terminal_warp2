@@ -13,6 +13,9 @@
 - **Animated switches without the open-time flicker.** Switches use a seeded element-local spring:
   already-on rows paint at target on the first frame, and save/apply is debounced 220 ms after the
   last click so persistence does not compete with the motion.
+- **Small settings-screen polish.** The settings content now has a real vertical scrollbar, and
+  search-result rows keep their text at full width instead of collapsing into one-character
+  columns.
 
 # Iteration 160 — layered keymap and optional `init.lua` (implemented after 164)
 

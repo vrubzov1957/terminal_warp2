@@ -389,9 +389,13 @@ mod tests {
 
     #[test]
     fn lua_unbind_removes_the_default_and_is_visible_in_settings() {
+        // The spec table owns the platform default (`cmd-d` on macOS, `ctrl-d` elsewhere).
+        let default_chord = shortcut_spec("split-right")
+            .expect("split-right spec")
+            .default_chord;
         let lua = LuaLayer {
             bindings: vec![Binding::unbind(
-                KeySequence::parse("cmd-d").expect("chord"),
+                KeySequence::parse(default_chord).expect("chord"),
                 None,
                 None,
                 Layer::Lua,
