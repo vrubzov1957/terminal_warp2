@@ -37,6 +37,20 @@
 - **Status dots.** The tab activity dot can no longer be squeezed into an ellipse by a tight tab
   gutter (the icon box and dot are `flex_shrink_0`). The pane-header running dot is now the
   theme's activity green instead of the accent blue; the tab's running dot stays accent blue.
+- **Vertical rail parity.** Vertical tabs now use the same capsule rows as the horizontal strip:
+  the same 1 px selected outline, subtle inactive backing, icon tint, hover fill, close cross,
+  draft pencil and activity dot. The rail background is the common black (`Palette::background()`)
+  instead of the grey `surface_muted`, so the session pill's hover is visible. A new tab unfolds
+  from zero height and fades in; a closing tab collapses through the shared presence spring and a
+  full-height ghost, so rows below slide up without a jump.
+- **One-axis tab drag.** Both strips draw the lifted pill inside the strip and clamp it to a single
+  axis (X for the titlebar, Y for the rail); GPUI's own drag preview is zero-sized, so the old free
+  2D ghost, the 45 px vertical stub and the icon/title swap are gone. The pill keeps the real icon,
+  tint, title, close cross and activity dot; tab tooltips are suppressed while a drag is active;
+  a 2 px accent insertion marker is drawn above the pill at the target slot.
+- **Visual harness.** New `draghold:X1,Y1,X2,Y2` and `release:X,Y` inputs press and glide without
+  releasing, so the harness can capture the lifted tab and insertion marker mid-gesture; `drag:`
+  keeps its one-shot press/glide/release behaviour.
 
 # Iteration 165 — Rex-parity polish across chrome, capture, remote hosts and settings
 

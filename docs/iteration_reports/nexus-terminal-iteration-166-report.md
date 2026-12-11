@@ -1,4 +1,4 @@
-# Iteration 166 report: Rex tab strip, icon tint, session selector, remote-host routing and the line-scroll row grid
+# Iteration 166 report: Rex tab strip, vertical rail parity, one-axis tab drag, session selector, remote-host routing and the line-scroll row grid
 
 **Project:** Nexus Terminal · **Date:** 2026-12-12 · **Working document:**
 `docs/working/nexus-terminal-iteration-166-working.md` · **ADRs:** ADR-0077, ADR-0078, ADR-0079
@@ -92,15 +92,36 @@ tests.
     the accent blue. It now uses `Palette::success()` (the theme's activity green) and a
     `flex_shrink_0` dot; the tab's running dot remains accent blue. Evidence:
     `tmp/visual-166-dots2`.
-16. **Static contracts updated — done.** The iteration-151 `fn strip` marker is now `fn tint`; the
-    iteration-165 outline comment marker is now `fn tab_icon_color`.
-    `scripts/static-validate.py` passes on the current tree.
+16. **Vertical rail matches the horizontal strip — done.** Vertical rows are 34 pt
+    `rounded_full` capsules with the same 1 px selected outline, subtle inactive backing, icon
+    tint, hover fill, close cross, draft pencil, activity dot and connecting spinner as the
+    horizontal pills. The rail background is `Palette::background()` (the common black), not the
+    grey `surface_muted()`, and the session pill has a subtle always-on backing plus a brighter
+    hover fill. Evidence: `tmp/visual-166-vert1`, `tmp/visual-166-vert-hover`,
+    `tmp/visual-166-vert-round`.
+17. **Vertical add and close animate on the shared spring — done.** A new row grows
+    `0 → 34 pt` and fades in through the same `tab_opacity` presence spring as the horizontal
+    strip; its gap grows with it. A removed row is a `ClosingTabGhost` that collapses
+    `34 → 0` and pulls the rows below up smoothly. Evidence: code plus the drag captures.
+18. **Tab drag is one-axis in both strips — done.** GPUI's own drag preview is now zero-sized.
+    The strip draws the lifted pill itself at `pointer - grab - origin`, clamped to the strip, so
+    a horizontal gesture moves only on X and a vertical gesture only on Y. The pill keeps the real
+    icon, tint, title, activity dot and close cross; the old `>_` icon, the 45 pt vertical stub and
+    the free 2D ghost are gone. The grab point comes from GPUI's cursor offset, so the pill stays
+    under the pointer from the first frame. Evidence: `tmp/visual-166-horiz-draghold2`,
+    `tmp/visual-166-vert-draghold4`.
+19. **Drag affordances are explicit — done.** Tab tooltips are suppressed while any tab drag is
+    active, and a 2 px accent insertion line is drawn above the lifted pill at the target slot in
+    both orientations. The visual harness gained `draghold:` and `release:` inputs so a screenshot
+    can catch the gesture mid-flight.
 
 ## Changed and new files
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/nexus-ui/src/workspace.rs` | modified | Tab pill chrome, width budget, spring scroll, icon tint, session pill/picker, settings rounding, OpenSSH probe, pane-header running dot colour, unsquashed tab activity dot |
+| `crates/nexus-ui/src/workspace.rs` | modified | Tab pill chrome, width budget, spring scroll, icon tint, session pill/picker, settings rounding, OpenSSH probe, pane-header running dot colour, unsquashed tab activity dot, vertical capsule rows, vertical presence spring, one-axis drag pill and insertion marker |
+| `crates/nexus-app/src/main.rs` | modified | Visual-harness `draghold:` / `release:` inputs for mid-gesture captures |
+| `scripts/visual_test.py` | modified | Documents the new inputs and enables the `nexus::tab_drag` debug filter |
 | `crates/nexus-ui/src/pane.rs` | modified | Whole-row timeline items, header command band, quantized list viewport, `transcript_line_visual_rows` helper and the quantization test |
 | `crates/nexus-ui/src/motion.rs` | modified | `SpringValue::set_position` and frame-gap-aware `step` for the tab strip |
 | `crates/nexus-ui/src/theme.rs` | modified | Component radius raised to 10 pt / large 14 pt |
@@ -135,17 +156,26 @@ tests.
   fragile; whole-row items plus a whole-row viewport remove the possibility of a cut row.
 - **One advisory OpenSSH probe.** `SshService::capabilities()` already discovers the executable and
   version off the UI thread; the Hosts screen triggers it once, with no modal and no retry loop.
+- **The lifted tab is drawn by the strip, not by GPUI.** `on_drag` keeps pointer capture and the
+  drop target, but its preview is `0 × 0`. The strip renders `tab_drag_pill` at a clamped
+  `pointer - grab - origin` and draws the insertion line last, so the marker stays visible over
+  the pill. This is the one-axis `DraggingTab` contract without a second pointer-capture path.
+- **Vertical presence reuses the horizontal spring.** `tab_opacity` drives both the horizontal
+  width/presence and the vertical row height/opacity, so add/close motion has one source of truth
+  and one set of timing constants.
+- **Vertical rows are capsules, not 8 pt rectangles.** `rounded_full` at 34 pt matches the
+  horizontal pill language; the earlier `rounded_lg` read as a flat list row.
 
 ## Verification
 
 | Command | Result | Reason or details |
 |---|---|---|
-| `cargo test -p nexus-ui --lib --features lua-config` | passed | 308 tests, 0 failures; includes the tint matrix, tab-width tests and the line-mode viewport quantization test |
+| `cargo test -p nexus-ui --lib --features lua-config` | passed | 309 tests, 0 failures; includes the tint matrix, tab-width tests, the line-mode viewport quantization test and the one-axis drag geometry tests |
 | `cargo test -p nexus-client --lib` | passed | 20 tests, 0 failures; proxy destination parsing included |
 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
-| `python3 scripts/static-validate.py` | passed | 195015 files; workspace manifest `c1878e754050` |
-| `NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed | `tmp/clippy-166-rows2.log` |
-| `scripts/check.sh` | passed | `tmp/check-166-rows3.log` |
+| `python3 scripts/static-validate.py` | passed | 197418 files; workspace manifest `c1878e754050` |
+| `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-vert.log` |
+| `scripts/check.sh` | passed | `tmp/check-166-vert2.log` |
 | `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus Terminal.app` |
 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; Windows checkout at `794c830` |
 | visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
@@ -158,6 +188,10 @@ tests.
 | visual `tmp/visual-166-rows7` | passed | 40 output rows + a running tail: one row pitch, the last row complete, the sub-row remainder is blank air |
 | visual `tmp/visual-166-rows8` / `-rows9` | passed | Scrolled by whole-row wheel steps; block header, command line, Cyrillic and emoji rows are complete; top and bottom rows complete |
 | visual `tmp/visual-166-dots2` | passed | Tab activity dot is a circle; pane-header running dot is activity green |
+| visual `tmp/visual-166-vert1` / `-vert-round` | passed | Black rail, 34 pt capsule rows, selected outline and close cross, inactive subtle backing |
+| visual `tmp/visual-166-vert-hover` | passed | Hovered rail row brightens, reveals its close cross and shows the working-directory tooltip |
+| visual `tmp/visual-166-vert-draghold4` | passed | Full-width lifted row on the Y axis, real icon/title, 2 px accent insertion line, source slot hidden |
+| visual `tmp/visual-166-horiz-draghold2` | passed | Full-size lifted pill on the X axis, real icon/title/close, shadow, source slot hidden |
 
 **Pre-existing errors** (existed before the iteration, verified on the base commit):
 - None introduced by this iteration. The gate on `e9125bf` was green. Two gate runs during the
@@ -171,6 +205,9 @@ tests.
 - Squashed tab activity dot — covered by the `flex_shrink_0` geometry and visual
   `tmp/visual-166-dots2` (no headless layout assertion for a 6 pt dot).
 - Pane-header dot colour — visual `tmp/visual-166-dots2`.
+- One-axis drag geometry — tests `tab_drag_leading_stays_inside_the_strip` and
+  `tab_drag_target_index_crosses_slot_boundaries_and_clamps`: the lifted pill cannot leave the
+  strip and the target slot stays inside the visible range.
 
 ## Commands
 

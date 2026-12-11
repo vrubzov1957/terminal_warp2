@@ -915,7 +915,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 );
             }
         }
-        "move" | "click" | "rclick" | "drag" => {
+        "move" | "click" | "rclick" | "drag" | "draghold" => {
             let mut parts = payload.split(',');
             let x = parts
                 .next()
@@ -928,7 +928,7 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 return;
             };
             let position = gpui::point(gpui::px(x), gpui::px(y));
-            if kind == "drag" {
+            if kind == "drag" || kind == "draghold" {
                 let x2 = parts
                     .next()
                     .and_then(|value| value.trim().parse::<f32>().ok());
@@ -939,12 +939,14 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                     tracing::warn!(%payload, "drag needs x1,y1,x2,y2");
                     return;
                 };
-                drag_visual_pointer(
-                    position,
-                    gpui::point(gpui::px(x2), gpui::px(y2)),
-                    window,
-                    cx,
-                );
+                let end = gpui::point(gpui::px(x2), gpui::px(y2));
+                if kind == "drag" {
+                    drag_visual_pointer(position, end, window, cx);
+                } else {
+                    // Hold the button down after the glide so a screenshot can catch the lifted
+                    // tab and its insertion marker; a later `release` input ends the gesture.
+                    drag_visual_pointer_hold(position, end, window, cx);
+                }
                 return;
             }
             window.simulate_mouse_move(position, cx);
@@ -975,6 +977,30 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                     cx,
                 );
             }
+        }
+        "release" => {
+            let mut parts = payload.split(',');
+            let x = parts
+                .next()
+                .and_then(|value| value.trim().parse::<f32>().ok());
+            let y = parts
+                .next()
+                .and_then(|value| value.trim().parse::<f32>().ok());
+            let (Some(x), Some(y)) = (x, y) else {
+                tracing::warn!(%payload, "release needs x,y");
+                return;
+            };
+            let position = gpui::point(gpui::px(x), gpui::px(y));
+            window.simulate_mouse_move(position, cx);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
         }
         "scroll" => {
             let mut parts = payload.split(',').map(str::trim);
@@ -1058,6 +1084,50 @@ fn drag_visual_pointer(
             }),
             cx,
         );
+    });
+}
+
+/// Press and glide the pointer without releasing it.
+///
+/// Used by `draghold:` inputs so the visual harness can capture the lifted tab and insertion
+/// marker mid-gesture. A later `release:` input ends the drag.
+#[cfg(feature = "visual-test-capture")]
+fn drag_visual_pointer_hold(
+    start: gpui::Point<gpui::Pixels>,
+    end: gpui::Point<gpui::Pixels>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput};
+
+    window.simulate_mouse_move(start, cx);
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.defer(cx, move |window, cx| {
+        const STEPS: u8 = 8;
+        for step in 1..=STEPS {
+            let t = f32::from(step) / f32::from(STEPS);
+            let position = gpui::point(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        }
     });
 }
 

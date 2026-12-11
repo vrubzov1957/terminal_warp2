@@ -825,26 +825,51 @@ impl TabColor {
     }
 }
 
+/// Which strip a tab reorder gesture belongs to. Horizontal strips move on X, vertical rails on
+/// Y; the drag visual is clamped to that single axis so a tab never floats free of its strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabDragAxis {
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Clone, Debug)]
 struct TabDragPayload {
     tab_id: TabId,
-    title: String,
-    color: TabColor,
+    /// Settled source slot size, used for the debug log and the horizontal geometry.
     width: Pixels,
+    /// Pointer offset inside the source pill, filled in by the `on_drag` closure. Reading it in
+    /// `on_drag_move` keeps the lifted pill exactly under the grab point from the first frame.
+    cursor_offset: Rc<Cell<Option<Point<Pixels>>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One-axis reorder gesture. GPUI still owns the pointer capture through `on_drag`, but its own
+/// preview is rendered at zero size: the real pill is drawn inside the strip at `pointer - grab`,
+/// clamped to the strip, so it can never follow the pointer vertically out of a horizontal bar or
+/// horizontally out of the vertical rail.
+#[derive(Clone, Debug, PartialEq)]
 struct TabDragState {
     tab_id: TabId,
     origin_index: usize,
     target_index: usize,
+    axis: TabDragAxis,
+    /// Pointer offset inside the source pill along the drag axis.
+    grab: f32,
+    /// Window-space leading edge of the first slot along the drag axis.
+    origin: f32,
+    /// Current pointer coordinate along the drag axis, in window space.
+    pointer: f32,
+    /// Total extent of every slot along the drag axis.
+    content: f32,
+    /// Slot size: pill width on X, row height on Y.
+    slot: f32,
+    /// Gap after a slot.
+    gap: f32,
 }
 
-struct TabDragPreview {
-    title: String,
-    color: TabColor,
-    width: Pixels,
-}
+/// Zero-size GPUI drag preview. The visible pill is rendered inside the strip so it stays on the
+/// strip's axis; returning a sized preview here would reintroduce the free 2D ghost.
+struct TabDragPreview;
 
 /// Rendered divider span: a 3 px line plus 7 px of padding on each side.
 const SPLIT_DIVIDER_SPAN: f32 = 17.0;
@@ -885,8 +910,6 @@ struct SplitDragPreview;
 
 #[derive(Clone, Copy)]
 struct VerticalTabsDragPayload;
-
-struct VerticalTabsDragPreview;
 
 #[derive(Clone, Copy, Debug)]
 enum PaneHeaderAction {
@@ -1303,62 +1326,105 @@ impl Render for SplitDragPreview {
     }
 }
 
-impl Render for VerticalTabsDragPreview {
+impl Render for TabDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // The strip draws the lifted pill itself so the gesture stays on one axis. GPUI's own
+        // preview must therefore occupy nothing; a sized preview would float freely in 2D.
         div().size(px(0.0))
     }
 }
 
-impl Render for TabDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // GPUI preserves the cursor offset from the original hitbox when it positions a drag
-        // view.  Keep this preview pixel-for-pixel compatible with the source tab geometry so
-        // the tab appears to lift out of the strip instead of jumping into a detached card.
-        div()
-            .relative()
-            .flex()
-            .items_center()
-            .w(self.width)
-            .min_w(self.width)
-            .max_w(self.width)
-            .h(px(42.0))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .rounded_full()
-            .bg(Palette::surface())
-            .border_1()
-            .border_color(rgba_opacity(Palette::foreground(), 0.10))
-            .text_size(px(11.0))
-            .text_color(Palette::foreground())
-            .child(
+/// The pill that follows the pointer during a tab reorder, rendered inside its own strip.
+///
+/// It keeps the real icon, tint, title, activity dot and close cross of the source tab, so the
+/// gesture reads as lifting the tab rather than swapping in a generic `>_` card.
+#[allow(clippy::too_many_arguments)]
+fn tab_drag_pill(
+    title: &str,
+    icon_kind: TabKindIcon,
+    icon_color: gpui::Rgba,
+    leaf_count: usize,
+    activity: TabActivity,
+    pinned: bool,
+    draft: bool,
+    width: Pixels,
+    height: Pixels,
+    zoom: f32,
+    axis: TabDragAxis,
+) -> AnyElement {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap_2()
+        .w(width)
+        .min_w(width)
+        .max_w(width)
+        .h(height)
+        .flex_shrink_0()
+        .overflow_hidden()
+        .px(px(9.0 * zoom))
+        .when(axis == TabDragAxis::Horizontal, |this| {
+            this.rounded_full().justify_center()
+        })
+        .when(axis == TabDragAxis::Vertical, gpui::Styled::rounded_full)
+        .bg(Palette::surface_raised())
+        .border_1()
+        .border_color(rgba_opacity(Palette::foreground(), 0.14))
+        .shadow(vec![
+            BoxShadow::new(px(0.0), px(10.0 * zoom), hsla(0.0, 0.0, 0.0, 0.55))
+                .blur_radius(px(24.0 * zoom))
+                .spread_radius(px(1.0 * zoom)),
+        ])
+        .text_size(px(11.0 * zoom))
+        .text_color(Palette::foreground())
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color)),
+        )
+        .when(activity != TabActivity::Idle, |this| {
+            this.child(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .pl(px(52.0))
-                    .pr(px(48.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(self.title.clone()),
+                    .flex_shrink_0()
+                    .size(px(6.0 * zoom))
+                    .rounded_full()
+                    .bg(tab_activity_color(activity)),
             )
-            .child(
+        })
+        .when(pinned, |this| this.child("⌖"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(title.to_owned()),
+        )
+        .when(draft, |this| {
+            this.child(
                 div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(52.0))
-                    .text_size(px(9.5))
-                    .text_color(self.color.tint().unwrap_or_else(Palette::muted))
-                    .child(">_"),
+                    .flex_shrink_0()
+                    .text_color(Palette::muted())
+                    .opacity(0.55)
+                    .child("✎"),
             )
-    }
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.0 * zoom))
+                .rounded_md()
+                .text_size(px(13.0 * zoom))
+                .text_color(Palette::muted())
+                .opacity(0.55)
+                .child("×"),
+        )
+        .into_any_element()
 }
 
 /// Rendered tab label for one tab at one slot geometry. The label is recomputed only when the
@@ -13330,9 +13396,10 @@ impl WorkspaceView {
             .px(px(12.0 * zoom))
             .flex_shrink_0()
             .rounded_full()
-            .when(switcher_open, |this| this.bg(Palette::surface_muted()))
+            .bg(rgba_opacity(Palette::foreground(), 0.04))
+            .when(switcher_open, |this| this.bg(Palette::surface()))
             .cursor_pointer()
-            .hover(|this| this.bg(Palette::surface_muted()))
+            .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.10)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -13382,7 +13449,11 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_tab = self.active_tab;
         let zoom = self.config.appearance.zoom;
@@ -13589,9 +13660,9 @@ impl WorkspaceView {
                     }))
                     .on_drag_move::<TabDragPayload>(cx.listener(
                         move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
-                            let (dragged_tab_id, dragged_width) = {
+                            let (dragged_tab_id, dragged_width, cursor_offset) = {
                                 let dragged = event.drag(cx);
-                                (dragged.tab_id, dragged.width)
+                                (dragged.tab_id, dragged.width, dragged.cursor_offset.get())
                             };
                             let Some(current_index) =
                                 this.tabs.iter().position(|tab| tab.id == dragged_tab_id)
@@ -13601,52 +13672,74 @@ impl WorkspaceView {
                                 return;
                             };
 
-                            if this.tab_drag.is_none() {
+                            let visible = this.visible_tab_indices();
+                            if visible.len() < 2 {
+                                return;
+                            }
+
+                            let pointer_x = f32::from(event.event.position.x);
+                            let gap = 2.0 * zoom;
+                            let slot = f32::from(tab_width);
+                            let pitch = slot + gap;
+                            let origin = f32::from(event.bounds.origin.x) + tab_offset;
+
+                            if this
+                                .tab_drag
+                                .as_ref()
+                                .is_none_or(|state| state.axis != TabDragAxis::Horizontal)
+                            {
+                                let leading =
+                                    origin + current_index as f32 * pitch;
+                                let grab = cursor_offset.map_or_else(
+                                    || (pointer_x - leading).clamp(0.0, slot),
+                                    |offset| f32::from(offset.x).clamp(0.0, slot),
+                                );
                                 this.tab_drag = Some(TabDragState {
                                     tab_id: dragged_tab_id,
                                     origin_index: current_index,
                                     target_index: current_index,
+                                    axis: TabDragAxis::Horizontal,
+                                    grab,
+                                    origin,
+                                    pointer: pointer_x,
+                                    content: visible.len() as f32 * pitch,
+                                    slot,
+                                    gap,
                                 });
                                 tracing::debug!(
                                     target: "nexus::tab_drag",
                                     tab_id = %dragged_tab_id,
                                     origin_index = current_index,
                                     tab_width = ?dragged_width,
-                                    "tab drag entered strip-reorder mode; source slot is now a placeholder"
+                                    grab,
+                                    "tab drag entered one-axis strip mode; source slot is now a placeholder"
                                 );
                                 cx.notify();
                             }
 
-                            let visible = this.visible_tab_indices();
-                            if visible.len() < 2 {
-                                return;
-                            }
-
-                            let pointer_x = event.event.position.x;
-                            let strip_left = event.bounds.origin.x - px(tab_offset);
-                            let mut terminal_right = strip_left;
-                            for _ in 0..visible.len() {
-                                terminal_right += tab_width;
-                            }
-
-                            // Clamp to the first/last terminal-tab slot so dragging slightly past
-                            // the strip edge still gives the familiar browser-style end insertion.
-                            let target_visible = if pointer_x < strip_left {
-                                0
-                            } else if pointer_x >= terminal_right {
-                                visible.len().saturating_sub(1)
-                            } else {
-                                let mut target_visible = 0usize;
-                                let mut boundary = strip_left + tab_width;
-                                while target_visible + 1 < visible.len()
-                                    && pointer_x >= boundary
-                                {
-                                    target_visible += 1;
-                                    boundary += tab_width;
-                                }
-                                target_visible
+                            // The lifted pill follows the pointer on X only. Its leading edge is
+                            // clamped to the strip, so it can never leave the bar or cover the
+                            // toolbar above it.
+                            let (visual_left, target_index) = {
+                                let Some(state) = this.tab_drag.as_mut() else {
+                                    return;
+                                };
+                                state.pointer = pointer_x;
+                                let leading = tab_drag_leading(
+                                    state.pointer,
+                                    state.grab,
+                                    state.origin,
+                                    state.content,
+                                    state.slot,
+                                );
+                                let target_visible = tab_drag_target_index(
+                                    leading,
+                                    state.slot,
+                                    pitch,
+                                    visible.len(),
+                                );
+                                (leading, visible[target_visible])
                             };
-                            let target_index = visible[target_visible];
 
                             let from = this.tabs.iter().position(|tab| tab.id == dragged_tab_id);
                             if this.move_tab_to_index(dragged_tab_id, target_index) {
@@ -13658,6 +13751,7 @@ impl WorkspaceView {
                                     tab_id = %dragged_tab_id,
                                     from_index = ?from,
                                     to_index = target_index,
+                                    visual_left,
                                     "tab placeholder moved; neighboring tabs reflowed around it"
                                 );
                                 if let Some(index) =
@@ -13680,8 +13774,8 @@ impl WorkspaceView {
                             tracing::info!(
                                 target: "nexus::tab_drag",
                                 tab_id = %dragged.tab_id,
-                                origin_index = ?drag_state.map(|state| state.origin_index),
-                                target_index = ?drag_state.map(|state| state.target_index),
+                                origin_index = ?drag_state.as_ref().map(|state| state.origin_index),
+                                target_index = ?drag_state.as_ref().map(|state| state.target_index),
                                 final_index = ?final_index,
                                 "tab drag completed in the tab strip"
                             );
@@ -13787,6 +13881,7 @@ impl WorkspaceView {
                         let tab_id = tab.id;
                         let dragging_source = self
                             .tab_drag
+                            .as_ref()
                             .is_some_and(|state| state.tab_id == tab_id);
 
                         div()
@@ -13839,17 +13934,23 @@ impl WorkspaceView {
                                     native_window::set_titlebar_window_movable(false);
                                 }
                             }))
-                            .tooltip({
-                                let cwd = tooltip_cwd.clone();
-                                let command = tooltip_command.clone();
-                                move |window, cx| {
-                                    let cwd = cwd.clone();
-                                    let command = command.clone();
-                                    gpui_component::tooltip::Tooltip::element(move |_, _| {
-                                        tab_tooltip_content(cwd.clone(), command.clone(), remote)
-                                    })
-                                    .build(window, cx)
-                                }
+                            .when(!tab_drag_active, |this| {
+                                this.tooltip({
+                                    let cwd = tooltip_cwd.clone();
+                                    let command = tooltip_command.clone();
+                                    move |window, cx| {
+                                        let cwd = cwd.clone();
+                                        let command = command.clone();
+                                        gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                            tab_tooltip_content(
+                                                cwd.clone(),
+                                                command.clone(),
+                                                remote,
+                                            )
+                                        })
+                                        .build(window, cx)
+                                    }
+                                })
                             })
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -13888,11 +13989,11 @@ impl WorkspaceView {
                             .on_drag(
                                 TabDragPayload {
                                     tab_id,
-                                    title: title.to_string(),
-                                    color: tab_color,
                                     width: tab_width,
+                                    cursor_offset: Rc::new(Cell::new(None)),
                                 },
                                 |dragged, cursor_offset, _, cx| {
+                                    dragged.cursor_offset.set(Some(cursor_offset));
                                     tracing::debug!(
                                         target: "nexus::tab_drag",
                                         tab_id = %dragged.tab_id,
@@ -13901,11 +14002,7 @@ impl WorkspaceView {
                                         tab_width = ?dragged.width,
                                         "GPUI native tab drag started with source-relative cursor offset"
                                     );
-                                    cx.new(|_| TabDragPreview {
-                                        title: dragged.title.clone(),
-                                        color: dragged.color,
-                                        width: dragged.width,
-                                    })
+                                    cx.new(|_| TabDragPreview)
                                 },
                             )
                             .child(
@@ -14042,6 +14139,89 @@ impl WorkspaceView {
                             .filter(|ghost| ghost.index >= self.tabs.len())
                         {
                             tab_slots.push(closing_tab_slot(ghost, zoom));
+                        }
+                        // The lifted pill and the insertion marker live inside the strip. GPUI's
+                        // own drag preview is zero-sized, so nothing can drift off the X axis.
+                        if let Some(state) = self
+                            .tab_drag
+                            .as_ref()
+                            .filter(|state| state.axis == TabDragAxis::Horizontal)
+                        {
+                            if let Some(tab) =
+                                self.tabs.iter().find(|tab| tab.id == state.tab_id)
+                            {
+                                let pane = tab.active_pane().read(cx);
+                                let remote = tab.ssh_host_id.is_some();
+                                let title_source = focused_pane_tab_title(
+                                    pane.active_command_name(),
+                                    remote,
+                                    tab.ssh_host_id.and_then(|host_id| {
+                                        tab.ssh_title.clone().or_else(|| {
+                                            self.ssh_hosts
+                                                .iter()
+                                                .find(|host| host.id == host_id)
+                                                .map(ssh_host_tab_title)
+                                        })
+                                    }),
+                                    pane.tab_directory_name(),
+                                );
+                                let icon_kind = if remote {
+                                    TabKindIcon::Ssh
+                                } else if tab.project_workspace_id.is_some() {
+                                    TabKindIcon::Project
+                                } else {
+                                    TabKindIcon::Terminal
+                                };
+                                let connection_active = !pane.is_dormant()
+                                    && matches!(
+                                        pane.status(),
+                                        SessionStatus::Starting | SessionStatus::Ready
+                                    );
+                                let icon_color =
+                                    tab_icon_color(tab.color, remote, connection_active);
+                                let x = (state.pointer - state.grab - state.origin)
+                                    .clamp(0.0, (state.content - state.slot).max(0.0));
+                                tab_slots.push(
+                                    div()
+                                        .absolute()
+                                        .left(px(x))
+                                        .top(px(0.0))
+                                        .h_full()
+                                        .child(tab_drag_pill(
+                                            &title_source,
+                                            icon_kind,
+                                            icon_color,
+                                            tab.group.leaf_count(),
+                                            pane.tab_activity(),
+                                            tab.pinned,
+                                            pane.has_draft(cx),
+                                            px(state.slot),
+                                            px(34.0 * zoom),
+                                            zoom,
+                                            TabDragAxis::Horizontal,
+                                        ))
+                                        .into_any_element(),
+                                );
+                            }
+                            // Draw the marker last so it stays visible over the lifted pill.
+                            if let Some(position) = self
+                                .visible_tab_indices()
+                                .iter()
+                                .position(|index| *index == state.target_index)
+                            {
+                                let line_left = position as f32 * (state.slot + state.gap);
+                                tab_slots.push(
+                                    div()
+                                        .absolute()
+                                        .left(px(line_left))
+                                        .top(px(6.0 * zoom))
+                                        .w(px(2.0 * zoom))
+                                        .h(px(22.0 * zoom))
+                                        .rounded_full()
+                                        .bg(Palette::accent())
+                                        .into_any_element(),
+                                );
+                            }
                         }
                         tab_slots
                     })
@@ -14195,8 +14375,32 @@ impl WorkspaceView {
             .appearance
             .vertical_tabs_width
             .clamp(140.0, 360.0);
-        let rows = self
-            .visible_tab_indices()
+        // Vertical rows share the horizontal pill's add/close spring: a new tab grows from zero
+        // height and fades in, while a removed tab is a shrinking ghost. `tab_opacity` is the
+        // presence spring for both strips.
+        let reduce_motion = self.config.appearance.reduced_motion;
+        let visible_indices = self.visible_tab_indices();
+        let live_tabs: std::collections::HashSet<TabId> =
+            self.tabs.iter().map(|tab| tab.id).collect();
+        self.tab_opacity.retain(|id, _| live_tabs.contains(id));
+        let mut tab_motion = false;
+        let presences: HashMap<TabId, f32> = visible_indices
+            .iter()
+            .map(|index| {
+                let tab_id = self.tabs[*index].id;
+                let spring = self
+                    .tab_opacity
+                    .entry(tab_id)
+                    .or_insert_with(|| SpringValue::new(1.0, focus_config()));
+                spring.set_target(1.0, reduce_motion);
+                tab_motion |= spring.step(reduce_motion);
+                (tab_id, spring.position().clamp(0.0, 1.0))
+            })
+            .collect();
+        if tab_motion {
+            window.request_animation_frame();
+        }
+        let rows = visible_indices
             .into_iter()
             .map(|index| {
                 let tab = &self.tabs[index];
@@ -14220,7 +14424,7 @@ impl WorkspaceView {
                     &mut self.tab_title_layouts,
                     tab.id,
                     &title_source,
-                    px((width - 58.0) * zoom),
+                    px((width - 74.0) * zoom),
                     self.config.appearance.resolved_ui_font_family(),
                     11.0 * zoom,
                     0.0,
@@ -14235,11 +14439,26 @@ impl WorkspaceView {
                     TabKindIcon::Terminal
                 };
                 let leaf_count = tab.group.leaf_count();
-                let connection_active = !pane.is_dormant()
-                    && matches!(
-                        pane.status(),
-                        SessionStatus::Starting | SessionStatus::Ready
-                    );
+                let status = pane.status();
+                let dormant = pane.is_dormant();
+                let connection_active =
+                    !dormant && matches!(status, SessionStatus::Starting | SessionStatus::Ready);
+                let connection_status = tab
+                    .ssh_host_id
+                    .and_then(|host_id| self.ssh_status.get(&host_id).copied())
+                    .unwrap_or(ConnectionStatus::Offline);
+                let connection_busy = !dormant
+                    && (status == SessionStatus::Starting
+                        || tab.ssh_host_id.is_some_and(|host_id| {
+                            self.ssh_connecting == Some(host_id)
+                                || matches!(
+                                    connection_status,
+                                    ConnectionStatus::Resolving
+                                        | ConnectionStatus::TrustRequired
+                                        | ConnectionStatus::Authenticating
+                                        | ConnectionStatus::Reconnecting
+                                )
+                        }));
                 let icon_color = tab_icon_color(tab.color, remote, connection_active);
                 (
                     index,
@@ -14251,34 +14470,108 @@ impl WorkspaceView {
                     leaf_count,
                     pane.tab_activity(),
                     icon_color,
+                    connection_busy,
+                    pane.has_draft(cx),
+                    pane.current_cwd().display().to_string(),
+                    pane.active_command_line(),
+                    remote,
+                    presences.get(&tab.id).copied().unwrap_or(1.0),
                 )
             })
             .collect::<Vec<_>>();
         let session_pill = self.render_session_pill(zoom, window, cx);
+        let row_height = 34.0 * zoom;
+        let row_gap = 4.0 * zoom;
+        let row_pitch = row_height + row_gap;
+        // 8 px list padding + the session pill (34 px + 3 px margins) + the spacer below it.
+        let list_top_inset = 52.0 * zoom;
+        let content_width = (width - 16.0) * zoom;
+        let drag_active = self.tab_drag.is_some();
         let mut list = div()
             .id("vertical-tab-list")
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap_1()
             .p_2()
             .overflow_y_scrollbar()
             .on_drag_move::<TabDragPayload>(cx.listener(
                 move |this, event: &DragMoveEvent<TabDragPayload>, _, cx| {
-                    // Same principle as the horizontal strip: the row under the pointer wins.
-                    // Row pitch = 28 px row + 4 px gap; the list has 8 px padding.
-                    let pitch = 32.0 * zoom;
-                    let top = event.bounds.origin.y + px(8.0 * zoom);
-                    let offset = f32::from(event.event.position.y - top);
+                    let (dragged, cursor_offset) = {
+                        let payload = event.drag(cx);
+                        (payload.tab_id, payload.cursor_offset.get())
+                    };
+                    let Some(current_index) = this.tabs.iter().position(|tab| tab.id == dragged)
+                    else {
+                        this.tab_drag = None;
+                        cx.notify();
+                        return;
+                    };
                     let visible = this.visible_tab_indices();
-                    let index = vertical_tab_drop_index(offset, pitch, visible.len());
-                    let target = visible
-                        .get(index)
-                        .copied()
-                        .unwrap_or_else(|| visible.last().copied().unwrap_or(0));
-                    let dragged = event.drag(cx).tab_id;
-                    if this.move_tab_to_index(dragged, target) {
+                    if visible.is_empty() {
+                        return;
+                    }
+                    let pointer_y = f32::from(event.event.position.y);
+                    let origin = f32::from(event.bounds.origin.y) + list_top_inset;
+                    if this
+                        .tab_drag
+                        .as_ref()
+                        .is_none_or(|state| state.axis != TabDragAxis::Vertical)
+                    {
+                        let leading = origin + current_index as f32 * row_pitch;
+                        let grab = cursor_offset.map_or_else(
+                            || (pointer_y - leading).clamp(0.0, row_height),
+                            |offset| f32::from(offset.y).clamp(0.0, row_height),
+                        );
+                        this.tab_drag = Some(TabDragState {
+                            tab_id: dragged,
+                            origin_index: current_index,
+                            target_index: current_index,
+                            axis: TabDragAxis::Vertical,
+                            grab,
+                            origin,
+                            pointer: pointer_y,
+                            content: visible.len() as f32 * row_pitch,
+                            slot: row_height,
+                            gap: row_gap,
+                        });
+                        tracing::debug!(
+                            target: "nexus::tab_drag",
+                            tab_id = %dragged,
+                            origin_index = current_index,
+                            grab,
+                            "vertical tab drag entered one-axis rail mode"
+                        );
+                        cx.notify();
+                    }
+                    let (visual_top, target_index) = {
+                        let Some(state) = this.tab_drag.as_mut() else {
+                            return;
+                        };
+                        state.pointer = pointer_y;
+                        let top = tab_drag_leading(
+                            state.pointer,
+                            state.grab,
+                            state.origin,
+                            state.content,
+                            state.slot,
+                        );
+                        let target_visible =
+                            tab_drag_target_index(top, state.slot, row_pitch, visible.len());
+                        (top, visible[target_visible])
+                    };
+                    if this.move_tab_to_index(dragged, target_index) {
+                        if let Some(state) = this.tab_drag.as_mut() {
+                            state.target_index = target_index;
+                        }
+                        tracing::debug!(
+                            target: "nexus::tab_drag",
+                            tab_id = %dragged,
+                            to_index = target_index,
+                            visual_top,
+                            "vertical tab placeholder moved"
+                        );
                         if let Some(index) = this.tabs.iter().position(|tab| tab.id == dragged) {
                             this.scroll_tab_into_view(index);
                         }
@@ -14287,129 +14580,196 @@ impl WorkspaceView {
                 },
             ))
             .on_drop::<TabDragPayload>(cx.listener(|this, dragged: &TabDragPayload, _, cx| {
+                this.tab_drag = None;
                 if let Some(index) = this.tabs.iter().position(|tab| tab.id == dragged.tab_id) {
                     this.scroll_tab_into_view(index);
                 }
                 cx.notify();
             }))
-            .child(session_pill);
+            .child(session_pill)
+            .child(div().h(px(row_gap)).flex_shrink_0());
         let session_id = self.active_session_id();
-        for (index, tab_id, title, color, pinned, icon_kind, leaf_count, activity, icon_color) in
-            rows
+        for (
+            index,
+            tab_id,
+            title,
+            color,
+            pinned,
+            icon_kind,
+            leaf_count,
+            activity,
+            icon_color,
+            connection_busy,
+            draft,
+            tooltip_cwd,
+            tooltip_command,
+            remote,
+            presence,
+        ) in rows
         {
             for ghost in self
                 .closing_tabs
                 .iter()
                 .filter(|ghost| ghost.index == index && ghost.session_id == session_id)
             {
-                list = list.child(closing_tab_row(ghost, zoom));
+                list = list.child(closing_tab_row(ghost, zoom, row_gap));
             }
             let selected = index == self.active_tab && self.screen == WorkspaceScreen::Terminal;
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("vertical-tab-{tab_id}")))
-                    .group(format!("vertical-tab-group-{index}"))
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(28.0 * zoom))
-                    .px_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if selected {
-                        rgba_opacity(Palette::foreground(), 0.08)
-                    } else {
-                        rgba_opacity(Palette::foreground(), 0.0)
+            let dragging_source = self
+                .tab_drag
+                .as_ref()
+                .is_some_and(|state| state.tab_id == tab_id);
+            let tint = color.tint();
+            let row = div()
+                .id(SharedString::from(format!("vertical-tab-{tab_id}")))
+                .group(format!("vertical-tab-group-{index}"))
+                .relative()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .h(px(row_height))
+                .px(px(8.0 * zoom))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    rgba_opacity(Palette::foreground(), 0.10)
+                } else if let Some(tint) = tint {
+                    rgba_opacity(tint, 0.30)
+                } else {
+                    rgba_opacity(Palette::foreground(), 0.0)
+                })
+                .cursor_pointer()
+                .overflow_hidden()
+                .text_size(px(TextScale::from_ui_font_size(
+                    self.config.effective_ui_font_size(),
+                )
+                .tab()))
+                .text_color(if selected {
+                    Palette::foreground()
+                } else {
+                    Palette::muted()
+                })
+                .bg(if selected {
+                    Palette::surface()
+                } else {
+                    rgba_opacity(Palette::foreground(), 0.035)
+                })
+                .opacity(presence)
+                .when(dragging_source, |this| this.opacity(0.0))
+                .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.07)))
+                .when(!drag_active, |this| {
+                    this.tooltip({
+                        let cwd = tooltip_cwd.clone();
+                        let command = tooltip_command.clone();
+                        move |window, cx| {
+                            let cwd = cwd.clone();
+                            let command = command.clone();
+                            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                tab_tooltip_content(cwd.clone(), command.clone(), remote)
+                            })
+                            .build(window, cx)
+                        }
                     })
-                    .cursor_pointer()
-                    .overflow_hidden()
-                    .text_size(px(TextScale::from_ui_font_size(
-                        self.config.effective_ui_font_size(),
-                    )
-                    .tab()))
-                    .text_color(if selected {
-                        Palette::foreground()
-                    } else {
-                        Palette::muted()
-                    })
-                    .when(selected, |this| this.bg(Palette::surface()))
-                    .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
-                    .child(
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(16.0 * zoom))
+                        .flex_shrink_0()
+                        .when(connection_busy, |this| this.child(Spinner::new()))
+                        .when(!connection_busy, |this| {
+                            this.child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color))
+                        }),
+                )
+                .when(!connection_busy && activity != TabActivity::Idle, |this| {
+                    this.child(
                         div()
                             .flex_shrink_0()
-                            .child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color)),
+                            .size(px(6.0 * zoom))
+                            .rounded_full()
+                            .bg(tab_activity_color(activity)),
                     )
-                    .when(activity != TabActivity::Idle, |this| {
-                        this.child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(6.0 * zoom))
-                                .rounded_full()
-                                .bg(tab_activity_color(activity)),
-                        )
-                    })
-                    .when(pinned, |this| this.child("⌖"))
-                    .child(
+                })
+                .when(pinned, |this| this.child("⌖"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title.clone()),
+                )
+                .when(draft, |this| {
+                    this.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(("vertical-close-tab", index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.0 * zoom))
-                            .rounded_sm()
-                            .text_size(px(13.0 * zoom))
+                            .flex_shrink_0()
                             .text_color(Palette::muted())
-                            .opacity(if selected { 0.55 } else { 0.0 })
-                            .group_hover(format!("vertical-tab-group-{index}"), |this| {
-                                this.opacity(1.0).text_color(Palette::foreground())
-                            })
-                            .hover(|this| this.bg(Palette::surface_raised()))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| {
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .opacity(0.55)
+                            .child("✎"),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("vertical-close-tab", index))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.0 * zoom))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .text_size(px(13.0 * zoom))
+                        .text_color(Palette::muted())
+                        .opacity(if selected { 0.55 } else { 0.0 })
+                        .group_hover(format!("vertical-tab-group-{index}"), |this| {
+                            this.opacity(1.0).text_color(Palette::foreground())
+                        })
+                        .hover(|this| this.bg(rgba_opacity(Palette::background(), 0.65)))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
-                                this.request_close_tab(tab_id, cx);
-                            })),
-                    )
-                    .on_drag(
-                        TabDragPayload {
-                            tab_id,
-                            title: title.to_string(),
-                            color,
-                            width: px(28.0 * zoom),
-                        },
-                        |dragged, _, _, cx| {
-                            cx.new(|_| TabDragPreview {
-                                title: dragged.title.clone(),
-                                color: dragged.color,
-                                width: dragged.width,
-                            })
-                        },
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_tab_index(index);
-                        this.screen = WorkspaceScreen::Terminal;
-                        this.command_palette_open = false;
-                        this.tab_menu = None;
-                        this.activate_persisted_tab(index, window, cx);
-                        this.focus_active(window, cx);
-                        cx.notify();
-                    })),
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_close_tab(tab_id, cx);
+                        })),
+                )
+                .on_drag(
+                    TabDragPayload {
+                        tab_id,
+                        width: px(content_width),
+                        cursor_offset: Rc::new(Cell::new(None)),
+                    },
+                    |dragged, cursor_offset, _, cx| {
+                        dragged.cursor_offset.set(Some(cursor_offset));
+                        cx.new(|_| TabDragPreview)
+                    },
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_tab_index(index);
+                    this.screen = WorkspaceScreen::Terminal;
+                    this.command_palette_open = false;
+                    this.tab_menu = None;
+                    this.activate_persisted_tab(index, window, cx);
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }));
+            // The wrapper owns the animated height so a new row unfolds from zero and a closing
+            // row collapses without shifting its neighbours by a full row in one frame.
+            list = list.child(
+                div()
+                    .w_full()
+                    .h(px(row_height * presence))
+                    .mb(px(row_gap * presence))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(row),
             );
         }
         for ghost in self
@@ -14417,7 +14777,90 @@ impl WorkspaceView {
             .iter()
             .filter(|ghost| ghost.index >= self.tabs.len())
         {
-            list = list.child(closing_tab_row(ghost, zoom));
+            list = list.child(closing_tab_row(ghost, zoom, row_gap));
+        }
+        // Same one-axis contract as the horizontal strip: the lifted row and its insertion line
+        // are drawn inside the rail, clamped to the rail's Y range.
+        if let Some(state) = self
+            .tab_drag
+            .as_ref()
+            .filter(|state| state.axis == TabDragAxis::Vertical)
+        {
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == state.tab_id) {
+                let pane = tab.active_pane().read(cx);
+                let remote = tab.ssh_host_id.is_some();
+                let title_source = focused_pane_tab_title(
+                    pane.active_command_name(),
+                    remote,
+                    tab.ssh_host_id.and_then(|host_id| {
+                        tab.ssh_title.clone().or_else(|| {
+                            self.ssh_hosts
+                                .iter()
+                                .find(|host| host.id == host_id)
+                                .map(ssh_host_tab_title)
+                        })
+                    }),
+                    pane.tab_directory_name(),
+                );
+                let icon_kind = if remote {
+                    TabKindIcon::Ssh
+                } else if tab.project_workspace_id.is_some() {
+                    TabKindIcon::Project
+                } else {
+                    TabKindIcon::Terminal
+                };
+                let connection_active = !pane.is_dormant()
+                    && matches!(
+                        pane.status(),
+                        SessionStatus::Starting | SessionStatus::Ready
+                    );
+                let icon_color = tab_icon_color(tab.color, remote, connection_active);
+                let top = tab_drag_leading(
+                    state.pointer,
+                    state.grab,
+                    state.origin,
+                    state.content,
+                    state.slot,
+                );
+                list = list.child(
+                    div()
+                        .absolute()
+                        .left(px(8.0 * zoom))
+                        .top(px(list_top_inset + top))
+                        .w(px(content_width))
+                        .child(tab_drag_pill(
+                            &title_source,
+                            icon_kind,
+                            icon_color,
+                            tab.group.leaf_count(),
+                            pane.tab_activity(),
+                            tab.pinned,
+                            pane.has_draft(cx),
+                            px(content_width),
+                            px(row_height),
+                            zoom,
+                            TabDragAxis::Vertical,
+                        )),
+                );
+            }
+            // Draw the marker last so it stays visible over the lifted row.
+            if let Some(position) = self
+                .visible_tab_indices()
+                .iter()
+                .position(|index| *index == state.target_index)
+            {
+                let y = list_top_inset + position as f32 * row_pitch - row_gap * 0.5;
+                list = list.child(
+                    div()
+                        .absolute()
+                        .left(px(8.0 * zoom))
+                        .right(px(8.0 * zoom))
+                        .top(px(y))
+                        .h(px(2.0 * zoom))
+                        .rounded_full()
+                        .bg(Palette::accent()),
+                );
+            }
         }
         #[cfg(feature = "side-panel")]
         let vertical_session_launcher: AnyElement = div()
@@ -14452,7 +14895,7 @@ impl WorkspaceView {
             .bg(Palette::border())
             .hover(|this| this.bg(Palette::accent()))
             .on_drag(VerticalTabsDragPayload, |_, _, _, cx| {
-                cx.new(|_| VerticalTabsDragPreview)
+                cx.new(|_| TabDragPreview)
             });
         div()
             .id("vertical-tabs-rail")
@@ -14462,7 +14905,7 @@ impl WorkspaceView {
             .pt(px(rail_top_inset))
             .w(px(width * zoom))
             .flex_shrink_0()
-            .bg(Palette::surface_muted())
+            .bg(Palette::background())
             .on_drag_move::<VerticalTabsDragPayload>(cx.listener(
                 |this, event: &DragMoveEvent<VerticalTabsDragPayload>, _, cx| {
                     let raw = f32::from(event.event.position.x - event.bounds.origin.x) + 2.0;
@@ -14473,12 +14916,18 @@ impl WorkspaceView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    if this.tab_drag.take().is_some() {
+                        cx.notify();
+                    }
                     this.save_config(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    if this.tab_drag.take().is_some() {
+                        cx.notify();
+                    }
                     this.save_config(window, cx);
                 }),
             )
@@ -23279,7 +23728,7 @@ fn action_icon_tinted(data: &'static [u8], size: f32, color: gpui::Rgba) -> impl
 }
 
 /// Kind glyph for a tab pill. Assets, not font glyphs, so every platform renders them the same.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TabKindIcon {
     Terminal,
     Ssh,
@@ -23391,24 +23840,26 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
 }
 
 /// A removed vertical-rail row during its close animation.
-fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
+fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32, gap: f32) -> AnyElement {
     let presence = ghost.presence.position().clamp(0.0, 1.0);
-    let height = (28.0 * zoom * presence).max(0.0);
+    let row_height = 34.0 * zoom;
+    let height = (row_height * presence).max(0.0);
     div()
         .h(px(height))
         .w_full()
         .min_h(px(0.0))
+        .mb(px(gap * presence))
         .flex_shrink_0()
         .overflow_hidden()
-        .rounded_md()
+        .rounded_full()
         .bg(Palette::surface())
         .opacity(presence)
         .child(
             div()
-                .h(px(28.0 * zoom))
+                .h(px(row_height))
                 .flex()
                 .items_center()
-                .px_2()
+                .px(px(8.0 * zoom))
                 .text_size(px(11.0 * zoom))
                 .text_color(Palette::muted())
                 .child(ghost.title.clone()),
@@ -23416,25 +23867,26 @@ fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// Trim a long tab name at the end with an ellipsis.
+/// Leading edge of the lifted pill during a one-axis reorder.
 ///
-/// Tabs are read left-to-right: showing the head plus `…` keeps the beginning of the project or
-/// command recognisable, while the previous tail-only slicing showed the least distinctive part.
-/// Index of the vertical-rail row under the pointer for drag reordering.
+/// The pointer owns the axis, but the pill's leading edge is clamped to the strip so a horizontal
+/// gesture can never lift a tab out of the bar and a vertical gesture can never cover the rail
+/// header.
+fn tab_drag_leading(pointer: f32, grab: f32, origin: f32, content: f32, slot: f32) -> f32 {
+    (pointer - grab - origin).clamp(0.0, (content - slot).max(0.0))
+}
+
+/// Slot under the lifted pill's centre.
 ///
-/// The rail is a column with a fixed row pitch; clamping at both ends matches the horizontal
-/// strip, where dragging past an edge inserts at the first or last slot.
+/// Both strips share the same contract: slots are `pitch` apart and the pill changes place when
+/// its centre crosses the next slot boundary. The result always stays inside the visible slots.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn vertical_tab_drop_index(pointer_offset: f32, row_pitch: f32, count: usize) -> usize {
+fn tab_drag_target_index(leading: f32, slot: f32, pitch: f32, count: usize) -> usize {
     if count == 0 {
         return 0;
     }
-    let index = if pointer_offset <= 0.0 {
-        0
-    } else {
-        (pointer_offset / row_pitch).floor() as usize
-    };
-    index.min(count - 1)
+    let center = leading + slot * 0.5;
+    ((center / pitch.max(1.0)).floor() as usize).min(count - 1)
 }
 
 /// Width-aware tab title truncation.
@@ -25940,8 +26392,8 @@ mod tests {
         px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
         settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_icon_color,
-        tab_slot_width, tail_tab_title, vertical_tab_drop_index,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
+        tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -26315,14 +26767,22 @@ mod tests {
     }
 
     #[test]
-    fn vertical_tab_drop_index_follows_the_row_pitch_and_clamps() {
-        assert_eq!(vertical_tab_drop_index(-12.0, 32.0, 3), 0);
-        assert_eq!(vertical_tab_drop_index(0.0, 32.0, 3), 0);
-        assert_eq!(vertical_tab_drop_index(31.9, 32.0, 3), 0);
-        assert_eq!(vertical_tab_drop_index(32.0, 32.0, 3), 1);
-        assert_eq!(vertical_tab_drop_index(70.0, 32.0, 3), 2);
-        assert_eq!(vertical_tab_drop_index(999.0, 32.0, 3), 2);
-        assert_eq!(vertical_tab_drop_index(10.0, 32.0, 0), 0);
+    fn tab_drag_leading_stays_inside_the_strip() {
+        // Pointer 140 px into a 100 px slot, 40 px grab, content 3 slots of 100 + 4 gap.
+        assert_eq!(tab_drag_leading(140.0, 40.0, 100.0, 308.0, 100.0), 0.0);
+        assert_eq!(tab_drag_leading(300.0, 40.0, 100.0, 308.0, 100.0), 160.0);
+        assert_eq!(tab_drag_leading(900.0, 40.0, 100.0, 308.0, 100.0), 208.0);
+        assert_eq!(tab_drag_leading(0.0, 40.0, 100.0, 308.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn tab_drag_target_index_crosses_slot_boundaries_and_clamps() {
+        // Centre of the pill decides the slot; the last slot wins past the end.
+        assert_eq!(tab_drag_target_index(0.0, 100.0, 104.0, 3), 0);
+        assert_eq!(tab_drag_target_index(55.0, 100.0, 104.0, 3), 1);
+        assert_eq!(tab_drag_target_index(160.0, 100.0, 104.0, 3), 2);
+        assert_eq!(tab_drag_target_index(999.0, 100.0, 104.0, 3), 2);
+        assert_eq!(tab_drag_target_index(0.0, 100.0, 104.0, 0), 0);
     }
 
     #[test]

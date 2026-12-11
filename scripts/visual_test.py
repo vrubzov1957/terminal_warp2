@@ -616,7 +616,8 @@ class Session:
             ),
             RUST_LOG=(
                 "nexus_session=debug,nexus_terminal=debug,nexus_ui=info,nexus_app=info,"
-                "nexus_client=debug,nexus_daemon=info,nexus::scroll=debug,nexus::bootstrap=debug"
+                "nexus_client=debug,nexus_daemon=info,nexus::scroll=debug,nexus::bootstrap=debug,"
+                "nexus::tab_drag=debug"
             ),
         )
         if sys.platform == "win32":
@@ -1045,7 +1046,8 @@ def main() -> int:
         default=[],
         help=(
             "synthetic input item, repeatable: key:ctrl-t, type:query, click:X,Y, rclick:X,Y, "
-            "move:X,Y, drag:X1,Y1,X2,Y2, scroll:X,Y,DX,DY[,lines] (pixels by default) "
+            "move:X,Y, drag:X1,Y1,X2,Y2, draghold:X1,Y1,X2,Y2, release:X,Y, "
+            "scroll:X,Y,DX,DY[,lines] (pixels by default) "
             "(coordinates are GPUI window points, screenshot pixels / 2 on Retina)"
         ),
     )
