@@ -1,7 +1,7 @@
 # Working document: iteration 165 — Rex-parity polish across chrome, terminal capture, remote hosts and settings
 
 > Document status: in progress
-> Started: 2026-12-11 · Last updated: 2026-12-11 21:50
+> Started: 2026-12-11 · Last updated: 2026-12-11 22:55
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
 
@@ -81,8 +81,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - [x] 165-J — quick open filtering/insert (code + visual)
 - [x] 165-K — remove top-bar Settings button
 - [x] 165-L — narrow resize artefact (code; regression test passes)
-- [~] Verification — static validation passes; `scripts/check.sh` and Windows tests running; package pending
-- [~] Docs — working doc updated; report/CHANGELOG in progress; no new ADR needed
+- [x] Verification — static validation, `scripts/check.sh`, Windows check/tests and `package-macos.sh` pass
+- [x] Docs — working doc, report and CHANGELOG updated; no new ADR needed
 
 Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 
@@ -115,7 +115,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-11 21:40 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
 | 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | The first run exposed a real prompt-prefixed echo leak; after the fix, `windows_powershell_one_line_output_never_leaks_the_next_prompt` passes (full suite rerunning). |
 | 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
-| 2026-12-11 21:50 | `./scripts/check.sh` | running | Third run after the doc-markdown fix; log `tmp/check-165-full3.log`. |
+| 2026-12-11 22:45 | `./scripts/check.sh` | passed | Final run on `70b6278`; `CHECK_EXIT=0`, log `tmp/check-165-full7.log`. |
+| 2026-12-11 22:55 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; `dist/Nexus-Terminal-macos-unsigned.zip`. |
 
 ## 9. Step log
 
@@ -223,3 +224,11 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     `output_start_line == 0`. This also keeps a real output row that merely ends with the command
     text from being dropped.
   - Rerunning the full Windows `nexus-session` suite and the local gate.
+
+- 2026-12-11 22:35 — Windows suite green; gate follow-ups.
+  - The full Windows `nexus-session` suite passes: 5/5 `windows_powershell_integration` tests
+    (including the one-line wrapped echo) and 4/4 `windows_pty_fixture` tests. The Windows
+    `nexus-client` suite also passes, including the live remote reattach test.
+  - Local `scripts/check.sh` passed once the static contract and two clippy `doc_markdown` nits were
+    fixed (`ConPTY` → `` `ConPTY` `` in the new docs, `first().is_some()` → `!is_empty()`).
+  - Final gate rerun is in `tmp/check-165-full7.log`; packaging follows.

@@ -137,8 +137,8 @@ reported that the right card touched the settings container edge.
 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | Full suite: all 5 `windows_powershell_integration` tests (including the one-line and wrapped-echo cases) and all 4 `windows_pty_fixture` tests. |
 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
-| `./scripts/check.sh` | running | Final rerun after the last contract update; log `tmp/check-165-full6.log`. |
-| `./scripts/package-macos.sh` | pending result | Bundle verification after the final gate. |
+| `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test gate, log `tmp/check-165-full7.log`. |
+| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165.log`. |
 
 ## Commands
 
@@ -179,7 +179,7 @@ NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
 | Item | Reason | Evidence |
 |---|---|---|
 | Exact Rex palette parity | The palette is still the `gpui-component` `Command` widget; row metrics and selection colour come from the global theme. Footer hints, the 360 px cap and the magnifier are done. A custom palette is the follow-up. | `crates/nexus-ui/src/workspace.rs` palette wrapper; `tmp/visual-165-g` |
-| Fresh Windows GUI recording of items 5 and 12 | The SSH builder is in session 0; an interactive GPUI run needs `PsExec -i 1`. The Windows build type-checks and the session tests run there, but the echoed-command and narrow-resize frames were not re-recorded on Windows this iteration. | Windows `cargo check` log `tmp/win-check-165.log` |
+| Fresh Windows GUI recording of items 5 and 12 | The SSH builder is in session 0; an interactive GPUI run needs `PsExec -i 1`. The Windows build type-checks, and the automated PowerShell/ConPTY tests (5 integration + 4 PTY fixture) pass, but the echoed-command and narrow-resize frames were not re-recorded as GUI screenshots on Windows this iteration. | Windows logs `tmp/win-session-tests3-165.log`, `tmp/win-check-165.log` |
 | Command pill hit area under the synthetic harness | The synthetic click only lands on the pill's right portion (the app-render and hit-test are offset a few points for the absolute toast); real pointer input is unaffected. Copy was still verified end-to-end via `pbpaste`. | `tmp/visual-165-daemon7`…`-10`; `pbpaste` result |
 
 ## Notes for the next iteration

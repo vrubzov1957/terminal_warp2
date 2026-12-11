@@ -7,8 +7,8 @@
 - **Terminal capture.** Classic Line-scroll capture clips to whole rows, so the composer no longer
   cuts the last row in half; Smooth mode keeps pixel rows. Ghostty reflow restarts the running block
   at the cursor and keeps the carry-over rows, removing the narrow-resize garbage at line starts.
-  On Windows ConPTY, a frozen block drops the single echoed command row that duplicated the first
-  output line.
+  On Windows ConPTY, a frozen block drops the echoed prompt/command rows (including a wrapped
+  echo) that duplicated the first output line.
 - **Remote hosts.** `Add Remote Host…` now matches Rex: the session switcher stays open, the row is
   highlighted, and a focused endpoint field opens beside it (Esc returns to the switcher). Remote
   failures are classified: `Server unavailable` for an unreachable host (works for daemon-backed
