@@ -84,9 +84,9 @@ starts).
    in a fresh bounded Lua VM (`run_action`); the palette lists custom actions after the built-ins,
    sorted by category then title; Enter runs the function and dispatches the ids it queued with
    `nexus.invoke` (capped at 16). A returned string becomes a success toast; an error becomes an
-   error toast. Evidence: `tmp/visual-165-lua11` (custom row filtered by "docs"),
-   `tmp/visual-165-lua12` (Enter splits the pane and shows `Documentation opened`),
-   `tmp/visual-165-lua13` (Esc).
+   error toast. Evidence: `tmp/visual-165-lua-final-filter` (custom row filtered by "docs"),
+   `tmp/visual-165-lua-final-run` (Enter splits the pane and shows the green
+   `Documentation opened` toast), `tmp/visual-165-lua13` (Esc).
 10. **Quick open** — **done**. `Cmd+T`/`Cmd+O` route to `open_files`; typing filters the current
     directory's first-level entries and Enter inserts the selected name into the prompt without
     executing it. Evidence: `tmp/visual-165-g`/`-i` (picker), `tmp/visual-165-j` (`Car` filters),
@@ -174,7 +174,7 @@ starts).
 | `cargo test -p nexus-config` | passed | 15 tests: action metadata/defaults, invalid and duplicate names, unsupported `args`, `run_action` + `nexus.invoke`, first-line error extraction. |
 | `cargo test -p nexus-ui --lib --features lua-config` | passed | 305 tests, including palette filtering, custom-action matching and `run_custom_action_at` against a temp `init.lua`. |
 | `python3 scripts/static-validate.py` | passed | Iteration-165 contract now also covers `nexus.action`, `run_action`, `CustomAction`, `PaletteEntry::Custom` and the fixed-row marker. |
-| Visual harness, Lua fixture (`--seed-file`) | passed | `tmp/visual-165-lua11` custom row, `-lua12` Enter + toast, `-lua13` Esc; `tmp/visual-165-rows2-full` / `-few` prove identical 40 pt rows. |
+| Visual harness, Lua fixture (`--seed-file`) | passed | `tmp/visual-165-lua-final-filter` custom row, `-lua-final-run` Enter + green toast, `tmp/visual-165-lua13` Esc; `tmp/visual-165-rows2-full` / `-few` prove identical 40 pt rows. |
 | Windows GUI via `PsExec -i 1` + `scp` | passed | `tmp/visual-165-win` echo test; `tmp/visual-165-win-lua` Lua action split + success toast; `tmp/visual-165-win-resize` narrow 520×400 capture with all 20 lines intact. |
 | `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165-lua.log`. |
