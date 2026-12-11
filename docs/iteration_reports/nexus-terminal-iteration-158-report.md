@@ -55,12 +55,13 @@ of this change.
 
 | Check | Result | Evidence |
 |---|---|---|
-| `./scripts/check.sh` | passed | `CHECK_EXIT=0`; fmt/clippy/tests; log `tmp/check-iter158-c.log` |
+| `./scripts/check.sh` | passed | `CHECK_EXIT=0`; fmt/clippy/tests; log `tmp/check-iter158-e.log` |
 | `cargo test -p nexus-ui --lib --features lua-config iteration_158` | passed | 1 test for the env switch |
-| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; log `tmp/package-iter158-b.log` |
+| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; log `tmp/package-iter158-d.log` |
 | `scripts/static-validate.py` | passed | `iteration_158_contracts()`; workspace manifest `c1878e754050` |
 | `cargo fmt --all --check`, `cargo metadata --locked`, `git diff --check` | passed | clean after the final edits |
 | Settings window opens from `open-settings` | passed | `tmp/visual-158-final-settings/initial.png` |
+| Settings window on Windows | passed | `tmp/visual-win-158c/initial.png`; 29 self-captures, caption controls visible |
 | Day/night toggle + light theme | passed | `tmp/visual-158-light2/app-captures/settings-0119.png`; moon icon and light palette |
 | Terminal repaints in light theme | passed | `tmp/visual-158-live2/app-captures/app-0188.png` after resize |
 | Done closes only Settings | passed | `tmp/visual-158-final-close`; log `closed the Settings window`, main capture continues |
@@ -83,8 +84,34 @@ of this change.
 
 ## Windows check
 
-The same commit was pulled on the Windows machine `192.168.3.60` (`D:\Xeon\dev\terminal_warp2`)
-and verified there; details are appended after the run.
+The same commits were pulled on `192.168.3.60` (`D:\Xeon\dev\terminal_warp2`) and verified
+there. A plain `cargo` invocation uses a stale patched
+`target/nexus-third-party/alacritty_terminal-0.25.1` on that machine, so every command goes through
+`./scripts/cargo-nexus.sh`, which re-runs the patch preparation first.
+
+| Check | Result |
+|---|---|
+| `git pull --ff-only origin main` | up to date at `3bba03e` |
+| `./scripts/cargo-nexus.sh check -p nexus-app` | passed (`CHECK_OK`, log `check-win-158c.log`) |
+| `./scripts/cargo-nexus.sh test -p nexus-ui --lib -p nexus-keymap -p nexus-config` | passed (`TEST_OK`, log `test-win-158c.log`) |
+| `./scripts/cargo-nexus.sh build -p nexus-app --features visual-test-capture` | passed (`BUILD_OK`) |
+| Settings window renders | 29 `settings-*.png` self-captures; `tmp/visual-win-158c/initial.png` |
+| Done closes only Settings | log `closed the Settings window`; the main window kept capturing (48 further `app-*.png`) |
+| Caption controls | minimize / maximize / close drawn in the Settings titlebar |
+
+The Windows harness runs from the interactive console session through `PsExec -i 1`, because an
+SSH login lives in session 0 and cannot host a visible GPUI window.
+
+Two Windows-only defects surfaced during this check and were fixed in the same iteration:
+
+- **Window identity.** GPUI's `window_title()` returns `""` on Windows (the platform `get_title`
+  implementation is macOS-only). The first run produced no `settings-*.png`, Settings-targeted
+  input went to the terminal, and `save_config` could pick the Settings window as the main one.
+  Lifecycle, save, self-capture and harness input now compare `AnyWindowHandle::window_id()`.
+- **Caption controls.** `appears_transparent` maps to `hide_title_bar` on Windows, so the Settings
+  window had no minimize/maximize/close controls. It now appends the same
+  `windows_caption_buttons` as the main window, and the empty titlebar middle is a native drag
+  area. macOS traffic lights are unchanged.
 
 ## Files
 

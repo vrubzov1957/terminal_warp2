@@ -247,6 +247,17 @@ Lifecycle details:
   with the first animation frames. A probe during development measured 12 frames / ~200 ms
   (≈60 fps) on the switch spring.
 
+### Windows runtime check
+
+The window was also built and driven on the Windows machine (`D:\Xeon\dev\terminal_warp2`,
+`192.168.3.60`). Because an SSH login is in session 0, the harness itself was started in the
+interactive console session with `PsExec -i 1`. The first run exposed two Windows-only defects,
+both fixed here: `get_title` is macOS-only (so window identity moved to handle ids) and
+`appears_transparent` hides the native caption on Windows (so the Settings titlebar now reuses
+`windows_caption_buttons`). The final run wrote 29 `settings-*.png` frames, and a synthetic click on
+`Done` logged `closed the Settings window` while the terminal window kept producing `app-*.png`
+frames.
+
 ### Harness
 
 - `scripts/visual_test.py` accepts `--window main|settings` and `--input-window main|settings`.

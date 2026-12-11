@@ -2352,9 +2352,17 @@ def iteration_158_contracts() -> None:
         '"../assets/icons/sliders.svg"',
         "with_spring(",
         "schedule_save_config",
+        "fn is_settings_window(&self, window: &Window)",
+        "handle.window_id() == window.window_handle().window_id()",
+        "windows_caption_buttons(zoom)",
     ):
         if marker not in workspace:
             fail(f"iteration-158 contract: settings window marker lost ({marker!r})")
+    if 'window_title() == "Settings"' in workspace or 'window_title() != "Settings"' in workspace:
+        fail(
+            "iteration-158 contract: the Settings window is identified by its title, "
+            "but GPUI returns titles only on macOS"
+        )
 
     harness = (ROOT / "scripts/visual_test.py").read_text(
         encoding="utf-8", errors="replace"
@@ -2375,6 +2383,8 @@ def iteration_158_contracts() -> None:
         fail("iteration-158 contract: macOS Settings… menu item lost")
     if "settings-{index:04}.png" not in app:
         fail("iteration-158 contract: settings self-capture lost")
+    if "main_window_id" not in app:
+        fail("iteration-158 contract: settings capture/input no longer skips the main window by id")
 
 
 def iteration_159_contracts() -> None:
