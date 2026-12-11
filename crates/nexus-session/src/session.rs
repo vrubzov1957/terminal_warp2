@@ -1779,7 +1779,13 @@ fn freeze_surface_output(
             .lines
             .first()
             .map(|line| line.plain_text().trim().to_owned());
-        if !command.is_empty() && echoed.as_deref() == Some(command) {
+        // PowerShell echoes the prompt together with the command on the submit row
+        // (`PS C:\Users\me> pwd`), so the row only ends with the command. Match either form,
+        // but only the first retained row and only on a ConPTY surface.
+        let echoed_command = echoed.as_deref().is_some_and(|row| {
+            row == command || (row.len() > command.len() && row.ends_with(command))
+        });
+        if !command.is_empty() && echoed_command {
             frame.lines = Arc::new(frame.lines[1..].to_vec());
             frame.output_start_line = frame.output_start_line.saturating_add(1);
             frame.output_total_lines = frame.output_total_lines.saturating_sub(1);

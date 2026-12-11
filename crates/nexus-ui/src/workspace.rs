@@ -6358,10 +6358,9 @@ impl WorkspaceView {
                 &session.endpoint,
                 SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id
             )
-        }) && self
+        }) && !self
             .session_tab_indices(self.sessions[session_index].id)
-            .first()
-            .is_some()
+            .is_empty()
         {
             self.switch_session(session_index, window, cx);
             return;
