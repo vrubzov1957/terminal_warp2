@@ -23,6 +23,9 @@ vt-ghostty = ["nexus-ui/vt-ghostty"]
 cactus = ["nexus-ui/cactus"]
 # Opt-in right-hand side panel (live hosts, project workspaces, AI chat). Off by default.
 side-panel = ["nexus-ui/side-panel"]
+# Opt-in Lua config layer (`init.lua`). Off by default: the shipped binary has no `nexus-config`
+# or `mlua` dependency.
+lua-config = ["nexus-ui/lua-config"]
 
 [dependencies]
 anyhow.workspace = true

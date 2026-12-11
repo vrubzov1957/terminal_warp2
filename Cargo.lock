@@ -4301,6 +4301,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-config"
+version = "0.1.159"
+dependencies = [
+ "mlua",
+ "nexus-domain",
+ "nexus-keymap",
+ "tempfile",
+]
+
+[[package]]
 name = "nexus-context"
 version = "0.1.159"
 dependencies = [
@@ -4375,7 +4385,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
- "toml",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "unicode-segmentation",
  "uuid",
@@ -4457,6 +4467,10 @@ dependencies = [
  "tracing",
  "uds_windows",
 ]
+
+[[package]]
+name = "nexus-keymap"
+version = "0.1.159"
 
 [[package]]
 name = "nexus-local-intent"
@@ -4702,6 +4716,7 @@ dependencies = [
  "nexus-activity",
  "nexus-ai",
  "nexus-client",
+ "nexus-config",
  "nexus-context",
  "nexus-domain",
  "nexus-ergonomics",
@@ -4710,6 +4725,7 @@ dependencies = [
  "nexus-i18n",
  "nexus-intelligence",
  "nexus-ipc",
+ "nexus-keymap",
  "nexus-local-intent",
  "nexus-logging",
  "nexus-mascot",

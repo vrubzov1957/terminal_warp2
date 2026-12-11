@@ -1,3 +1,29 @@
+# Iteration 160 — layered keymap and optional `init.lua` (implemented after 164)
+
+- **Shortcuts are one layered keymap.** `crates/nexus-keymap` resolves the built-in defaults, the
+  optional Lua layer and recorded Settings overrides with a clear `Default < Lua < Recorded`
+  precedence. `unbind` removes a default, a later layer replaces the same context/sequence, and a
+  sequence that is also a complete binding is rejected with a diagnostic instead of being guessed.
+- **The Settings table follows Rex.** Keyboard shortcuts is now a grouped table: the action name on
+  the left, one wide keycap on the right, a filter that also matches chords (`cmd+k`), reset for
+  recorded rows, and a tiny source label (`settings`, `init.lua:12`). Diagnostics and compiler-style
+  `file:line` messages sit above the groups.
+- **Settings looks like Rex across the whole surface.** A shared 220 pt sidebar, compact search with a
+  magnifier, 560 pt content column, semibold sentence-case group headers and 40 pt rows replace the
+  previous mixed chrome. The redundant "Save settings file" footer is gone: settings save and apply
+  automatically.
+- **Optional `init.lua` keymap layer.** With the `lua-config` cargo feature, the user's `init.lua`
+  next to `config.toml` can call `nexus.bind("ctrl+b>n", "next-tab")`, bind a context, or
+  `nexus.unbind("cmd-k")`. The Luau sandbox removes `os`, `io`, `package`, `debug`, `load*`,
+  `require`, `print` and friends, and enforces 32 MiB / 2M instructions / 500 ms. Lua runs only at
+  startup or on the explicit "Reload init.lua" action. A reload error keeps the previous valid
+  layer; deleting the file restores defaults.
+- **The feature is off by default.** The normal binary still has no `mlua` dependency. Build with
+  `--features lua-config`, or set `NEXUS_BUNDLE_EXTRA_FEATURES=lua-config` for a package.
+- **Deliberately not in this stage:** `nexus.config` data overrides, `nexus.command`, arbitrary
+  palette actions through `RunCommand`, modes, project-local Lua and event hooks. They need a
+  two-writer config story and an off-thread command model; the keymap layer does not depend on them.
+
 # Iteration 164 — one rectangle per pane for float, dock, zoom and maximize
 
 - **Float, Dock and Zoom now morph one rectangle per pane.** The previous float/dock mixed an

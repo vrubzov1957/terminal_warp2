@@ -12,9 +12,8 @@ use crate::{
         SelectSession4, SelectSession5, SelectSession6, SelectSession7, SelectSession8,
         ShowTerminal, SplitDown, SplitRight, StartBackgroundSessions, StopBackgroundSessions,
         ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane, ToggleNotifications,
-        TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
-        apply_shortcut_overrides, chord_from_keystroke, effective_shortcut, shortcut_display,
-        validate_shortcut,
+        TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs, chord_from_keystroke,
+        shortcut_display, validate_shortcut,
     },
     font_family_available,
     motion::{
@@ -35,6 +34,7 @@ use gpui::{
     WindowControlArea, canvas, div, font, hsla, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
+use gpui_component::Sizable as _;
 use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
@@ -17966,7 +17966,7 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(252.0))
+                    .w(px(220.0))
                     .h_full()
                     .border_r_1()
                     .border_color(Palette::border())
@@ -17979,8 +17979,22 @@ impl WorkspaceView {
                             .border_1()
                             .border_color(Palette::border())
                             .px_2()
-                            .py_1()
-                            .child(Input::new(&self.settings_search).appearance(false)),
+                            .h(px(30.0))
+                            .child(
+                                Input::new(&self.settings_search)
+                                    .appearance(false)
+                                    .with_size(px(12.0))
+                                    .h_full()
+                                    .prefix(
+                                        gpui::svg()
+                                            .data(include_bytes!(
+                                                "../assets/icons/settings-search.svg"
+                                            ))
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .text_color(Palette::faint()),
+                                    ),
+                            ),
                     )
                     .child(
                         div().flex().flex_col().mt_4().gap_1().children(
@@ -18023,34 +18037,7 @@ impl WorkspaceView {
                                 }),
                         ),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("save-settings-file")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded_lg()
-                            .px_2()
-                            .py_2()
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(Palette::muted())
-                            .hover(|this| {
-                                this.bg(Palette::surface_raised())
-                                    .text_color(Palette::foreground())
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(Palette::accent())
-                                    .child("</>"),
-                            )
-                            .child("Save settings file")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_config(window, cx);
-                            })),
-                    ),
+                    .child(div().flex_1()),
             )
             .child(
                 div()
@@ -18060,7 +18047,7 @@ impl WorkspaceView {
                     .overflow_y_scroll()
                     .px_10()
                     .py_8()
-                    .child(div().w_full().max_w(px(720.0)).mx_auto().child(content)),
+                    .child(div().w_full().max_w(px(560.0)).child(content)),
             )
     }
 
@@ -18154,8 +18141,9 @@ impl WorkspaceView {
                     .px_4()
                     .pt_3()
                     .pb_1()
-                    .text_size(px(10.0))
-                    .text_color(Palette::muted())
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(Palette::foreground())
                     .child("Typography"),
             )
             .child(
@@ -18523,6 +18511,7 @@ impl WorkspaceView {
                     .child(
                         div()
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(Palette::foreground())
                             .child(if dark { "Dark Mode" } else { "Light Mode" }),
                     )
@@ -18658,47 +18647,70 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Rex-style shortcut editor: grouped rows, effective chord, record/reset, filter and copy as
-    /// a Lua script for the future config layer.
+    /// Rex-style shortcut editor: grouped table, one wide keycap per action, record/reset, filter
+    /// and copy as Lua. Diagnostics and provenance sit above the groups.
     fn render_shortcut_settings(&mut self, scale: TextScale, cx: &mut Context<Self>) -> AnyElement {
+        let runtime = crate::keymap::current();
         let filter = self.shortcut_filter.read(cx).value().trim().to_lowercase();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut last_group = "";
+        let mut group_rows: Vec<(&'static str, Vec<AnyElement>)> = Vec::new();
+        let mut any_row = false;
         for spec in SHORTCUTS {
+            let primary = runtime.primary(spec.id, spec.context);
+            let chord = primary.map_or_else(String::new, crate::keymap::display_binding);
+            let search_chord = primary.map_or_else(String::new, |binding| {
+                binding.sequence.to_rex().to_lowercase()
+            });
+            let source = primary.map_or("unbound", |binding| binding.source.as_str());
+            let custom = runtime.is_recorded(spec.id);
+            let lua = runtime.has_lua_binding(spec.id);
             let matches = filter.is_empty()
                 || spec.label.to_lowercase().contains(&filter)
                 || spec.group.to_lowercase().contains(&filter)
-                || spec.id.contains(&filter);
+                || spec.id.contains(&filter)
+                || search_chord.contains(&filter)
+                || source.contains(&filter);
             if !matches {
                 continue;
             }
-            if spec.group != last_group {
-                last_group = spec.group;
-                rows.push(
-                    div()
-                        .mt_4()
-                        .mb_1()
-                        .text_size(px(scale.settings() * 0.82))
-                        .text_color(Palette::faint())
-                        .child(spec.group.to_uppercase())
-                        .into_any_element(),
-                );
+            any_row = true;
+            if group_rows
+                .last()
+                .is_none_or(|(group, _)| *group != spec.group)
+            {
+                group_rows.push((spec.group, Vec::new()));
             }
-            let chord = effective_shortcut(&self.config.shortcuts, spec).to_owned();
-            let custom = self.config.shortcuts.contains_key(spec.id);
-            rows.push(Self::render_shortcut_row(spec, &chord, custom, scale, cx));
+            let row = Self::render_shortcut_row(spec, &chord, source, custom, lua, scale, cx);
+            if let Some((_, rows)) = group_rows.last_mut() {
+                rows.push(row);
+            }
         }
+
+        let diagnostics = runtime
+            .diagnostics_for_display()
+            .into_iter()
+            .map(|diagnostic| {
+                (
+                    crate::keymap::diagnostic_label(diagnostic),
+                    diagnostic.severity == nexus_keymap::Severity::Error,
+                )
+            })
+            .collect::<Vec<_>>();
+        let lua_status = if crate::keymap::lua_supported() {
+            if runtime.lua_fatal() {
+                Some("init.lua has errors; the last valid bindings stay active.".to_owned())
+            } else if runtime.lua_loaded() {
+                Some(format!(
+                    "init.lua: {} key binding(s).",
+                    runtime.lua_binding_count()
+                ))
+            } else {
+                Some("No init.lua next to config.toml; defaults and config.toml apply.".to_owned())
+            }
+        } else {
+            None
+        };
         let has_overrides = !self.config.shortcuts.is_empty();
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .mt_4()
-                    .text_size(px(scale.settings()))
-                    .text_color(Palette::muted())
-                    .child("No shortcut matches this filter.")
-                    .into_any_element(),
-            );
-        }
+
         let mut this = div()
             .flex()
             .flex_col()
@@ -18706,17 +18718,28 @@ impl WorkspaceView {
                 div()
                     .mt_3()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_3()
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .text_size(px(scale.settings()))
                             .text_color(Palette::muted())
                             .child(
-                                "Click Record, then press the new combination. Changes are saved \
-                                 to config.toml and apply immediately.",
-                            ),
+                                "Shortcuts you set here override init.lua. Search for a key, \
+                                 such as cmd+k, to see what it does.",
+                            )
+                            .when_some(lua_status, |this, status| {
+                                this.child(
+                                    div()
+                                        .text_size(px(scale.settings() * 0.82))
+                                        .text_color(Palette::faint())
+                                        .child(status),
+                                )
+                            }),
                     )
                     .when(has_overrides, |this| {
                         this.child(
@@ -18753,9 +18776,46 @@ impl WorkspaceView {
                             .border_color(Palette::border())
                             .bg(Palette::surface())
                             .px_2()
-                            .py_1()
-                            .child(Input::new(&self.shortcut_filter).appearance(false)),
+                            .h(px(28.0))
+                            .child(
+                                Input::new(&self.shortcut_filter)
+                                    .appearance(false)
+                                    .with_size(px(12.0))
+                                    .h_full()
+                                    .prefix(
+                                        gpui::svg()
+                                            .data(include_bytes!(
+                                                "../assets/icons/settings-search.svg"
+                                            ))
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .text_color(Palette::faint()),
+                                    ),
+                            ),
                     )
+                    .when(crate::keymap::lua_supported(), |this| {
+                        this.child(
+                            div()
+                                .id("shortcuts-reload-lua")
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .px_3()
+                                .py_1()
+                                .cursor_pointer()
+                                .text_size(px(scale.settings()))
+                                .text_color(Palette::muted())
+                                .hover(|this| {
+                                    this.bg(Palette::surface_raised())
+                                        .text_color(Palette::foreground())
+                                })
+                                .child("Reload init.lua")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload_lua_keymap(cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("shortcuts-copy-lua")
@@ -18778,20 +18838,70 @@ impl WorkspaceView {
                             })),
                     ),
             )
-            .children(rows)
-            .when_some(self.shortcut_notice.clone(), |this, notice| {
-                this.child(
-                    div()
-                        .mt_3()
-                        .rounded_md()
-                        .bg(Palette::surface_muted())
-                        .px_3()
-                        .py_2()
-                        .text_size(px(scale.settings()))
-                        .text_color(Palette::muted())
-                        .child(notice),
-                )
+            .when(!diagnostics.is_empty(), |this| {
+                this.child(div().mt_3().flex().flex_col().gap_1().children(
+                    diagnostics.into_iter().map(|(label, is_error)| {
+                        div()
+                            .rounded_md()
+                            .bg(if is_error {
+                                rgba_opacity(Palette::danger(), 0.10)
+                            } else {
+                                Palette::surface_muted()
+                            })
+                            .px_3()
+                            .py_2()
+                            .text_size(px(scale.settings() * 0.9))
+                            .text_color(if is_error {
+                                Palette::danger()
+                            } else {
+                                Palette::muted()
+                            })
+                            .child(label)
+                    }),
+                ))
             });
+        for (group, rows) in group_rows {
+            this = this.child(
+                div()
+                    .mt_4()
+                    .mb_1()
+                    .text_size(px(scale.settings() * 0.95))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(Palette::foreground())
+                    .child(group),
+            );
+            this = this.child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface())
+                    .overflow_hidden()
+                    .children(rows),
+            );
+        }
+        if !any_row {
+            this = this.child(
+                div()
+                    .mt_4()
+                    .text_size(px(scale.settings()))
+                    .text_color(Palette::muted())
+                    .child("No shortcut matches this filter."),
+            );
+        }
+        this = this.when_some(self.shortcut_notice.clone(), |this, notice| {
+            this.child(
+                div()
+                    .mt_3()
+                    .rounded_md()
+                    .bg(Palette::surface_muted())
+                    .px_3()
+                    .py_2()
+                    .text_size(px(scale.settings()))
+                    .text_color(Palette::muted())
+                    .child(notice),
+            )
+        });
         this = this.when_some(self.shortcut_recording, |this, id| {
             this.child(Self::render_shortcut_capture(id, scale, cx))
         });
@@ -18801,26 +18911,40 @@ impl WorkspaceView {
     fn render_shortcut_row(
         spec: &'static crate::actions::ShortcutSpec,
         chord: &str,
+        source: &str,
         custom: bool,
+        lua: bool,
         scale: TextScale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let index = SHORTCUTS
+            .iter()
+            .position(|candidate| candidate.id == spec.id)
+            .unwrap_or(usize::MAX);
+        let is_last = SHORTCUTS
+            .iter()
+            .rfind(|candidate| candidate.group == spec.group)
+            .is_some_and(|candidate| candidate.id == spec.id);
+        let accent = custom || lua;
+        let source_label = match source {
+            "default" => None,
+            "settings" => Some("settings override".to_owned()),
+            "unbound" => Some("unbound".to_owned()),
+            other if other.starts_with("init.lua") => Some(format!("from {other}")),
+            other => Some(other.to_owned()),
+        };
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
-            .mt_2()
-            .rounded_md()
-            .border_1()
-            .border_color(if custom {
-                rgba_opacity(Palette::accent(), 0.45)
-            } else {
-                Palette::border()
-            })
-            .bg(Palette::surface())
+            .min_h(px(40.0))
             .px_3()
-            .py_2()
+            .py_1p5()
+            .when(!is_last, |this| {
+                this.border_b_1()
+                    .border_color(rgba_opacity(Palette::border(), 0.55))
+            })
             .child(
                 div()
                     .flex()
@@ -18828,54 +18952,40 @@ impl WorkspaceView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(scale.settings()))
+                            .text_size(px(scale.settings() * 1.05))
                             .text_color(Palette::foreground())
                             .child(spec.label),
                     )
-                    .child(
-                        div()
-                            .text_size(px(scale.settings() * 0.82))
-                            .text_color(Palette::faint())
-                            .child(if custom {
-                                format!("{} · custom", spec.id)
-                            } else {
-                                format!("{} · default", spec.id)
-                            }),
-                    ),
+                    .when_some(source_label, |this, label| {
+                        this.child(
+                            div()
+                                .mt_0p5()
+                                .text_size(px(scale.settings() * 0.78))
+                                .text_color(if accent {
+                                    Palette::accent()
+                                } else {
+                                    Palette::faint()
+                                })
+                                .child(label),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(scale.settings() * 0.95))
-                            .text_color(if custom {
-                                Palette::accent()
-                            } else {
-                                Palette::muted()
-                            })
-                            .child(shortcut_display(chord)),
-                    )
+                    .gap_1()
                     .when(custom, |this| {
                         this.child(
                             div()
-                                .id((
-                                    "shortcut-reset",
-                                    SHORTCUTS
-                                        .iter()
-                                        .position(|candidate| candidate.id == spec.id)
-                                        .unwrap_or(usize::MAX),
-                                ))
+                                .id(("shortcut-reset", index))
                                 .rounded_md()
                                 .px_2()
                                 .py_1()
                                 .cursor_pointer()
                                 .text_size(px(scale.settings() * 0.9))
-                                .text_color(Palette::muted())
+                                .text_color(Palette::faint())
                                 .hover(|this| {
                                     this.bg(Palette::surface_raised())
                                         .text_color(Palette::danger())
@@ -18888,23 +18998,37 @@ impl WorkspaceView {
                     })
                     .child(
                         div()
-                            .id((
-                                "shortcut-record",
-                                SHORTCUTS
-                                    .iter()
-                                    .position(|candidate| candidate.id == spec.id)
-                                    .unwrap_or(usize::MAX),
-                            ))
+                            .id(("shortcut-record", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .min_w(px(176.0))
                             .rounded_md()
                             .border_1()
-                            .border_color(Palette::border())
-                            .px_2()
-                            .py_1()
+                            .border_color(if accent {
+                                rgba_opacity(Palette::accent(), 0.45)
+                            } else {
+                                Palette::border()
+                            })
+                            .bg(Palette::surface_raised())
+                            .px_3()
+                            .py_1p5()
                             .cursor_pointer()
-                            .text_size(px(scale.settings() * 0.9))
-                            .text_color(Palette::foreground())
-                            .hover(|this| this.bg(Palette::surface_raised()))
-                            .child("Record")
+                            .font_family("Menlo")
+                            .text_size(px(scale.settings()))
+                            .text_color(if chord.is_empty() {
+                                Palette::muted()
+                            } else if accent {
+                                Palette::accent()
+                            } else {
+                                Palette::foreground()
+                            })
+                            .hover(|this| this.border_color(Palette::accent()))
+                            .child(if chord.is_empty() {
+                                "Record Shortcut".to_owned()
+                            } else {
+                                chord.to_owned()
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.shortcut_recording = Some(spec.id);
                                 this.shortcut_notice =
@@ -18969,10 +19093,18 @@ impl WorkspaceView {
                 self.config
                     .shortcuts
                     .insert(id.to_owned(), chord.to_owned());
-                apply_shortcut_overrides(cx, &self.config.shortcuts);
+                let runtime = crate::keymap::refresh(cx, &self.config.shortcuts);
                 self.shortcut_recording = None;
                 let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
-                self.shortcut_notice = Some(format!("{label} is now {}.", shortcut_display(chord)));
+                let suffix = if runtime.has_lua_binding(id) {
+                    " (overrides init.lua)"
+                } else {
+                    ""
+                };
+                self.shortcut_notice = Some(format!(
+                    "{label} is now {}{suffix}.",
+                    shortcut_display(chord)
+                ));
                 self.save_config_async(cx);
             }
             Err(message) => {
@@ -18984,9 +19116,14 @@ impl WorkspaceView {
 
     fn reset_shortcut(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if self.config.shortcuts.remove(id).is_some() {
-            apply_shortcut_overrides(cx, &self.config.shortcuts);
+            let runtime = crate::keymap::refresh(cx, &self.config.shortcuts);
             let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
-            self.shortcut_notice = Some(format!("{label} is back to its default."));
+            let next = if runtime.has_lua_binding(id) {
+                "init.lua"
+            } else {
+                "the built-in default"
+            };
+            self.shortcut_notice = Some(format!("{label} is back to {next}."));
             self.save_config_async(cx);
         }
     }
@@ -18996,19 +19133,42 @@ impl WorkspaceView {
             return;
         }
         self.config.shortcuts.clear();
-        apply_shortcut_overrides(cx, &self.config.shortcuts);
-        self.shortcut_notice = Some("All shortcuts are back to their defaults.".to_owned());
+        let _ = crate::keymap::refresh(cx, &self.config.shortcuts);
+        self.shortcut_notice =
+            Some("All recorded shortcuts are back to init.lua and the defaults.".to_owned());
         self.save_config_async(cx);
     }
 
+    fn reload_lua_keymap(&mut self, cx: &mut Context<Self>) {
+        let runtime = crate::keymap::reload(cx, &self.config.shortcuts);
+        self.shortcut_notice = Some(if runtime.lua_fatal() {
+            "init.lua has errors; the previous valid bindings stay active.".to_owned()
+        } else if runtime.lua_loaded() {
+            format!(
+                "Reloaded init.lua: {} key binding(s).",
+                runtime.lua_binding_count()
+            )
+        } else {
+            "No init.lua found; defaults and recorded settings apply.".to_owned()
+        });
+        cx.notify();
+    }
+
     fn copy_shortcuts_as_lua(&mut self, cx: &mut Context<Self>) {
-        let mut script = String::from("-- Nexus shortcuts. Paste into a future init.lua.\n");
-        for spec in SHORTCUTS {
-            let chord = effective_shortcut(&self.config.shortcuts, spec);
-            let _ = writeln!(script, "nexus.bind(\"{chord}\", \"{}\")", spec.id);
+        let mut script = String::from(
+            "-- Nexus Terminal shortcuts.\n\
+             -- Paste into init.lua next to config.toml.\n",
+        );
+        if self.config.shortcuts.is_empty() {
+            script.push_str("-- No recorded overrides; the built-in defaults apply.\n");
+        }
+        for (id, chord) in &self.config.shortcuts {
+            let chord = nexus_keymap::KeySequence::parse(chord)
+                .map_or_else(|_| chord.replace('-', "+"), |sequence| sequence.to_rex());
+            let _ = writeln!(script, "nexus.bind(\"{chord}\", \"{id}\")");
         }
         cx.write_to_clipboard(ClipboardItem::new_string(script));
-        self.shortcut_notice = Some("Shortcut bindings copied as a Lua script.".to_owned());
+        self.shortcut_notice = Some("Recorded shortcuts copied as init.lua bindings.".to_owned());
         cx.notify();
     }
 
@@ -23429,7 +23589,7 @@ fn toggle_row(
         .min_w_0()
         .gap_4()
         .px_4()
-        .py_3()
+        .py_2()
         .border_b_1()
         .border_color(Palette::border())
         .child(
@@ -23496,7 +23656,7 @@ fn setting_value_row(title: &'static str, value: String) -> impl IntoElement {
         .min_w_0()
         .gap_4()
         .px_4()
-        .py_3()
+        .py_2()
         .border_b_1()
         .border_color(Palette::border())
         .child(

@@ -416,7 +416,7 @@ pub struct ShortcutSpec {
     pub context: &'static str,
     pub default_chord: &'static str,
     action_name: fn() -> &'static str,
-    make: fn(&str) -> KeyBinding,
+    make: fn(&str, Option<&str>) -> KeyBinding,
 }
 
 impl ShortcutSpec {
@@ -427,8 +427,8 @@ impl ShortcutSpec {
     }
 
     #[must_use]
-    pub fn binding(&self, chord: &str) -> KeyBinding {
-        (self.make)(chord)
+    pub fn binding_in_context(&self, chord: &str, context: Option<&str>) -> KeyBinding {
+        (self.make)(chord, context)
     }
 }
 
@@ -441,7 +441,13 @@ macro_rules! shortcut {
             context: $context,
             default_chord: $chord,
             action_name: <$action as gpui::Action>::name_for_type,
-            make: |chord: &str| KeyBinding::new(chord, <$action>::default(), Some($context)),
+            make: |chord: &str, context: Option<&str>| {
+                KeyBinding::new(
+                    chord,
+                    <$action>::default(),
+                    Some(context.unwrap_or($context)),
+                )
+            },
         }
     };
 }
@@ -691,52 +697,24 @@ pub fn effective_shortcut<'a>(
         .unwrap_or(spec.default_chord)
 }
 
-/// Rebuild every rebindable shortcut from `overrides`, keeping every other binding untouched.
-///
-/// GPUI has no per-action keymap removal, but it can expose the current table and clear it. We
-/// snapshot the table, drop only the actions this module owns, restore the rest (component and
-/// non-rebindable defaults included) and re-add one binding per shortcut. This keeps live rebinds
-/// predictable without re-running component registration.
-pub fn apply_shortcut_overrides(
-    cx: &mut App,
-    overrides: &std::collections::BTreeMap<String, String>,
-) {
-    let owned = SHORTCUTS
-        .iter()
-        .map(ShortcutSpec::action_name)
-        .collect::<std::collections::HashSet<_>>();
-    let retained = {
-        let keymap = cx.key_bindings();
-        let keymap = keymap.borrow();
-        keymap
-            .bindings()
-            .filter(|binding| !owned.contains(binding.action().name()))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    cx.clear_key_bindings();
-    cx.bind_keys(retained);
-    cx.bind_keys(
-        SHORTCUTS
-            .iter()
-            .map(|spec| spec.binding(effective_shortcut(overrides, spec)))
-            .collect::<Vec<_>>(),
-    );
-    // The clearing pass above drops every `OpenSettings` binding, including the punctuation
-    // chords that must outrank an input-scoped binding. Add them back last so they keep the
-    // highest precedence after a live shortcut change too.
-    cx.bind_keys(settings_entry_bindings());
-}
-
 /// Validate a recorded chord before it is written to the config.
 pub fn validate_shortcut(
     overrides: &std::collections::BTreeMap<String, String>,
     id: &str,
     chord: &str,
 ) -> Result<(), String> {
-    let spec = shortcut_spec(id).ok_or_else(|| format!("Unknown shortcut action “{id}”."))?;
-    let keystroke = gpui::Keystroke::parse(chord)
-        .map_err(|_| format!("“{chord}” is not a key combination GPUI understands."))?;
+    let spec = shortcut_spec(id)
+        .ok_or_else(|| format!("Unknown shortcut action \u{201c}{id}\u{201d}."))?;
+    let sequence = nexus_keymap::KeySequence::parse(chord)
+        .map_err(|error| format!("\u{201c}{chord}\u{201d} is not a key combination: {error}"))?;
+    if !sequence.is_single_chord() {
+        return Err(
+            "Settings records one chord. Use init.lua for a multi-step sequence.".to_owned(),
+        );
+    }
+    let keystroke = gpui::Keystroke::parse(&sequence.to_gpui()).map_err(|_| {
+        format!("\u{201c}{chord}\u{201d} is not a key combination GPUI understands.")
+    })?;
     let key = keystroke.key.as_str();
     if matches!(
         key,
@@ -755,6 +733,31 @@ pub fn validate_shortcut(
     if keystroke.modifiers.platform && is_macos_reserved(key) {
         return Err(format!("{chord} is reserved by macOS."));
     }
+    // Check the live resolved map first: it includes Lua bindings and sequences that the static
+    // table cannot see.
+    let runtime = crate::keymap::current();
+    for existing in &runtime.resolution.bindings {
+        if existing.action == id {
+            continue;
+        }
+        let same_context = existing
+            .context
+            .as_deref()
+            .is_none_or(|context| context == spec.context);
+        if !same_context {
+            continue;
+        }
+        if existing.sequence == sequence
+            || existing.sequence.is_strict_prefix_of(&sequence)
+            || sequence.is_strict_prefix_of(&existing.sequence)
+        {
+            return Err(format!(
+                "{} already uses {}.",
+                action_label(&existing.action),
+                existing.sequence.display()
+            ));
+        }
+    }
     if let Some(other) = SHORTCUTS.iter().find(|other| {
         other.id != id
             && other.context == spec.context
@@ -765,13 +768,14 @@ pub fn validate_shortcut(
     Ok(())
 }
 
+fn action_label(id: &str) -> &str {
+    shortcut_spec(id).map_or(id, |spec| spec.label)
+}
+
 /// Compare chords by parsed key and modifiers, not by modifier spelling order.
 #[must_use]
 pub fn chords_equal(left: &str, right: &str) -> bool {
-    match (gpui::Keystroke::parse(left), gpui::Keystroke::parse(right)) {
-        (Ok(left), Ok(right)) => left.key == right.key && left.modifiers == right.modifiers,
-        _ => left == right,
-    }
+    nexus_keymap::chords_equal(left, right)
 }
 
 fn is_macos_reserved(key: &str) -> bool {
@@ -1156,12 +1160,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", ClearPromptInput, Some("NexusOverlay && Input")),
         KeyBinding::new("cmd-c", ClearPromptInput, Some("NexusOverlay && Input")),
     ]);
-    // Rebindable shortcuts are layered on top of the built-in table. The config is read here
-    // (before the first window exists) so a recorded chord is active from the first frame; the
-    // Settings screen later calls the same function to apply a change live.
+    // Rebindable shortcuts are layered on top of the built-in table. The config and the optional
+    // `init.lua` layer are read here (before the first window exists) so a recorded or Lua chord is
+    // active from the first frame; the Settings screen later calls the same runtime to apply a
+    // change live.
     let overrides = nexus_domain::config::AppConfig::load_or_default()
         .map_or_default(|config| config.shortcuts);
-    apply_shortcut_overrides(cx, &overrides);
+    crate::keymap::init(cx, &overrides);
 }
 
 #[cfg(test)]

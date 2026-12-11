@@ -4,6 +4,7 @@ mod diagnostics;
 mod font_fallback_map;
 mod font_support;
 mod heartbeat;
+mod keymap;
 mod launch;
 mod motion;
 mod native_window;

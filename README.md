@@ -234,6 +234,12 @@ Read-only MCP foundation использует Context Gateway и permission mode
 
 Контекстные клавиши подчиняются текущему interaction mode: в `tmux`, `vim`, TUI/alternate screen и foreground programs terminal ownership важнее красивого overlay.
 
+### Настройка клавиш и `init.lua`
+
+**Настройки → Keyboard shortcuts** показывают сгруппированную таблицу действий: нажмите клавишу справа, чтобы записать новое сочетание. Записанные клавиши сохраняются в `config.toml`, применяются сразу и переопределяют `init.lua`; сброс возвращает сочетание из `init.lua` или встроенный дефолт.
+
+Для переносимых dotfiles есть опциональный Lua-слой (как в Rex/WezTerm): `init.lua` рядом с `config.toml` может вызывать `nexus.bind("ctrl+b>n", "next-tab")` и `nexus.unbind("cmd-k")`. Слой выключен в обычной сборке; включите его через `--features lua-config`. Подробности, API, безопасность и ограничения — в [`docs/CONFIG_LUA.md`](docs/CONFIG_LUA.md).
+
 ---
 
 ## 🧱 Стек

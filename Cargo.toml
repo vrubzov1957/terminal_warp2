@@ -10,6 +10,8 @@ members = [
   "crates/nexus-vt-ghostty",
   "crates/nexus-vt-engine",
   "crates/nexus-ui",
+  "crates/nexus-keymap",
+  "crates/nexus-config",
   "crates/nexus-ergonomics",
   "crates/nexus-cactus-runtime",
   "crates/nexus-local-intent",

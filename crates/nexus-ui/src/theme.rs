@@ -289,7 +289,7 @@ impl TextScale {
     /// Settings section title.
     #[must_use]
     pub fn settings_title(self) -> f32 {
-        self.base * 1.7
+        self.base * 1.5
     }
 
     /// Settings row label and description.

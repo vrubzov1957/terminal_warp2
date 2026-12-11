@@ -21,9 +21,14 @@ cactus = []
 # the default product build has no side panel surface, no `cmd-shift-s`/`cmd-shift-a`/`cmd-shift-n`
 # bindings and no `toggle-side-panel`/`open-ai-panel`/`open-session-launcher` palette commands.
 side-panel = []
+# Optional user `init.lua` behaviour layer. Off by default: the shipped binary has no `nexus-config`
+# dependency and never evaluates user Lua.
+lua-config = ["dep:nexus-config"]
 
 [dependencies]
 nexus-domain = { path = "../nexus-domain" }
+nexus-keymap = { path = "../nexus-keymap" }
+nexus-config = { path = "../nexus-config", optional = true }
 nexus-i18n = { path = "../nexus-i18n" }
 nexus-output-store = { path = "../nexus-output-store" }
 nexus-platform-memory = { path = "../nexus-platform-memory" }
