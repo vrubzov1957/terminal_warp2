@@ -2429,7 +2429,7 @@ def iteration_165_contracts() -> None:
         "theme-rail-dark-scroll",
         "theme-rail-light-scroll",
         "fn render_remote_add_dialog",
-        'id("remote-add-layer")',
+        'id("remote-add-popover")',
         "remote_add_error",
         "RemoteFailureKind::DaemonMissing",
         "fn push_command_toast",
@@ -2448,7 +2448,7 @@ def iteration_165_contracts() -> None:
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
         "clip_to_whole_rows",
-        "content_bounds.size.height = px(whole_rows * row)",
+        "content_bounds.size.height = capture_whole_row_height(",
         "self.open_files(&OpenFiles, window, cx)",
     ):
         if marker not in pane:
