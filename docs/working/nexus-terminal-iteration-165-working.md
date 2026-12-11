@@ -113,9 +113,9 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-11 18:25 | `git status --short` | passed | clean tree at `97bb58f` |
 | 2026-12-11 21:40 | `python3 scripts/static-validate.py` | passed | After updating the two stale iteration-165 markers (`remote-add-popover`, `capture_whole_row_height`). |
 | 2026-12-11 21:40 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
-| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | running | First attempt failed only because `NEXUS_LIBGHOSTTY_VT=1` was missing; rerun with the variable. |
-| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | running | Same environment. |
-| 2026-12-11 21:50 | `./scripts/check.sh` | running | Second run after the static-contract fix; log `tmp/check-165-full2.log`. |
+| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | The first run exposed a real prompt-prefixed echo leak; after the fix, `windows_powershell_one_line_output_never_leaks_the_next_prompt` passes (full suite rerunning). |
+| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
+| 2026-12-11 21:50 | `./scripts/check.sh` | running | Third run after the doc-markdown fix; log `tmp/check-165-full3.log`. |
 
 ## 9. Step log
 
@@ -203,3 +203,13 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     builder at `192.168.3.60` reset, fetched and checked out the same branch. `cargo check -p
     nexus-app` with `./scripts/cargo-nexus.sh` (which materializes the Windows-only patched
     `portable-pty`) passes on Windows.
+
+- 2026-12-11 22:05 — Windows test caught an incomplete echo-row drop.
+  - `windows_powershell_one_line_output_never_leaks_the_next_prompt` failed on round 1: the frozen
+    block began with `PS C:\Users\User> Write-Output 'one-line-1'`, then the real output. PowerShell
+    echoes the prompt *and* the command on the submit row, so the exact `row == command` comparison
+    in `freeze_surface_output` never matched.
+  - Fix: on ConPTY, drop the first retained row when it equals the command **or ends with** the
+    command (prompt-prefixed echo). Only the first row is considered, so real output is preserved.
+  - Also fixed a clippy `unnecessary_first_then_check` in the remote-session reuse guard.
+  - Rerunning the Windows one-line test and the full local gate.

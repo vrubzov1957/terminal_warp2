@@ -1739,6 +1739,15 @@ fn coalesce_semantic_bytes(first: Vec<u8>, bytes_rx: &flume::Receiver<Vec<u8>>) 
     bytes
 }
 
+/// Whether a prompt prefix ends in a shell prompt sigil.
+///
+/// ConPTY echoes the prompt and the submitted command into the block. The prompt is user
+/// configurable, but every common shell ends it with one of these characters; requiring one keeps
+/// a real output row that happens to end with the command text from being mistaken for the echo.
+fn prompt_ends(prefix: &str) -> bool {
+    prefix.ends_with(['>', '$', '#', '%', ']', '\u{276f}', '\u{3bb}'])
+}
+
 /// Materialize a completed block's output from the authoritative terminal grid.
 ///
 /// Returns whether the block ended up with non-empty frozen output. That answer is what decides
@@ -1767,29 +1776,52 @@ fn freeze_surface_output(
     }
     // Windows ConPTY can echo the submitted command on its own row below the prompt. The
     // submit floor keeps that row in the block, so a completed `pwd` showed `pwd` as its first
-    // output line. The block already renders the command in its header; drop exactly one leading
-    // row when it repeats the command. Only the first retained row can be the echo, and only
-    // ConPTY surfaces keep the submit floor.
+    // output line. The block already renders the command in its header, so drop the leading echo
+    // rows. PowerShell can echo the prompt and the command on one row (`PS C:\Users\me> pwd`) or
+    // wrap them over several rows (`PS C:\Users\me>` / `pwd`), and only ConPTY surfaces keep the
+    // submit floor.
     if frame.output_start_line == 0
         && terminal.boundary_clamps_to_submit_floor()
         && let Some(record) = engine.block_record(block_id)
     {
         let command = record.command.trim();
-        let echoed = frame
-            .lines
-            .first()
-            .map(|line| line.plain_text().trim().to_owned());
-        // PowerShell echoes the prompt together with the command on the submit row
-        // (`PS C:\Users\me> pwd`), so the row only ends with the command. Match either form,
-        // but only the first retained row and only on a ConPTY surface.
-        let echoed_command = echoed.as_deref().is_some_and(|row| {
-            row == command || (row.len() > command.len() && row.ends_with(command))
-        });
-        if !command.is_empty() && echoed_command {
-            frame.lines = Arc::new(frame.lines[1..].to_vec());
-            frame.output_start_line = frame.output_start_line.saturating_add(1);
-            frame.output_total_lines = frame.output_total_lines.saturating_sub(1);
-            tracing::debug!(%block_id, "dropped the echoed command row from a ConPTY block");
+        if !command.is_empty() {
+            // Rebuild the echoed input from the leading rows. A wrapped row boundary either
+            // dropped a space or split a word, so compare both a tight and a space-joined form.
+            let mut tight = String::new();
+            let mut spaced = String::new();
+            let mut drop_rows = 0;
+            for (index, line) in frame.lines.iter().take(8).enumerate() {
+                let text = line.plain_text();
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                tight.push_str(text);
+                if !spaced.is_empty() {
+                    spaced.push(' ');
+                }
+                spaced.push_str(text);
+                let prompt_prefix = [&tight, &spaced]
+                    .into_iter()
+                    .find_map(|candidate| candidate.strip_suffix(command).map(str::trim_end));
+                if let Some(prefix) = prompt_prefix
+                    && (prefix.is_empty() || prompt_ends(prefix))
+                {
+                    drop_rows = index + 1;
+                    break;
+                }
+            }
+            if drop_rows > 0 {
+                frame.lines = Arc::new(frame.lines[drop_rows..].to_vec());
+                frame.output_start_line = frame.output_start_line.saturating_add(drop_rows);
+                frame.output_total_lines = frame.output_total_lines.saturating_sub(drop_rows);
+                tracing::debug!(
+                    %block_id,
+                    drop_rows,
+                    "dropped the echoed command rows from a ConPTY block"
+                );
+            }
         }
     }
     let frozen = !frame.lines.is_empty();

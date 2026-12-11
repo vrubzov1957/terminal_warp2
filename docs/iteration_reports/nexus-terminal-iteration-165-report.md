@@ -38,10 +38,11 @@ reported that the right card touched the settings container edge.
    Smooth mode keeps pixel rows. Unit test
    `iteration_165_capture_clips_to_whole_rows_only_in_line_mode` passes.
 5. **Windows echoed command row** — **done (code; Windows type-check + tests)**. On ConPTY,
-   `freeze_surface_output` drops exactly one leading row when it equals the submitted command, so
-   the first real output rows are kept and the raw command is not repeated. Windows
-   `cargo check -p nexus-app` passes; the session tests run on the builder. A fresh Windows GUI
-   capture is listed under limitations.
+   `freeze_surface_output` drops exactly one leading row when it equals the submitted command or
+   ends with it (PowerShell echoes the prompt on the same row: `PS C:\Users\me> pwd`), so the
+   first real output rows are kept and the raw command is not repeated. Windows `cargo check -p
+   nexus-app` passes and the PowerShell one-line regression test passes on the builder. A fresh
+   Windows GUI capture is listed under limitations.
 6. **Add Remote Host dialog** — **done**. The Rex layout is implemented: the session switcher stays
    open, `Add Remote Host…` gets the accent-filled row, and a focused endpoint field opens beside it
    (`remote-add-popover`) with the magnifier, `ssh://me@host, user@host, /sock` placeholder and the
@@ -134,8 +135,8 @@ reported that the right card touched the settings container edge.
 | `cargo test -p nexus-session --features vt-ghostty` (macOS) | passed | 98 tests; includes the reflow regression test. |
 | `cargo test -p nexus-client` (macOS) | passed | Includes the unreachable/daemon-missing classification test. |
 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
-| Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | pending result | Rerun with `NEXUS_LIBGHOSTTY_VT=1`. |
-| Windows `./scripts/cargo-nexus.sh test -p nexus-client` | pending result | Same environment. |
+| Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed (targeted regression; full suite rerunning) | `windows_powershell_one_line_output_never_leaks_the_next_prompt` now passes after the prompt-prefixed echo drop; the earlier run had 4/5 integration tests green. |
+| Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
 | `./scripts/check.sh` | pending result | Full workspace fmt/check/clippy/test gate. |
 | `./scripts/package-macos.sh` | pending result | Bundle verification. |
 
