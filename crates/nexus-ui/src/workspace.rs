@@ -867,6 +867,17 @@ struct TabDragState {
     gap: f32,
 }
 
+/// The last 100 ms of a reorder: the lifted pill glides from where it was released to its final
+/// slot, then the real tab appears in place.
+#[derive(Clone, Debug)]
+struct TabDragSettle {
+    tab_id: TabId,
+    axis: TabDragAxis,
+    from: f32,
+    to: f32,
+    progress: SpringValue,
+}
+
 /// Zero-size GPUI drag preview. The visible pill is rendered inside the strip so it stays on the
 /// strip's axis; returning a sized preview here would reintroduce the free 2D ghost.
 struct TabDragPreview;
@@ -1776,6 +1787,7 @@ pub struct WorkspaceView {
     tab_scroll_target: Cell<Option<usize>>,
     tab_menu: Option<TabMenuState>,
     tab_drag: Option<TabDragState>,
+    tab_drag_settle: Option<TabDragSettle>,
     /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
     /// removes it from the tiled layout and draws it as a card.
     floating_drag: Option<FloatingDragState>,
@@ -1807,6 +1819,10 @@ pub struct WorkspaceView {
     /// slot width on the next frame.
     tab_widths: HashMap<TabId, SpringValue>,
     tab_widths_seeded: bool,
+    /// Last visible slot index per tab. A change seeds a one-slot slide spring so neighbours
+    /// move into place instead of teleporting during a drag reorder.
+    tab_slot_positions: HashMap<TabId, usize>,
+    tab_slide: HashMap<TabId, SpringValue>,
     tab_title_layouts: HashMap<TabId, TabTitleLayout>,
     closing_tabs: Vec<ClosingTabGhost>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
@@ -3083,6 +3099,7 @@ impl WorkspaceView {
             tab_scroll_target: Cell::new(None),
             tab_menu: None,
             tab_drag: None,
+            tab_drag_settle: None,
             floating_drag: None,
             pane_transition: None,
             tab_group_bounds: Rc::new(Cell::new(None)),
@@ -3100,6 +3117,8 @@ impl WorkspaceView {
             tab_opacity: HashMap::new(),
             tab_widths: HashMap::new(),
             tab_widths_seeded: false,
+            tab_slot_positions: HashMap::new(),
+            tab_slide: HashMap::new(),
             tab_title_layouts: HashMap::new(),
             closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
@@ -13503,6 +13522,50 @@ impl WorkspaceView {
         let visible_tab_count = visible_tabs.len();
         let strip_max = f32::from(pixels_max(available_width - px(plus_slot_width), px(0.0)));
         let tab_width = tab_slot_width(visible_tab_count, px(strip_max), zoom);
+        // A tab whose slot index changed starts one pitch away from its new slot and springs
+        // back, so neighbours slide instead of teleporting when a drag reorders the strip.
+        let horizontal_pitch = f32::from(tab_width) + 2.0 * zoom;
+        let mut tab_slides = HashMap::new();
+        for (position, index) in visible_tabs.iter().enumerate() {
+            let tab_id = self.tabs[*index].id;
+            let previous = self.tab_slot_positions.insert(tab_id, position);
+            let spring = self
+                .tab_slide
+                .entry(tab_id)
+                .or_insert_with(|| SpringValue::new(0.0, focus_config()));
+            if let Some(previous) = previous
+                && previous != position
+            {
+                let delta = (previous as f32 - position as f32) * horizontal_pitch;
+                spring.set_position(spring.position() + delta);
+            }
+            spring.set_target(0.0, reduce_motion);
+            tab_motion |= spring.step(reduce_motion);
+            tab_slides.insert(tab_id, spring.position());
+        }
+        // Keep only the visible session's tabs: a hidden tab must re-seed its slot instead of
+        // resuming a stale offset when the user switches back to its session.
+        self.tab_slot_positions.retain(|id, _| tab_ids.contains(id));
+        self.tab_slide.retain(|id, _| tab_ids.contains(id));
+        // The released pill glides from the release point to the final slot before the real tab
+        // takes over. The spring is the same short curve the close ghost uses.
+        let mut settle_visual: Option<(TabId, f32)> = None;
+        let mut settle_done = false;
+        if let Some(settle) = self.tab_drag_settle.as_mut()
+            && settle.axis == TabDragAxis::Horizontal
+        {
+            settle.progress.set_target(1.0, reduce_motion);
+            let moving = settle.progress.step(reduce_motion);
+            let t = settle.progress.position().clamp(0.0, 1.0);
+            settle_visual = Some((settle.tab_id, settle.from + (settle.to - settle.from) * t));
+            if moving {
+                tab_motion = true;
+            }
+            settle_done = t >= 0.999;
+        }
+        if settle_done {
+            self.tab_drag_settle = None;
+        }
         let seed_at_target = !self.tab_widths_seeded;
         let mut tab_widths = HashMap::new();
         for tab_id in &tab_ids {
@@ -13694,6 +13757,7 @@ impl WorkspaceView {
                                     || (pointer_x - leading).clamp(0.0, slot),
                                     |offset| f32::from(offset.x).clamp(0.0, slot),
                                 );
+                                this.tab_drag_settle = None;
                                 this.tab_drag = Some(TabDragState {
                                     tab_id: dragged_tab_id,
                                     origin_index: current_index,
@@ -13771,6 +13835,32 @@ impl WorkspaceView {
                                 .iter()
                                 .position(|tab| tab.id == dragged.tab_id);
                             let drag_state = this.tab_drag.take();
+                            this.tab_drag_settle = drag_state.as_ref().and_then(|state| {
+                                if state.tab_id != dragged.tab_id
+                                    || state.axis != TabDragAxis::Horizontal
+                                {
+                                    return None;
+                                }
+                                let position = this
+                                    .visible_tab_indices()
+                                    .iter()
+                                    .position(|index| *index == state.target_index)?;
+                                let to = position as f32 * (state.slot + state.gap);
+                                let from = tab_drag_leading(
+                                    state.pointer,
+                                    state.grab,
+                                    state.origin,
+                                    state.content,
+                                    state.slot,
+                                );
+                                Some(TabDragSettle {
+                                    tab_id: state.tab_id,
+                                    axis: state.axis,
+                                    from,
+                                    to,
+                                    progress: SpringValue::new(0.0, close_config()),
+                                })
+                            });
                             tracing::info!(
                                 target: "nexus::tab_drag",
                                 tab_id = %dragged.tab_id,
@@ -13882,12 +13972,18 @@ impl WorkspaceView {
                         let dragging_source = self
                             .tab_drag
                             .as_ref()
-                            .is_some_and(|state| state.tab_id == tab_id);
+                            .is_some_and(|state| state.tab_id == tab_id)
+                            || self
+                                .tab_drag_settle
+                                .as_ref()
+                                .is_some_and(|state| state.tab_id == tab_id);
+                        let slide = tab_slides.get(&tab.id).copied().unwrap_or(0.0);
 
                         div()
                             .id(SharedString::from(tab.id.to_string()))
                             .group(tab_group.clone())
                             .relative()
+                            .left(px(slide))
                             .flex()
                             .items_center()
                             .w(animated_width)
@@ -14142,86 +14238,99 @@ impl WorkspaceView {
                         }
                         // The lifted pill and the insertion marker live inside the strip. GPUI's
                         // own drag preview is zero-sized, so nothing can drift off the X axis.
-                        if let Some(state) = self
+                        let drag_state = self
                             .tab_drag
                             .as_ref()
-                            .filter(|state| state.axis == TabDragAxis::Horizontal)
+                            .filter(|state| state.axis == TabDragAxis::Horizontal);
+                        let overlay = drag_state
+                            .map(|state| {
+                                (
+                                    state.tab_id,
+                                    tab_drag_leading(
+                                        state.pointer,
+                                        state.grab,
+                                        state.origin,
+                                        state.content,
+                                        state.slot,
+                                    ),
+                                )
+                            })
+                            .or(settle_visual);
+                        if let Some((overlay_tab_id, x)) = overlay
+                            && let Some(tab) =
+                                self.tabs.iter().find(|tab| tab.id == overlay_tab_id)
                         {
-                            if let Some(tab) =
-                                self.tabs.iter().find(|tab| tab.id == state.tab_id)
-                            {
-                                let pane = tab.active_pane().read(cx);
-                                let remote = tab.ssh_host_id.is_some();
-                                let title_source = focused_pane_tab_title(
-                                    pane.active_command_name(),
-                                    remote,
-                                    tab.ssh_host_id.and_then(|host_id| {
-                                        tab.ssh_title.clone().or_else(|| {
-                                            self.ssh_hosts
-                                                .iter()
-                                                .find(|host| host.id == host_id)
-                                                .map(ssh_host_tab_title)
-                                        })
-                                    }),
-                                    pane.tab_directory_name(),
+                            let pane = tab.active_pane().read(cx);
+                            let remote = tab.ssh_host_id.is_some();
+                            let title_source = focused_pane_tab_title(
+                                pane.active_command_name(),
+                                remote,
+                                tab.ssh_host_id.and_then(|host_id| {
+                                    tab.ssh_title.clone().or_else(|| {
+                                        self.ssh_hosts
+                                            .iter()
+                                            .find(|host| host.id == host_id)
+                                            .map(ssh_host_tab_title)
+                                    })
+                                }),
+                                pane.tab_directory_name(),
+                            );
+                            let icon_kind = if remote {
+                                TabKindIcon::Ssh
+                            } else if tab.project_workspace_id.is_some() {
+                                TabKindIcon::Project
+                            } else {
+                                TabKindIcon::Terminal
+                            };
+                            let connection_active = !pane.is_dormant()
+                                && matches!(
+                                    pane.status(),
+                                    SessionStatus::Starting | SessionStatus::Ready
                                 );
-                                let icon_kind = if remote {
-                                    TabKindIcon::Ssh
-                                } else if tab.project_workspace_id.is_some() {
-                                    TabKindIcon::Project
-                                } else {
-                                    TabKindIcon::Terminal
-                                };
-                                let connection_active = !pane.is_dormant()
-                                    && matches!(
-                                        pane.status(),
-                                        SessionStatus::Starting | SessionStatus::Ready
-                                    );
-                                let icon_color =
-                                    tab_icon_color(tab.color, remote, connection_active);
-                                let x = (state.pointer - state.grab - state.origin)
-                                    .clamp(0.0, (state.content - state.slot).max(0.0));
-                                tab_slots.push(
-                                    div()
-                                        .absolute()
-                                        .left(px(x))
-                                        .top(px(0.0))
-                                        .h_full()
-                                        .child(tab_drag_pill(
-                                            &title_source,
-                                            icon_kind,
-                                            icon_color,
-                                            tab.group.leaf_count(),
-                                            pane.tab_activity(),
-                                            tab.pinned,
-                                            pane.has_draft(cx),
-                                            px(state.slot),
-                                            px(34.0 * zoom),
-                                            zoom,
-                                            TabDragAxis::Horizontal,
-                                        ))
-                                        .into_any_element(),
-                                );
-                            }
-                            // Draw the marker last so it stays visible over the lifted pill.
-                            if let Some(position) = self
+                            let icon_color =
+                                tab_icon_color(tab.color, remote, connection_active);
+                            tab_slots.push(
+                                div()
+                                    .absolute()
+                                    .left(px(x))
+                                    .top(px(0.0))
+                                    .h_full()
+                                    .child(tab_drag_pill(
+                                        &title_source,
+                                        icon_kind,
+                                        icon_color,
+                                        tab.group.leaf_count(),
+                                        pane.tab_activity(),
+                                        tab.pinned,
+                                        pane.has_draft(cx),
+                                        tab_width,
+                                        px(34.0 * zoom),
+                                        zoom,
+                                        TabDragAxis::Horizontal,
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
+                        // Draw the marker last so it stays visible over the lifted pill. It is
+                        // only meaningful while the pointer is still down.
+                        if let Some(state) = drag_state
+                            && let Some(position) = self
                                 .visible_tab_indices()
                                 .iter()
                                 .position(|index| *index == state.target_index)
-                            {
-                                let line_left = position as f32 * (state.slot + state.gap);
-                                tab_slots.push(
-                                    div()
-                                        .absolute()
-                                        .left(px(line_left))
-                                        .top(px(6.0 * zoom))
-                                        .w(px(2.0 * zoom))
-                                        .h(px(22.0 * zoom))
-                                        .rounded_full()
-                                        .bg(Palette::accent())
-                                        .into_any_element(),
-                                );
-                            }
+                        {
+                            let line_left = position as f32 * (state.slot + state.gap);
+                            tab_slots.push(
+                                div()
+                                    .absolute()
+                                    .left(px(line_left))
+                                    .top(px(6.0 * zoom))
+                                    .w(px(2.0 * zoom))
+                                    .h(px(22.0 * zoom))
+                                    .rounded_full()
+                                    .bg(Palette::accent())
+                                    .into_any_element(),
+                            );
                         }
                         tab_slots
                     })
@@ -14483,6 +14592,54 @@ impl WorkspaceView {
         let row_height = 34.0 * zoom;
         let row_gap = 4.0 * zoom;
         let row_pitch = row_height + row_gap;
+        // One-slot slide springs for vertical reorders, matching the horizontal strip.
+        let slide_indices = self.visible_tab_indices();
+        let slide_ids: std::collections::HashSet<TabId> = slide_indices
+            .iter()
+            .map(|index| self.tabs[*index].id)
+            .collect();
+        let mut vertical_slides = HashMap::new();
+        for (position, index) in slide_indices.iter().enumerate() {
+            let tab_id = self.tabs[*index].id;
+            let previous = self.tab_slot_positions.insert(tab_id, position);
+            let spring = self
+                .tab_slide
+                .entry(tab_id)
+                .or_insert_with(|| SpringValue::new(0.0, focus_config()));
+            if let Some(previous) = previous
+                && previous != position
+            {
+                let delta = (previous as f32 - position as f32) * row_pitch;
+                spring.set_position(spring.position() + delta);
+            }
+            spring.set_target(0.0, reduce_motion);
+            tab_motion |= spring.step(reduce_motion);
+            vertical_slides.insert(tab_id, spring.position());
+        }
+        self.tab_slot_positions
+            .retain(|id, _| slide_ids.contains(id));
+        self.tab_slide.retain(|id, _| slide_ids.contains(id));
+        // The released row glides to its final slot before the real row appears.
+        let mut settle_visual: Option<(TabId, f32)> = None;
+        let mut settle_done = false;
+        if let Some(settle) = self.tab_drag_settle.as_mut()
+            && settle.axis == TabDragAxis::Vertical
+        {
+            settle.progress.set_target(1.0, reduce_motion);
+            let moving = settle.progress.step(reduce_motion);
+            let t = settle.progress.position().clamp(0.0, 1.0);
+            settle_visual = Some((settle.tab_id, settle.from + (settle.to - settle.from) * t));
+            if moving {
+                tab_motion = true;
+            }
+            settle_done = t >= 0.999;
+        }
+        if settle_done {
+            self.tab_drag_settle = None;
+        }
+        if tab_motion {
+            window.request_animation_frame();
+        }
         // 8 px list padding + the session pill (34 px + 3 px margins) + the spacer below it.
         let list_top_inset = 52.0 * zoom;
         let content_width = (width - 16.0) * zoom;
@@ -14524,6 +14681,7 @@ impl WorkspaceView {
                             || (pointer_y - leading).clamp(0.0, row_height),
                             |offset| f32::from(offset.y).clamp(0.0, row_height),
                         );
+                        this.tab_drag_settle = None;
                         this.tab_drag = Some(TabDragState {
                             tab_id: dragged,
                             origin_index: current_index,
@@ -14580,7 +14738,31 @@ impl WorkspaceView {
                 },
             ))
             .on_drop::<TabDragPayload>(cx.listener(|this, dragged: &TabDragPayload, _, cx| {
-                this.tab_drag = None;
+                let drag_state = this.tab_drag.take();
+                this.tab_drag_settle = drag_state.as_ref().and_then(|state| {
+                    if state.tab_id != dragged.tab_id || state.axis != TabDragAxis::Vertical {
+                        return None;
+                    }
+                    let position = this
+                        .visible_tab_indices()
+                        .iter()
+                        .position(|index| *index == state.target_index)?;
+                    let to = position as f32 * (state.slot + state.gap);
+                    let from = tab_drag_leading(
+                        state.pointer,
+                        state.grab,
+                        state.origin,
+                        state.content,
+                        state.slot,
+                    );
+                    Some(TabDragSettle {
+                        tab_id: state.tab_id,
+                        axis: state.axis,
+                        from,
+                        to,
+                        progress: SpringValue::new(0.0, close_config()),
+                    })
+                });
                 if let Some(index) = this.tabs.iter().position(|tab| tab.id == dragged.tab_id) {
                     this.scroll_tab_into_view(index);
                 }
@@ -14618,7 +14800,11 @@ impl WorkspaceView {
             let dragging_source = self
                 .tab_drag
                 .as_ref()
-                .is_some_and(|state| state.tab_id == tab_id);
+                .is_some_and(|state| state.tab_id == tab_id)
+                || self
+                    .tab_drag_settle
+                    .as_ref()
+                    .is_some_and(|state| state.tab_id == tab_id);
             let tint = color.tint();
             let row = div()
                 .id(SharedString::from(format!("vertical-tab-{tab_id}")))
@@ -14761,12 +14947,15 @@ impl WorkspaceView {
                     cx.notify();
                 }));
             // The wrapper owns the animated height so a new row unfolds from zero and a closing
-            // row collapses without shifting its neighbours by a full row in one frame.
+            // row collapses without shifting its neighbours by a full row in one frame. The slide
+            // offset is a paint-time translation, so it never feeds back into the layout.
+            let slide = vertical_slides.get(&tab_id).copied().unwrap_or(0.0);
             list = list.child(
                 div()
                     .w_full()
                     .h(px(row_height * presence))
                     .mb(px(row_gap * presence))
+                    .top(px(slide))
                     .flex_shrink_0()
                     .overflow_hidden()
                     .child(row),
@@ -14781,86 +14970,95 @@ impl WorkspaceView {
         }
         // Same one-axis contract as the horizontal strip: the lifted row and its insertion line
         // are drawn inside the rail, clamped to the rail's Y range.
-        if let Some(state) = self
+        let drag_state = self
             .tab_drag
             .as_ref()
-            .filter(|state| state.axis == TabDragAxis::Vertical)
+            .filter(|state| state.axis == TabDragAxis::Vertical);
+        let overlay = drag_state
+            .map(|state| {
+                (
+                    state.tab_id,
+                    tab_drag_leading(
+                        state.pointer,
+                        state.grab,
+                        state.origin,
+                        state.content,
+                        state.slot,
+                    ),
+                )
+            })
+            .or(settle_visual);
+        if let Some((overlay_tab_id, top)) = overlay
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.id == overlay_tab_id)
         {
-            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == state.tab_id) {
-                let pane = tab.active_pane().read(cx);
-                let remote = tab.ssh_host_id.is_some();
-                let title_source = focused_pane_tab_title(
-                    pane.active_command_name(),
-                    remote,
-                    tab.ssh_host_id.and_then(|host_id| {
-                        tab.ssh_title.clone().or_else(|| {
-                            self.ssh_hosts
-                                .iter()
-                                .find(|host| host.id == host_id)
-                                .map(ssh_host_tab_title)
-                        })
-                    }),
-                    pane.tab_directory_name(),
+            let pane = tab.active_pane().read(cx);
+            let remote = tab.ssh_host_id.is_some();
+            let title_source = focused_pane_tab_title(
+                pane.active_command_name(),
+                remote,
+                tab.ssh_host_id.and_then(|host_id| {
+                    tab.ssh_title.clone().or_else(|| {
+                        self.ssh_hosts
+                            .iter()
+                            .find(|host| host.id == host_id)
+                            .map(ssh_host_tab_title)
+                    })
+                }),
+                pane.tab_directory_name(),
+            );
+            let icon_kind = if remote {
+                TabKindIcon::Ssh
+            } else if tab.project_workspace_id.is_some() {
+                TabKindIcon::Project
+            } else {
+                TabKindIcon::Terminal
+            };
+            let connection_active = !pane.is_dormant()
+                && matches!(
+                    pane.status(),
+                    SessionStatus::Starting | SessionStatus::Ready
                 );
-                let icon_kind = if remote {
-                    TabKindIcon::Ssh
-                } else if tab.project_workspace_id.is_some() {
-                    TabKindIcon::Project
-                } else {
-                    TabKindIcon::Terminal
-                };
-                let connection_active = !pane.is_dormant()
-                    && matches!(
-                        pane.status(),
-                        SessionStatus::Starting | SessionStatus::Ready
-                    );
-                let icon_color = tab_icon_color(tab.color, remote, connection_active);
-                let top = tab_drag_leading(
-                    state.pointer,
-                    state.grab,
-                    state.origin,
-                    state.content,
-                    state.slot,
-                );
-                list = list.child(
-                    div()
-                        .absolute()
-                        .left(px(8.0 * zoom))
-                        .top(px(list_top_inset + top))
-                        .w(px(content_width))
-                        .child(tab_drag_pill(
-                            &title_source,
-                            icon_kind,
-                            icon_color,
-                            tab.group.leaf_count(),
-                            pane.tab_activity(),
-                            tab.pinned,
-                            pane.has_draft(cx),
-                            px(content_width),
-                            px(row_height),
-                            zoom,
-                            TabDragAxis::Vertical,
-                        )),
-                );
-            }
-            // Draw the marker last so it stays visible over the lifted row.
-            if let Some(position) = self
+            let icon_color = tab_icon_color(tab.color, remote, connection_active);
+            list = list.child(
+                div()
+                    .absolute()
+                    .left(px(8.0 * zoom))
+                    .top(px(list_top_inset + top))
+                    .w(px(content_width))
+                    .child(tab_drag_pill(
+                        &title_source,
+                        icon_kind,
+                        icon_color,
+                        tab.group.leaf_count(),
+                        pane.tab_activity(),
+                        tab.pinned,
+                        pane.has_draft(cx),
+                        px(content_width),
+                        px(row_height),
+                        zoom,
+                        TabDragAxis::Vertical,
+                    )),
+            );
+        }
+        // Draw the marker last so it stays visible over the lifted row. It is only meaningful
+        // while the pointer is still down.
+        if let Some(state) = drag_state
+            && let Some(position) = self
                 .visible_tab_indices()
                 .iter()
                 .position(|index| *index == state.target_index)
-            {
-                let y = list_top_inset + position as f32 * row_pitch - row_gap * 0.5;
-                list = list.child(
-                    div()
-                        .absolute()
-                        .left(px(8.0 * zoom))
-                        .right(px(8.0 * zoom))
-                        .top(px(y))
-                        .h(px(2.0 * zoom))
-                        .rounded_full()
-                        .bg(Palette::accent()),
-                );
-            }
+        {
+            let y = list_top_inset + position as f32 * row_pitch - row_gap * 0.5;
+            list = list.child(
+                div()
+                    .absolute()
+                    .left(px(8.0 * zoom))
+                    .right(px(8.0 * zoom))
+                    .top(px(y))
+                    .h(px(2.0 * zoom))
+                    .rounded_full()
+                    .bg(Palette::accent()),
+            );
         }
         #[cfg(feature = "side-panel")]
         let vertical_session_launcher: AnyElement = div()

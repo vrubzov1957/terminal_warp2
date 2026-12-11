@@ -47,7 +47,9 @@
   axis (X for the titlebar, Y for the rail); GPUI's own drag preview is zero-sized, so the old free
   2D ghost, the 45 px vertical stub and the icon/title swap are gone. The pill keeps the real icon,
   tint, title, close cross and activity dot; tab tooltips are suppressed while a drag is active;
-  a 2 px accent insertion marker is drawn above the pill at the target slot.
+  a 2 px accent insertion marker is drawn above the pill at the target slot. Neighbouring tabs
+  spring one slot into place when the placeholder moves, and on release the lifted pill glides to
+  the final slot before the real tab appears.
 - **Visual harness.** New `draghold:X1,Y1,X2,Y2` and `release:X,Y` inputs press and glide without
   releasing, so the harness can capture the lifted tab and insertion marker mid-gesture; `drag:`
   keeps its one-shot press/glide/release behaviour.

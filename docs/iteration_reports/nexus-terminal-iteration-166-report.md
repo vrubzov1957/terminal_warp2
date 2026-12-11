@@ -108,8 +108,12 @@ covered by tests.
     a horizontal gesture moves only on X and a vertical gesture only on Y. The pill keeps the real
     icon, tint, title, activity dot and close cross; the old `>_` icon, the 45 pt vertical stub and
     the free 2D ghost are gone. The grab point comes from GPUI's cursor offset, so the pill stays
-    under the pointer from the first frame. Evidence: `tmp/visual-166-horiz-draghold2`,
-    `tmp/visual-166-vert-draghold4`, `tmp/visual-166-win-horiz`, `tmp/visual-166-win-vert`.
+    under the pointer from the first frame. A neighbour whose slot index changes starts one pitch
+    away and springs back, so the rows/pills slide into place instead of teleporting. On release
+    the lifted pill glides to the final slot over the same short spring before the real tab takes
+    over. Evidence: `tmp/visual-166-horiz-draghold2`, `tmp/visual-166-vert-draghold4`,
+    `tmp/visual-166-vert-slide`, `tmp/visual-166-vert-settle`, `tmp/visual-166-win-horiz`,
+    `tmp/visual-166-win-vert`.
 19. **Drag affordances are explicit — done.** Tab tooltips are suppressed while any tab drag is
     active, and a 2 px accent insertion line is drawn above the lifted pill at the target slot in
     both orientations. The visual harness gained `draghold:` and `release:` inputs so a screenshot
@@ -165,6 +169,13 @@ covered by tests.
   and one set of timing constants.
 - **Vertical rows are capsules, not 8 pt rectangles.** `rounded_full` at 34 pt matches the
   horizontal pill language; the earlier `rounded_lg` read as a flat list row.
+- **Neighbour motion is a paint-time slide spring.** `tab_slot_positions` records each tab's last
+  slot; an index change seeds `tab_slide` by `(old - new) * pitch` and targets zero. The offset is
+  applied with `left`/`top`, so it never feeds back into Taffy's layout and cannot fight the
+  width/height springs.
+- **Release has a settle frame.** `TabDragSettle` keeps the source hidden for one short spring
+  (`from → to` at the target slot) after the pointer is up. Without it the pill vanished at the
+  release point and the real tab appeared up to half a slot away.
 
 ## Verification
 
@@ -174,8 +185,8 @@ covered by tests.
 | `cargo test -p nexus-client --lib` | passed | 20 tests, 0 failures; proxy destination parsing included |
 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
 | `python3 scripts/static-validate.py` | passed | 197418 files; workspace manifest `c1878e754050` |
-| `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-vert.log` |
-| `scripts/check.sh` | passed | `tmp/check-166-vert2.log` |
+| `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
+| `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
 | `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus Terminal.app` |
 | Windows debug visual build (`visual-test-capture,vt-ghostty`) | passed | `tmp/win-build-visual3.log`; checkout `33a256b` |
 | Windows vertical visual `tmp/visual-166-win-vert` | passed | Black rail, capsule rows, selected outline and close cross; mid-drag capture shows the full-width lifted row and the 2 px accent insertion line |
@@ -194,6 +205,8 @@ covered by tests.
 | visual `tmp/visual-166-vert1` / `-vert-round` | passed | Black rail, 34 pt capsule rows, selected outline and close cross, inactive subtle backing |
 | visual `tmp/visual-166-vert-hover` | passed | Hovered rail row brightens, reveals its close cross and shows the working-directory tooltip |
 | visual `tmp/visual-166-vert-draghold4` | passed | Full-width lifted row on the Y axis, real icon/title, 2 px accent insertion line, source slot hidden |
+| visual `tmp/visual-166-vert-slide` | passed | Reorder moves the placeholder and neighbours spring to their new slots without a layout jump |
+| visual `tmp/visual-166-vert-settle` | passed | 50 ms captures: held drag shows the lifted row and marker; the next frame after release shows the real row in its final slot |
 | visual `tmp/visual-166-horiz-draghold2` | passed | Full-size lifted pill on the X axis, real icon/title/close, shadow, source slot hidden |
 
 **Pre-existing errors** (existed before the iteration, verified on the base commit):

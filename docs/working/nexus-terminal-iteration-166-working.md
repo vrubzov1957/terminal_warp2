@@ -35,7 +35,7 @@ inside its strip.
 | 14 | Vertical tabs must match the horizontal strip: capsule rounding, icon tint, active/hover states, close cross, activity dot, draft pencil | flat 28 pt rows with a faint outline only when selected; grey rail; no hover cross | 34 pt capsule rows, selected outline + `surface`, subtle inactive backing, icon tint, hover fill and cross, draft pencil, activity dot, `Spinner` while connecting | visuals `tmp/visual-166-vert1`, `-vert-hover`, `-vert-round` |
 | 15 | Vertical add/close must animate with a spring | rows appeared/disappeared instantly; the close ghost used a 28 pt row | a new row grows `0 → 34 pt` and fades in through the shared `tab_opacity` presence spring; the close ghost collapses `34 → 0` with its gap | code + visual drag run |
 | 16 | The vertical rail background must be the common black, not grey; the session selector must react to hover | rail used `Palette::surface_muted()`; the pill's hover was the same grey | rail uses `Palette::background()`; the pill has a subtle always-on backing and a brighter hover fill | visual `tmp/visual-166-vert-hover` |
-| 17 | Drag must be one-axis: no free 2D ghost, no 45 px vertical stub, real icon/title/width, no tooltips during drag, visible insertion marker | GPUI's sized preview followed the pointer in 2D; the vertical payload was 28 pt wide; horizontal preview used `>_`; tooltips stayed active | GPUI preview is zero-sized; the real pill is drawn inside the strip at `pointer - grab`, clamped to X or Y; payload carries icon/title/colour/dot; tooltips are suppressed; a 2 px accent line is drawn above the pill | visuals `tmp/visual-166-vert-draghold4`, `tmp/visual-166-horiz-draghold2` |
+| 17 | Drag must be one-axis: no free 2D ghost, no 45 px vertical stub, real icon/title/width, no tooltips during drag, visible insertion marker, neighbours slide, release glides into the slot | GPUI's sized preview followed the pointer in 2D; the vertical payload was 28 pt wide; horizontal preview used `>_`; tooltips stayed active; neighbours jumped; the pill vanished on release | GPUI preview is zero-sized; the real pill is drawn inside the strip at `pointer - grab`, clamped to X or Y; payload carries icon/title/colour/dot; tooltips are suppressed; a 2 px accent line is drawn above the pill; `tab_slot_positions` + `tab_slide` seed a one-pitch slide spring for neighbours; `TabDragSettle` glides the pill to the final slot after release | visuals `tmp/visual-166-vert-draghold4`, `tmp/visual-166-horiz-draghold2`, `tmp/visual-166-vert-slide`, `tmp/visual-166-vert-settle` |
 
 ## Constraints
 
@@ -125,6 +125,13 @@ inside its strip.
   smoothly in both strips.
 - **Vertical capsules match horizontal capsules.** Vertical rows are `rounded_full` at 34 pt, not
   the earlier 8 pt `rounded_lg`; the rail reads as the same pill language rotated 90°.
+- **Neighbour motion is a paint-time slide spring.** `tab_slot_positions` records each tab's last
+  slot; an index change seeds `tab_slide` by `(old - new) * pitch` and targets zero. The offset is
+  applied with `left`/`top`, so it never feeds back into Taffy's layout and cannot fight the
+  width/height springs.
+- **Release has a settle frame.** `TabDragSettle` keeps the source hidden for one short spring
+  (`from → to` at the target slot) after the pointer is up. Without it the pill vanished at the
+  release point and the real tab appeared up to half a slot away.
 
 ## Implementation log
 
@@ -144,6 +151,7 @@ inside its strip.
 | Vertical add/close spring | `crates/nexus-ui/src/workspace.rs` | shared `tab_opacity` presence drives row height and opacity; `closing_tab_row` collapses 34 → 0 |
 | One-axis drag | `crates/nexus-ui/src/workspace.rs` | zero-size GPUI preview; in-strip pill at clamped X/Y; real icon/title/colour; insertion line; tooltips suppressed |
 | Drag grab point | `crates/nexus-ui/src/workspace.rs` | payload cursor offset keeps the pill under the pointer |
+| Neighbour slide springs | `crates/nexus-ui/src/workspace.rs` | `tab_slot_positions` + `tab_slide` seed a one-pitch offset on index changes; `left`/`top` keeps it out of layout |
 | Visual harness drag hold | `crates/nexus-app/src/main.rs`, `scripts/visual_test.py` | `draghold` and `release` inputs; `nexus::tab_drag` debug filter |
 | Verification | `scripts/check.sh`, visual harness, package scripts | in progress |
 
@@ -155,8 +163,8 @@ inside its strip.
 | 2026-12-12 | `cargo test -p nexus-client --lib` | 20 passed | proxy destination parsing included |
 | 2026-12-12 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
 | 2026-12-12 | `scripts/static-validate.py` | passed | 197418 files; manifest `c1878e754050` |
-| 2026-12-12 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-vert.log` |
-| 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-vert2.log` |
+| 2026-12-12 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
+| 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
 | 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
 | 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | checkout `33a256b`; `tmp/package-166-vert-windows.log`; `verify-package` 16 checks |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
@@ -178,6 +186,8 @@ inside its strip.
 | 2026-12-12 | visual `tmp/visual-166-vert-round` | pass | 34 pt `rounded_full` rows match the horizontal capsule language |
 | 2026-12-12 | visual `tmp/visual-166-vert-draghold4` | pass | full-width lifted row, Y-only, accent insertion line, source slot hidden |
 | 2026-12-12 | visual `tmp/visual-166-horiz-draghold2` | pass | full-size lifted pill, X-only, real icon/title/close, shadow |
+| 2026-12-12 | visual `tmp/visual-166-vert-slide` | pass | reorder moves the placeholder; neighbour slide springs settle into the new slots |
+| 2026-12-12 | visual `tmp/visual-166-vert-settle` | pass | 50 ms captures: held drag shows the lifted row and marker; the frame after release shows the real row in its final slot |
 | 2026-12-12 | Windows debug visual build `visual-test-capture,vt-ghostty` | pass | `tmp/win-build-visual3.log`; checkout `33a256b` |
 | 2026-12-12 | Windows visual `tmp/visual-166-win-vert` | pass | black rail, capsule rows, selected outline and close cross; mid-drag shows the full-width lifted row and the accent insertion line |
 | 2026-12-12 | Windows visual `tmp/visual-166-win-horiz` | pass | full-size lifted pill, X-only, accent insertion line over the pill |
