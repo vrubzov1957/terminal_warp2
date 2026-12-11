@@ -2467,7 +2467,7 @@ def iteration_165_contracts() -> None:
     session = (ROOT / "crates/nexus-session/src/session.rs").read_text(
         encoding="utf-8", errors="replace"
     )
-    if "dropped the echoed command row from a ConPTY block" not in session:
+    if "dropped the echoed command rows from a ConPTY block" not in session:
         fail("iteration-165 contract: the ConPTY echoed-command drop is lost")
 
     remote = (ROOT / "crates/nexus-client/src/remote.rs").read_text(
