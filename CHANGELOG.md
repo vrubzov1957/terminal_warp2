@@ -1,3 +1,27 @@
+# Iteration 165 — Rex-parity polish across chrome, capture, remote hosts and settings
+
+- **Chrome.** The pane-header `● Running / Interrupt` dot now uses the same blue accent as the
+  active tab. A custom tab colour paints the whole 1 px tab outline (horizontal, vertical, drag
+  preview and closing ghost) instead of a bottom strip. The redundant top-bar Settings button is
+  gone; `Cmd+,`/`Cmd+.` and the menu remain.
+- **Terminal capture.** Classic Line-scroll capture clips to whole rows, so the composer no longer
+  cuts the last row in half; Smooth mode keeps pixel rows. Ghostty reflow restarts the running block
+  at the cursor and keeps the carry-over rows, removing the narrow-resize garbage at line starts.
+  On Windows ConPTY, a frozen block drops the single echoed command row that duplicated the first
+  output line.
+- **Remote hosts.** `Add Remote Host…` now matches Rex: the session switcher stays open, the row is
+  highlighted, and a focused endpoint field opens beside it (Esc returns to the switcher). Remote
+  failures are classified: `Server unavailable` for an unreachable host (works for daemon-backed
+  sessions and plain SSH tabs) and `Nexus daemon is not installed` for a reachable host without the
+  helper, with a compact grey command pill and an embedded copy icon. Opening a host that already
+  has a live remote tab switches to that session instead of spawning a duplicate PTY.
+- **Settings.** The dark and light theme rails scroll independently. The System/Light/Dark
+  appearance cards share the row evenly, with equal left and right margins at any width.
+- **Command palette and quick open.** The palette gets footer hints (`↑↓ navigate   ↩ run`), a
+  360 px max height and a magnifier placeholder. `Cmd+T`/`Cmd+O` now filter the current
+  directory's first-level entries and insert the chosen name into the prompt on Enter without
+  executing it.
+
 # Iteration 158 — Settings in its own window
 
 - **Settings is a real OS window.** `Cmd+,`, the macOS `Settings…` menu item and a sliders button in

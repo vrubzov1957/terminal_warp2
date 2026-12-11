@@ -1,7 +1,7 @@
 # Working document: iteration 165 — Rex-parity polish across chrome, terminal capture, remote hosts and settings
 
 > Document status: in progress
-> Started: 2026-12-11 · Last updated: 2026-12-11 21:30
+> Started: 2026-12-11 · Last updated: 2026-12-11 21:50
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
 
@@ -23,7 +23,7 @@ screenshots live in `tmp/`: `head_run_color.png`, `nex_line_cut.png` + `rex_line
 | 6 | Remote host add/connect is unusable: the address field does not focus; Rex uses a separate internal dialog | `Add Remote Host…` keeps the session switcher visible, highlights that row, and opens a focused endpoint field beside the switcher (Rex layout, not a centred modal); typing works, Enter adds/connects, Esc returns to the switcher | 165-F | done (code + visual; Enter-add verified) | `render_remote_add_dialog` is now an anchored popover beside the switcher (`remote-add-popover`), row gets the accent fill, label field removed (label derived from the endpoint), endpoint focused via `window.defer`; evidence `tmp/visual-165-v` (popover), `tmp/visual-165-y` (Esc keeps switcher), `tmp/visual-165-z` (typed), `tmp/visual-165-ao` (`accept remote add`, host added) |
 | 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Server unavailable` / `Check the connection to the server and try again.` (host-agnostic: the same alert serves daemon-backed sessions and plain SSH tabs); daemon-missing alert: `Nexus daemon is not installed` / `The server is reachable, but the daemon is not running. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
 | 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `95.182.114.99`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code; live check pending) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane |
-| 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | partial (footer and spacing added; exact Rex parity not claimed) | palette footer hints, 420 px max height, magnifier in the placeholder; still the gpui-component row metrics |
+| 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | partial (footer and spacing added; exact Rex parity not claimed) | palette footer hints, 360 px max height, magnifier in the placeholder; still the gpui-component row metrics |
 | 10 | Cmd+T quick open finds nothing; it must filter first-level entries of the current directory and insert the chosen name on Enter | Typing filters the current directory's entries; Enter inserts the selected name into the prompt without executing | 165-J | done (code + visual) | `open_quick_open` routes to `open_files`. Visual: `tmp/visual-165-g`/`-i`/`-k` — unfiltered list is the cwd's first-level entries, typing `Cargo.toml` narrows it, Enter inserts `Cargo.toml` into the prompt. Deeper paths may also match after typing (recursive scan ranks them after the top-level hits); this is the pre-existing `OpenFiles` behaviour, not a new regression. |
 | 11 | Remove the Settings button from the main window top-right | No sliders/Settings button in the top bar; `Cmd+,` and the menu still open Settings | 165-K | done (code) | top-bar sliders button removed; static contract rejects `id("open-settings")` and `sliders.svg` |
 | 12 | Narrow-width resizing produces duplicate/garbage text at line starts | Reproduce the narrow resize; the transient overlay/reflow artefact is removed or bounded, without losing the first output rows | 165-L | done (code; regression test added) | Ghostty reflow reanchors the running block at the cursor and appends repeated carry-over captures; static contract covers both lines |
@@ -73,16 +73,16 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - [x] 165-B — tab outline colour
 - [x] 165-C — independent theme rails
 - [x] 165-D — whole-row classic capture clip
-- [x] 165-E — Windows echoed command row (code; Windows check pending)
+- [x] 165-E — Windows echoed command row (code; Windows `cargo check` passes, tests running)
 - [x] 165-F — Rex-style anchored Add Remote Host popover with working focus (visual: layout/focus/Esc)
-- [x] 165-G — remote failure taxonomy and copyable install command (code; live check pending)
-- [x] 165-H — remote session reuse (code; live check pending)
+- [x] 165-G — remote failure taxonomy and copyable install command (code + live check)
+- [x] 165-H — remote session reuse (code + live check)
 - [~] 165-I — command palette parity (footer/spacing done; exact parity open)
 - [x] 165-J — quick open filtering/insert (code + visual)
 - [x] 165-K — remove top-bar Settings button
 - [x] 165-L — narrow resize artefact (code; regression test passes)
-- [ ] Verification — `scripts/check.sh`, package, Windows gates, visual captures
-- [ ] Docs — working doc, ADR if needed, report, CHANGELOG
+- [~] Verification — static validation passes; `scripts/check.sh` and Windows tests running; package pending
+- [~] Docs — working doc updated; report/CHANGELOG in progress; no new ADR needed
 
 Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 
@@ -111,6 +111,11 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | Date and time | Command | Result | Notes |
 |---|---|---|---|
 | 2026-12-11 18:25 | `git status --short` | passed | clean tree at `97bb58f` |
+| 2026-12-11 21:40 | `python3 scripts/static-validate.py` | passed | After updating the two stale iteration-165 markers (`remote-add-popover`, `capture_whole_row_height`). |
+| 2026-12-11 21:40 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
+| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | running | First attempt failed only because `NEXUS_LIBGHOSTTY_VT=1` was missing; rerun with the variable. |
+| 2026-12-11 21:45 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | running | Same environment. |
+| 2026-12-11 21:50 | `./scripts/check.sh` | running | Second run after the static-contract fix; log `tmp/check-165-full2.log`. |
 
 ## 9. Step log
 

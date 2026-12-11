@@ -1174,7 +1174,7 @@ impl AlacrittySurface {
         self.inner.lock().boundary_clamps_to_submit_floor = value;
     }
 
-    /// Whether this surface keeps the ConPTY submit floor (Windows local shells).
+    /// Whether this surface keeps the `ConPTY` submit floor (Windows local shells).
     #[must_use]
     pub fn boundary_clamps_to_submit_floor(&self) -> bool {
         self.inner.lock().boundary_clamps_to_submit_floor
