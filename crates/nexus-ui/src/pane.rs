@@ -1227,6 +1227,22 @@ fn capture_whole_row_height(available: Pixels, row: Pixels, whole_rows: bool) ->
     px(rows * row)
 }
 
+/// Bottom padding that makes the virtual-list viewport an integer number of terminal rows in
+/// line-scroll mode. The container height is parent-driven, so the padding is stable across
+/// frames; the sub-row remainder becomes blank air above the composer instead of cutting the
+/// last visible row. This is the timeline counterpart of `capture_whole_row_height`.
+fn line_mode_list_bottom_padding(
+    container_height: Pixels,
+    row: Pixels,
+    bottom_air: Pixels,
+) -> Pixels {
+    let row = row.max(px(1.0));
+    let bottom_air = bottom_air.max(px(0.0));
+    let usable = (container_height - bottom_air).max(px(0.0));
+    let whole = capture_whole_row_height(usable, row, true);
+    bottom_air + (usable - whole)
+}
+
 /// Zero or more whole terminal rows as pixels. Chrome that is *by design* a number of rows
 /// (the block status band and the command/output gap) must use this instead
 /// of a raw `pt_/pb_/py_` value: a few stray pixels above each body would shift every following
@@ -5170,6 +5186,9 @@ pub struct PaneView {
     terminal_row_height: Pixels,
     /// Countdown that lets a pending programmatic scroll paint before the row snap measures it.
     row_snap_passes: u8,
+    /// Full height of the virtual-list container, recorded by the wheel canvas. Line mode uses
+    /// it to quantize the list viewport to whole terminal rows; `None` before the first layout.
+    timeline_container_height: Rc<Cell<Option<Pixels>>>,
     timeline_virtual_model: Rc<RefCell<TimelineVirtualModel>>,
     timeline_viewport_pipeline: Rc<RefCell<TimelineViewportPipeline>>,
     performance_metrics: PanePerformanceMetrics,
@@ -6013,6 +6032,7 @@ impl PaneView {
             line_scroll_remainder: 0.0,
             terminal_row_height: px(0.0),
             row_snap_passes: 0,
+            timeline_container_height: Rc::new(Cell::new(None)),
             timeline_virtual_model: Rc::new(RefCell::new(TimelineVirtualModel::default())),
             timeline_viewport_pipeline: Rc::new(RefCell::new(TimelineViewportPipeline::default())),
             performance_metrics: PanePerformanceMetrics::default(),
@@ -17095,6 +17115,23 @@ impl PaneView {
         // control on Windows when an absolute child swallowed the parent's hover event, which is
         // why two of three clicks did nothing and the button blinked.
         let scroll_block_to_bottom = self.timeline_tail_affordance_block();
+        let timeline_container_height = Rc::clone(&self.timeline_container_height);
+        // Rex-style whole-row contract for line scrolling: the list viewport is sized to an
+        // integer number of terminal rows and the sub-row remainder becomes blank air above
+        // the composer. No item can then be cut horizontally, and the wheel step stays aligned
+        // to the same grid. Smooth mode keeps the fractional viewport.
+        let list_row_height = self.timeline_row_height();
+        let list_bottom_air = px((f32::from(list_row_height) * TIMELINE_BOTTOM_AIR_ROWS).max(4.0));
+        let list_bottom_padding =
+            if self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line {
+                self.timeline_container_height
+                    .get()
+                    .map_or(list_bottom_air, |height| {
+                        line_mode_list_bottom_padding(height, list_row_height, list_bottom_air)
+                    })
+            } else {
+                list_bottom_air
+            };
 
         div()
             .key_context(pane_context)
@@ -17191,10 +17228,7 @@ impl PaneView {
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
-                    .pb(px(
-                        (f32::from(self.timeline_row_height()) * TIMELINE_BOTTOM_AIR_ROWS)
-                            .max(4.0),
-                    ))
+                    .pb(list_bottom_padding)
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         let hovered = this.timeline_block_at_virtual_position(event.position);
                         let hover_changed = this.hovered_timeline_block != hovered;
@@ -17285,6 +17319,15 @@ impl PaneView {
                         canvas(
                             |_, _, _| {},
                             move |bounds, (), window, cx| {
+                                // The padding box height is parent-driven, so recording it here
+                                // does not feed back into the row quantization. A changed height
+                                // (window resize, split spring) requests one more frame so the
+                                // next render can size the viewport to whole rows.
+                                let measured = Some(bounds.size.height);
+                                if timeline_container_height.get() != measured {
+                                    timeline_container_height.set(measured);
+                                    window.request_animation_frame();
+                                }
                                 if let Some(pane) = wheel_pane.upgrade() {
                                     pane.update(cx, |this, cx| {
                                         this.maybe_snap_timeline_rows(cx);
@@ -22485,9 +22528,6 @@ fn render_timeline_virtual_block_header(
     let chrome_row = state.row_height.max(px(8.0));
     let status_height = timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row);
     let command_gap = timeline_row_span(TIMELINE_BLOCK_COMMAND_GAP_ROWS, chrome_row);
-    // Half a row above and below the command block reads as a small gap, but the two halves
-    // add up to exactly one whole row, so the header item remains a row multiple.
-    let command_padding = px(f32::from(chrome_row) * 0.5);
     let compact_glyph = px((f32::from(chrome_row) * 0.8).max(8.0));
     let syntax_mode = if state.show_syntax_selector {
         state.syntax_modes.get(&id).copied().unwrap_or_default()
@@ -22530,6 +22570,7 @@ fn render_timeline_virtual_block_header(
     let pane_for_right_mouse = state.pane.clone();
 
     let local_command_lines;
+    let mut command_visual_rows = 0usize;
     let command_lines = if let Some(transcript) = state.transcript.as_ref()
         && let Some(transcript_block) = transcript.block(id)
     {
@@ -22539,6 +22580,8 @@ fn render_timeline_virtual_block_header(
             .take(transcript_block.command_line_count)
             .enumerate()
             .map(|(line_index, line)| {
+                command_visual_rows = command_visual_rows
+                    .saturating_add(transcript_line_visual_rows(line, state.wrap_columns));
                 render_timeline_virtual_transcript_line(
                     record,
                     line,
@@ -22581,6 +22624,8 @@ fn render_timeline_virtual_block_header(
             .iter()
             .enumerate()
             .map(|(line_index, line)| {
+                command_visual_rows = command_visual_rows
+                    .saturating_add(transcript_line_visual_rows(line, state.wrap_columns));
                 render_timeline_virtual_transcript_line(
                     record,
                     line,
@@ -22846,17 +22891,25 @@ fn render_timeline_virtual_block_header(
                         ),
                 ),
         )
-        .child(
+        .child({
+            // Half a row above and below the command block, but as one explicit height:
+            // two independent `py` halves get device-pixel-snapped separately and can add
+            // up to a fraction more than one row, which would shift every following item
+            // off the terminal grid. The command content itself is whole rows, so the
+            // extra row is split evenly by `justify_center`.
+            let command_height = state.row_height
+                * (f32::from(u16::try_from(command_visual_rows).unwrap_or(u16::MAX)) + 1.0);
             div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .min_w_0()
+                .h(command_height)
+                .justify_center()
                 .px_3()
-                .py(command_padding)
                 .mb(command_gap)
-                .children(command_lines),
-        )
+                .children(command_lines)
+        })
         .when(search_open, |this| {
             let pane_for_regex = state.pane.clone();
             let pane_for_case = state.pane.clone();
@@ -23256,7 +23309,7 @@ fn render_timeline_virtual_display_line(
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .min_h(state.row_height)
+                .h(state.row_height)
                 .children(row.runs.into_iter().flat_map(|run| {
                     let foreground = if run.style.inverse {
                         run.style
@@ -24500,6 +24553,19 @@ fn render_timeline_virtual_block_footer(
     }
 }
 
+/// Number of visual rows a transcript line occupies at the current wrap width. The block
+/// header needs this before rendering to size its command band as a whole number of rows.
+fn transcript_line_visual_rows(line: &TranscriptLine, wrap_columns: usize) -> usize {
+    line.styled
+        .as_ref()
+        .map_or_else(
+            || terminal_hard_wrap_ranges(&line.text, wrap_columns),
+            |styled| styled_line_hard_wrap_ranges(styled, wrap_columns),
+        )
+        .len()
+        .max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_timeline_virtual_transcript_line(
     block: &BlockRecord,
@@ -24816,7 +24882,10 @@ fn render_timeline_virtual_transcript_row(
         .items_start()
         .w_full()
         .min_w_0()
-        .min_h(state.row_height)
+        // One visual row is exactly one terminal row. `min_h` let an underline border or a
+        // taller fallback-font line box grow the item by a pixel or two, which desynchronized
+        // the whole list from the row grid in line-scroll mode.
+        .h(state.row_height)
         .font_family(state.font_family.clone())
         .text_size(px(state.font_size))
         .line_height(state.row_height)
@@ -34997,6 +35066,32 @@ mod tests {
             super::capture_whole_row_height(px(20.0), px(0.0), true),
             px(20.0)
         );
+    }
+
+    #[test]
+    fn iteration_166_line_mode_viewport_is_quantized_to_whole_rows() {
+        let row = px(16.0);
+        let air = px(8.0);
+        // 92 usable pixels keep five whole rows (80); the 12 px remainder joins the air.
+        assert_eq!(
+            super::line_mode_list_bottom_padding(px(100.0), row, air),
+            px(20.0)
+        );
+        // An exact multiple keeps the air only.
+        assert_eq!(
+            super::line_mode_list_bottom_padding(px(104.0), row, air),
+            px(8.0)
+        );
+        // A viewport shorter than the air collapses to the air, never negative.
+        assert_eq!(
+            super::line_mode_list_bottom_padding(px(4.0), row, air),
+            px(8.0)
+        );
+        // Whatever the fractional container height, the list viewport is a row multiple.
+        let container = px(103.7);
+        let padding = super::line_mode_list_bottom_padding(container, row, air);
+        let list = container - padding;
+        assert_eq!(super::capture_whole_row_height(list, row, true), list);
     }
 
     #[test]

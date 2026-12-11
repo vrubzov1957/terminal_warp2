@@ -9,7 +9,9 @@ Bring the horizontal tab strip and the workspace-session selector closer to Rex,
 tab-outline colour with an icon tint that reflects connection state, remove the tab-switch pixel
 shift, and close two remote-host gaps: hosts opened from a remote-daemon session should be reached
 through that session's machine, and the app should tell the user when the system OpenSSH client is
-missing or too old.
+missing or too old. A follow-up round also restores the iteration-154/165 whole-row contract in
+line-scroll mode: rows must be uniformly one terminal row high and the viewport must not show a
+partially clipped row.
 
 ## Scope and state map
 
@@ -25,6 +27,9 @@ missing or too old.
 | 8 | Session pill and switcher: no backing unless hovered/open, larger picker, workspace glyph, no chevron, compact width, aligned left edge, click toggles closed | pill always drew a backing and a chevron; the picker was anchored to the click point | pill is transparent at rest, compact `(chars*8.2+64).clamp(96,200)`, no chevron; picker is 268 pt with 36 pt rows, anchored to the pill's left edge; overlay stops propagation so a second click closes it | visual captures |
 | 9 | Rounder corners: session selector, cmd+p panel, every input field, Settings cards and flat switches | switcher `rounded_xl`, palette `rounded_lg`, theme radius 6, segments 6 pt | switcher/palette/Settings cards `rounded_2xl` (16 pt), capsules for the Settings search and segmented controls, value chips/nav rows 12 pt, component theme radius 10 / large 14 | settings + palette captures |
 | 10 | Custom tab icon colours look washed out | six swatches mixed for a 1 px outline | swatches re-mixed with glyph-level chroma; Ocean is visibly blue at 14 pt | `tmp/visual-166-color2` |
+| 11 | Line-scroll rows must be one height and the bottom row must not be cut | items used `min_h` and the header split its padding into two snapped halves; the list viewport was fractional | every item is a whole-row multiple and the list viewport is quantized to whole rows; the remainder is blank air above the composer | unit test `iteration_166_line_mode_viewport_is_quantized_to_whole_rows`; visuals `tmp/visual-166-rows7`, `-rows8`, `-rows9` |
+| 12 | The tab activity dot is squashed into an ellipse | the 6 pt dot could shrink in a tight tab gutter | the dot and its 16 pt icon box are `flex_shrink_0`, so the dot stays a circle | visual `tmp/visual-166-dots2` |
+| 13 | The pane-header running dot is accent blue, should be activity green | the `● Running` chip used `Palette::accent()` | the chip uses `Palette::success()` and a `flex_shrink_0` dot; the tab running dot stays accent | visual `tmp/visual-166-dots2` |
 
 ## Constraints
 
@@ -32,6 +37,9 @@ missing or too old.
   spacing, background, text colour).
 - Do not regress iteration 154/162/158 contracts: partial-row clipping, first-row anchoring,
   remote reattach by `pane_key`, Settings window identity by handle id.
+- Line-scroll geometry is a whole-row contract: every timeline item must be a whole number of
+  terminal rows and the list viewport must be a whole number of rows. Smooth mode keeps pixel
+  geometry.
 - Do not add a second palette or action registry. Tab colour remains the existing `TabColor`.
 - Remote proxy routing is transport-only: the daemon protocol, pane identity and `pane_key`
   reattach semantics stay unchanged.
@@ -88,6 +96,14 @@ missing or too old.
   mixed for a hairline outline. At 14 pt the dark values read as muddy, so they were re-mixed to
   saturated blue, teal, violet, rose, amber and moss. They remain fixed RGB (there are no per-colour
   theme tokens), which is the same contract the outline used.
+- **The tab strip offset is a spring, not a native scroller.** ADR-0078:
+  `docs/adr/0078-animated-tab-strip-spring.md`. The spring owns wheel input
+  (`set_position`), activation and middle insertion, and integrates the real frame gap so the
+  harness and a 120 Hz window settle at the same offset.
+- **Line scrolling quantizes the coordinate system, not the painted result.** ADR-0079:
+  `docs/adr/0079-line-scroll-whole-row-grid.md`. Every timeline item is an explicit whole-row
+  multiple and the list viewport is `floor(usable / row) * row`; the sub-row remainder becomes
+  blank air above the composer. Hiding a measured partial row was rejected as fragile.
 
 ## Implementation log
 
@@ -100,17 +116,21 @@ missing or too old.
 | Rounder panels and inputs | `workspace.rs`, `crates/nexus-ui/src/theme.rs` | done |
 | Remote proxy jump | `crates/nexus-client/src/remote.rs`, `lib.rs`, `crates/nexus-ui/src/services.rs`, `workspace.rs` | done |
 | OpenSSH advisory | `crates/nexus-ui/src/workspace.rs` | done |
-| Static contracts | `scripts/static-validate.py` | 151 `fn strip` → `fn tint`; 165 outline comment → `fn tab_icon_color` |
+| Static contracts | `scripts/static-validate.py` | 151 `fn strip` → `fn tint`; 165 outline comment → `fn tab_icon_color`; the pane-header dot marker now asserts the activity green and keeps the tab running accent |
+| Line-scroll row grid | `crates/nexus-ui/src/pane.rs` | output/command rows use `h(row)`; header command band is an explicit row multiple; the list viewport is quantized from the measured container height; ADR-0079 |
+| Animated tab strip ADR | `docs/adr/0078-animated-tab-strip-spring.md` | ADR-0078 records the spring decision |
 | Verification | `scripts/check.sh`, visual harness, package scripts | in progress |
 
 ## Verification log
 
 | Time | Command | Result | Notes |
 |---|---|---|---|
-| 2026-12-12 | `cargo test -p nexus-ui --lib --features lua-config` | 307 passed | includes the tint matrix and tab-width tests |
+| 2026-12-12 | `cargo test -p nexus-ui --lib --features lua-config` | 308 passed | includes the tint matrix, tab-width tests and the line-mode viewport quantization test |
 | 2026-12-12 | `cargo test -p nexus-client --lib` | 20 passed | proxy destination parsing included |
 | 2026-12-12 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
-| 2026-12-12 | `scripts/static-validate.py` | passed | 190270 files |
+| 2026-12-12 | `scripts/static-validate.py` | passed | 195015 files |
+| 2026-12-12 | `NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed | `tmp/clippy-166-rows2.log` |
+| 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-rows3.log` |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
 | 2026-12-12 | visual `tmp/visual-166-wheel3` | pass | `+500` scrolls to the start, `-500` returns to the end with the active tab visible |
 | 2026-12-12 | visual `tmp/visual-166-middle` | pass | middle insertion after clicking an early tab scrolls the new active tab fully into view |
@@ -119,6 +139,10 @@ missing or too old.
 | 2026-12-12 | visual `tmp/visual-166-polish` | pass | settings search and value fields are visibly rounder |
 | 2026-12-12 | visual `tmp/visual-166-settings2` | pass | Settings search capsule, capsule segmented controls, 16 pt cards and 12 pt nav rows |
 | 2026-12-12 | visual `tmp/visual-166-color2` | pass | Ocean tab icon is a saturated blue at 14 pt |
+| 2026-12-12 | visual `tmp/visual-166-rows7` | pass | 40 output rows + a running tail; every row is one pitch, the last row is complete, the sub-row remainder is blank air |
+| 2026-12-12 | visual `tmp/visual-166-rows8` | pass | scrolled up by whole-row wheel steps; block header, command line and emoji line are complete rows; bottom row complete |
+| 2026-12-12 | visual `tmp/visual-166-rows9` | pass | header at the viewport top, emoji and Cyrillic rows at one pitch, bottom row complete |
+| 2026-12-12 | visual `tmp/visual-166-dots2` | pass | tab activity dot is a blue circle; pane-header `● Running` dot is the activity green |
 
 ## Open questions
 

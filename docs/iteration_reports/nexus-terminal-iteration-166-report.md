@@ -1,29 +1,25 @@
-# Iteration 166 report: Rex tab strip, icon tint, session selector and remote-host routing
+# Iteration 166 report: Rex tab strip, icon tint, session selector, remote-host routing and the line-scroll row grid
 
 **Project:** Nexus Terminal · **Date:** 2026-12-12 · **Working document:**
-`docs/working/nexus-terminal-iteration-166-working.md` · **ADR:** ADR-0051 / ADR-0067 (the
-`ssh -J` hop is an option on the existing system-OpenSSH transport, not a new protocol)
+`docs/working/nexus-terminal-iteration-166-working.md` · **ADRs:** ADR-0077, ADR-0078, ADR-0079
 
 ## Status
 
-**DONE for the 166 scope.** The tab strip, icon colour rule, session selector, remote proxy routing
-and the advisory OpenSSH check are implemented and the local gate passes.
+**PARTIAL**
 
-Two follow-up rounds changed the result after the first screenshots:
-
-- the tab plane was widened and the trailing `+` was moved from the far-right corner cluster back
-  next to the active tab; the budget was corrected so the `+` is subtracted once, not twice;
-- the session pill was made compact, its chevron removed, its picker aligned to the pill's left
-  edge and its second click made a close action;
-- the Settings screen and the command palette were rounded further to match `tmp/rex_settings`;
-- the six custom tab colours were re-mixed for a 14 pt icon after the first pass looked muddy.
+All thirteen requested items are implemented and the local gate passes. The status is PARTIAL
+because three UI-only verifications are still limited: the full GUI proxy flow was not captured,
+the OpenSSH advisory toast was not forced to fire on this machine, and no Windows UI capture was
+taken for the new tab chrome. The transport and parser paths behind those screens are covered by
+tests.
 
 ## What was done
 
 1. **Tab switching no longer shifts content — done.** Every horizontal tab carries a 1 px border.
    Inactive tabs use a transparent border; the selected tab uses `foreground` at 0.08. The content
    box is identical in both states, so the leading icon and close cross do not move. The vertical
-   rail uses the same transparent/selected border pair.
+   rail uses the same transparent/selected border pair. Evidence: `crates/nexus-ui/src/workspace.rs`,
+   visual A/B in `tmp/visual-166-many15`.
 2. **Custom colour moved from the outline to the icon — done.** `TabColor::strip()` is gone;
    `TabColor::tint()` and the pure helper `tab_icon_color(tab_color, is_ssh_host, connected)` drive
    the glyph. Defaults: local and disconnected SSH `Palette::faint()`, connected SSH
@@ -45,10 +41,10 @@ Two follow-up rounds changed the result after the first screenshots:
    double subtraction left a 38 pt hole between the `+` and the corner controls.
 7. **Animated overflow scrolling — done.** The native scroll container is replaced by a
    `SpringValue` offset. `SpringValue::set_position` supports direct wheel manipulation;
-   `scroll_active_tab_into_view` sets a target and the spring animates. `step` now integrates the
-   real frame gap in 1/60 s chunks, so sparse frames and the 600 ms visual harness reach the same
+   `scroll_active_tab_into_view` sets a target and the spring animates. `step` integrates the real
+   frame gap in 1/60 s chunks, so sparse frames and the 600 ms visual harness reach the same
    position as a 120 Hz window. The wheel handler reads horizontal delta first, then vertical, and
-   stops propagation so the terminal does not scroll.
+   stops propagation so the terminal does not scroll. Decision: ADR-0078.
 8. **Active tab always visible — done.** Opening a tab, activating a tab or inserting one in the
    middle animates the strip until the pill's right edge is inside the viewport and clamps to the
    content limit; the newest tab is never clipped. Evidence: `tmp/visual-166-many15`,
@@ -73,43 +69,156 @@ Two follow-up rounds changed the result after the first screenshots:
     `invalidate_remote` drops proxied entries. The opt-in test
     `remote_pane_reaches_a_host_through_the_ssh_jump` connects to `ssh://root@127.0.0.2` through
     `ssh://root@95.182.114.99`; `127.0.0.2` is only reachable from the jump host's loopback, and the
-    pane printed its marker.
-12. **Advisory OpenSSH check — done.** Opening the Hosts screen runs one `SshService::capabilities`
-    probe off the UI thread. A missing client is an error toast; a version below 8.0 is a warning
-    toast; a healthy client shows nothing. `ssh_toolchain_checked` makes it once per window.
-13. **Static contracts updated — done.** The iteration-151 `fn strip` marker is now `fn tint`; the
-    iteration-165 outline comment marker is now `fn tab_icon_color`. `scripts/static-validate.py`
-    passes on the current tree.
+    pane printed its marker. Decision: ADR-0077.
+12. **Advisory OpenSSH check — done.** Opening the Hosts screen runs one
+    `SshService::capabilities` probe off the UI thread. A missing client is an error toast; a
+    version below 8.0 is a warning toast; a healthy client shows nothing. `ssh_toolchain_checked`
+    makes it once per window.
+13. **Line-scroll rows are uniform and never cut — done.** Every timeline item is a whole number
+    of terminal rows: output and command rows use an explicit `h(row_height)` instead of `min_h`,
+    the block header is one status row plus an explicit `(command_visual_rows + 1) * row_height`
+    command band, the footer is 0/1/row-rounded, and direct scene chunks are
+    `visual_row_count * row_height`. A prepaint canvas records the full virtual-list container
+    height; line mode adds the sub-row remainder to the existing bottom air, so the list viewport
+    is `floor(usable / row_height) * row_height` and the remainder is blank air above the composer.
+    Smooth mode keeps pixel scrolling. Decision: ADR-0079. Regression test
+    `iteration_166_line_mode_viewport_is_quantized_to_whole_rows`; visuals
+    `tmp/visual-166-rows7`, `-rows8`, `-rows9`.
+14. **Tab activity dot stays a circle — done.** The 6 pt dot could be squeezed horizontally when a
+    tight tab gutter ran out of space, turning it into an ellipse. The dot and its 16 pt icon box
+    are now `flex_shrink_0`, so the dot stays a circle at the 64 pt minimum. Evidence:
+    `tmp/visual-166-dots2`.
+15. **Pane-header running dot is activity green — done.** The `● Running / Interrupt` chip used
+    the accent blue. It now uses `Palette::success()` (the theme's activity green) and a
+    `flex_shrink_0` dot; the tab's running dot remains accent blue. Evidence:
+    `tmp/visual-166-dots2`.
+16. **Static contracts updated — done.** The iteration-151 `fn strip` marker is now `fn tint`; the
+    iteration-165 outline comment marker is now `fn tab_icon_color`.
+    `scripts/static-validate.py` passes on the current tree.
+
+## Changed and new files
+
+| Path | Type | What changed and why |
+|---|---|---|
+| `crates/nexus-ui/src/workspace.rs` | modified | Tab pill chrome, width budget, spring scroll, icon tint, session pill/picker, settings rounding, OpenSSH probe, pane-header running dot colour, unsquashed tab activity dot |
+| `crates/nexus-ui/src/pane.rs` | modified | Whole-row timeline items, header command band, quantized list viewport, `transcript_line_visual_rows` helper and the quantization test |
+| `crates/nexus-ui/src/motion.rs` | modified | `SpringValue::set_position` and frame-gap-aware `step` for the tab strip |
+| `crates/nexus-ui/src/theme.rs` | modified | Component radius raised to 10 pt / large 14 pt |
+| `crates/nexus-ui/src/services.rs` | modified | `remote_client_via`, `proxy>target` cache keys and proxy-aware invalidation |
+| `crates/nexus-ui/assets/icons/workspace.svg` | new | Rex session-selector workspace glyph |
+| `crates/nexus-client/src/remote.rs` | modified | `connect_remote_via` / `connect_endpoint_via`, `ssh -J`, `proxy_jump_destination` |
+| `crates/nexus-client/src/lib.rs` | modified | Re-export the proxy-aware connect entry points |
+| `crates/nexus-client/tests/remote_ssh.rs` | modified | Opt-in jump-host e2e (`remote_pane_reaches_a_host_through_the_ssh_jump`) |
+| `scripts/static-validate.py` | modified | Iteration-151/165 markers updated to the new tint helpers |
+| `CHANGELOG.md` | modified | Iteration 166 entry, including the row grid and status dots |
+| `docs/adr/0077-remote-host-through-active-session.md` | new | `ssh -J` proxy routing through the active remote session |
+| `docs/adr/0078-animated-tab-strip-spring.md` | new | Spring-owned horizontal tab offset |
+| `docs/adr/0079-line-scroll-whole-row-grid.md` | new | Whole-row timeline items and viewport |
+| `docs/working/nexus-terminal-iteration-166-working.md` | new | Working document and verification log |
+| `docs/iteration_reports/nexus-terminal-iteration-166-report.md` | new | This report |
+
+## Key decisions
+
+- **Icon tint is a pure function.** `tab_icon_color(tab_color, is_ssh_host, connected)` keeps the
+  colour rule testable and identical for horizontal and vertical tabs.
+- **The border is kept on every tab.** A 1 px border with a transparent inactive colour gives the
+  same content box *and* the faint active outline Rex shows; the border is never conditional.
+- **The tab strip offset is a spring.** ADR-0078:
+  `docs/adr/0078-animated-tab-strip-spring.md`.
+- **The `+` trails the active tab.** The tab plane runs to within 8 pt of the corner controls; the
+  38 pt `+` is subtracted once from the strip budget.
+- **Remote proxy is a transport option, not a new endpoint kind.** ADR-0077:
+  `docs/adr/0077-remote-host-through-active-session.md`. `ssh -J` leaves the daemon protocol,
+  helper discovery and `pane_key` reattach semantics unchanged.
+- **Line scrolling quantizes the coordinate system, not the painted result.** ADR-0079:
+  `docs/adr/0079-line-scroll-whole-row-grid.md`. Hiding a measured partial row was rejected as
+  fragile; whole-row items plus a whole-row viewport remove the possibility of a cut row.
+- **One advisory OpenSSH probe.** `SshService::capabilities()` already discovers the executable and
+  version off the UI thread; the Hosts screen triggers it once, with no modal and no retry loop.
 
 ## Verification
 
-| Command | Result |
-|---|---|
-| `cargo test -p nexus-ui --lib --features lua-config` | 307 passed |
-| `cargo test -p nexus-client --lib` | 20 passed |
-| `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed |
-| `python3 scripts/static-validate.py` | passed (190270 files) |
-| `NEXUS_LIBGHOSTTY_VT=1 cargo clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed |
-| `scripts/check.sh` | passed (final log `tmp/check-166-final4.log`) |
+| Command | Result | Reason or details |
+|---|---|---|
+| `cargo test -p nexus-ui --lib --features lua-config` | passed | 308 tests, 0 failures; includes the tint matrix, tab-width tests and the line-mode viewport quantization test |
+| `cargo test -p nexus-client --lib` | passed | 20 tests, 0 failures; proxy destination parsing included |
+| `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
+| `python3 scripts/static-validate.py` | passed | 195015 files; workspace manifest `c1878e754050` |
+| `NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed | `tmp/clippy-166-rows2.log` |
+| `scripts/check.sh` | passed | `tmp/check-166-rows3.log` |
+| `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus Terminal.app` |
+| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; Windows checkout at the iteration commit |
+| visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
+| visual `tmp/visual-166-wheel3` | passed | Horizontal wheel scrolls to the start and back to the active tab |
+| visual `tmp/visual-166-middle` | passed | A tab inserted after an early tab is scrolled fully into view |
+| visual `tmp/visual-166-pill` | passed | Compact pill, no chevron, picker closes on the second pill click |
+| visual `tmp/visual-166-palette3` | passed | Rounded inset search field |
+| visual `tmp/visual-166-polish` / `tmp/visual-166-settings2` | passed | Rounded Settings fields, segments and cards |
+| visual `tmp/visual-166-color2` | passed | Vivid Ocean tab icon |
+| visual `tmp/visual-166-rows7` | passed | 40 output rows + a running tail: one row pitch, the last row complete, the sub-row remainder is blank air |
+| visual `tmp/visual-166-rows8` / `-rows9` | passed | Scrolled by whole-row wheel steps; block header, command line, Cyrillic and emoji rows are complete; top and bottom rows complete |
+| visual `tmp/visual-166-dots2` | passed | Tab activity dot is a circle; pane-header running dot is activity green |
 
-Visual evidence:
+**Pre-existing errors** (existed before the iteration, verified on the base commit):
+- None introduced by this iteration. The gate on `e9125bf` was green. Two gate runs during the
+  iteration failed on this iteration's own output: a rustfmt diff in the new timeline code, and the
+  iteration-165 static marker that asserted the old pane-header dot colour. Both were fixed before
+  the final gate.
 
-- `tmp/visual-166-many15` — 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the
-  right icons.
-- `tmp/visual-166-wheel3` — horizontal wheel scrolls to the start and back to the active tab.
-- `tmp/visual-166-middle` — a tab inserted after an early tab is scrolled fully into view.
-- `tmp/visual-166-pill` — compact pill, no chevron, picker closes on the second pill click.
-- `tmp/visual-166-palette3` — rounded inset search field.
-- `tmp/visual-166-polish` / `tmp/visual-166-settings2` — rounded Settings fields, segments and cards.
-- `tmp/visual-166-color2` — vivid Ocean tab icon.
+**Fixed errors and their regression tests** (test failed before the fix):
+- Fractional line-scroll viewport and growing timeline items — test
+  `iteration_166_line_mode_viewport_is_quantized_to_whole_rows`: `crates/nexus-ui/src/pane.rs`.
+- Squashed tab activity dot — covered by the `flex_shrink_0` geometry and visual
+  `tmp/visual-166-dots2` (no headless layout assertion for a 6 pt dot).
+- Pane-header dot colour — visual `tmp/visual-166-dots2`.
+
+## Commands
+
+```bash
+# build
+NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh build -p nexus-app \
+  --features "visual-test-capture,vt-ghostty,lua-config"
+
+# tests
+cargo test -p nexus-ui --lib --features lua-config
+cargo test -p nexus-client --lib
+NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings
+
+# gate and packaging
+./scripts/check.sh
+./scripts/package-macos.sh
+
+# run (visual harness)
+python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
+  --out tmp/visual-166-rows9 --wait 31 --input-startup-ms 13000 \
+  --input 'type:bash tmp/rowtest_short.sh' --input 'key:enter'
+```
+
+**Manual verification:**
+1. Run a command with more output than the pane height (for example the backup script), stay at
+   the tail: the last row is complete and a small blank air strip sits above the composer.
+2. Scroll up with the wheel by whole-row steps: block headers, command lines, Cyrillic and emoji
+   rows stay one pitch and the top row is complete.
+3. Run `sleep 20`: the tab activity dot is a blue circle and the pane-header `● Running` dot is the
+   activity green.
+4. Switch to Smooth scroll mode: pixel scrolling still works and the bottom row may be fractional,
+   as designed.
 
 ## Not done and limitations
 
-- The remote proxy was proven at the client/transport level and by the opt-in e2e test. A full GUI
-  run that seeds two hosts and opens the second from a remote-daemon session was not captured;
-  the GUI path is a thin call into the tested `remote_client_via`.
-- The OpenSSH advisory was not forced to fire in a visual run (this Mac has a current client); the
-  version parser and the toast branches are unit-tested, and the probe is exercised on every Hosts
-  open without a toast.
-- Windows packaging follows the usual `just package-windows` gate after the merge; no Windows UI
-  capture was taken for the new tab chrome in this iteration.
+| Item | Reason | Evidence |
+|---|---|---|
+| Full GUI proxy flow visual capture | `--seed-remote-host` shows the `jump`/`loop` rows, but the timed click sequence did not open the second host; the client e2e already proves the transport. | `tmp/visual-166-proxyui4`; opt-in e2e |
+| OpenSSH advisory toast forced visually | This Mac has a current OpenSSH client; the version parser and both toast branches are unit-tested and the probe runs on every Hosts open. | `crates/nexus-ui/src/workspace.rs` tests |
+| Windows UI capture for the new tab chrome | Windows packaging was rerun, but no screenshot of the new tab chrome or dots was taken on Windows. | `tmp/package-166-windows3.log` |
+
+## Notes for the next iteration
+
+- Keep every timeline item a whole number of `row_height`; a new item with arbitrary vertical
+  padding will reintroduce the row drift. The block header command band must use
+  `transcript_line_visual_rows`, not `min_h`.
+- Do not replace the quantized line-mode viewport with a paint mask; the padding calculation is
+  parent-driven and does not feed back.
+- The GUI proxy capture needs a deterministic host-open path (an action or a longer harness delay),
+  not another click coordinate.
+- The OpenSSH toast can be forced with a fake `ssh` shim on `PATH` if a visual proof is required.

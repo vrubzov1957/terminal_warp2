@@ -13953,6 +13953,7 @@ impl WorkspaceView {
                                             .items_center()
                                             .justify_center()
                                             .w(px(16.0 * zoom))
+                                            .flex_shrink_0()
                                             .when(connection_busy, |this| {
                                                 this.child(Spinner::new())
                                             })
@@ -13970,6 +13971,7 @@ impl WorkspaceView {
                                             this.child(
                                                 div()
                                                     .size(px(6.0 * zoom))
+                                                    .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(tab_activity_color(tab_activity)),
                                             )
@@ -15739,10 +15741,12 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .size(px(6.0 * zoom))
+                                            .flex_shrink_0()
                                             .rounded_full()
-                                            // Same accent as the active tab's activity dot: the
-                                            // running state is one visual language everywhere.
-                                            .bg(Palette::accent()),
+                                            // The pane header reports a live command with the
+                                            // theme's activity green, matching the success
+                                            // activity dot rather than the tab's blue running dot.
+                                            .bg(Palette::success()),
                                     )
                                     .child("Running")
                                     .child(

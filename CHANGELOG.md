@@ -29,6 +29,14 @@
   through a jump host to a target that only exists on that host's loopback.
 - **OpenSSH advisory.** Opening the Hosts screen runs one cheap async `ssh` capability probe and
   shows a corner toast when the client is missing or older than 8.0; nothing blocks paint.
+- **Line-scroll row grid.** In line-scroll mode the timeline viewport is an integer number of
+  terminal rows and every timeline item is a whole-row multiple: output rows, command rows, block
+  headers and footers. The sub-row remainder becomes blank air above the composer instead of
+  cutting the last row, and fallback-font lines or underline borders can no longer grow an item
+  and shift the rows below. Smooth mode keeps pixel scrolling.
+- **Status dots.** The tab activity dot can no longer be squeezed into an ellipse by a tight tab
+  gutter (the icon box and dot are `flex_shrink_0`). The pane-header running dot is now the
+  theme's activity green instead of the accent blue; the tab's running dot stays accent blue.
 
 # Iteration 165 — Rex-parity polish across chrome, capture, remote hosts and settings
 

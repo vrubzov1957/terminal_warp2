@@ -2447,7 +2447,10 @@ def iteration_165_contracts() -> None:
     if '"../assets/icons/sliders.svg"' in workspace:
         fail("iteration-165 contract: the top-bar sliders glyph is back")
     for marker in (
-        "// Same accent as the active tab's activity dot",
+        # Iteration 166: the pane-header running dot is the activity green; the tab's running
+        # activity dot stays accent. The old "same accent" marker asserted the previous rule.
+        "// The pane header reports a live command with the",
+        "TabActivity::Running => Palette::accent(),",
         # Iteration 166 moved the user colour from the tab outline to the tab icon.
         "fn tab_icon_color",
         "theme-rail-dark-scroll",
