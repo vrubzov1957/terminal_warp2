@@ -232,6 +232,12 @@ NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets 
 python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
   --out tmp/visual-166-rows9 --wait 31 --input-startup-ms 13000 \
   --input 'type:bash tmp/rowtest_short.sh' --input 'key:enter'
+
+# mid-drag capture (press and glide, then release on a later input)
+python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
+  --out tmp/visual-166-win-horiz --wait 12 \
+  --action new-tab --action new-tab \
+  --input draghold:200,20,400,20 --input release:400,20
 ```
 
 **Manual verification:**
@@ -243,6 +249,10 @@ python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
    activity green.
 4. Switch to Smooth scroll mode: pixel scrolling still works and the bottom row may be fractional,
    as designed.
+5. Toggle vertical tabs: the rail is black, rows are capsules with the same selected outline and
+   close cross as the horizontal pills, and hovering a row brightens it and reveals the cross.
+6. Drag a horizontal tab and a vertical row: the real pill follows only along its strip, the source
+   slot stays empty, a 2 px accent line marks the target, and no tab tooltip appears mid-drag.
 
 ## Not done and limitations
 
