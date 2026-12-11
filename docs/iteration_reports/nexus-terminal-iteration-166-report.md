@@ -235,7 +235,7 @@ NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh build -p nexus-app \
 # tests
 cargo test -p nexus-ui --lib --features lua-config
 cargo test -p nexus-client --lib
-NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings
+cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings
 
 # gate and packaging
 ./scripts/check.sh
