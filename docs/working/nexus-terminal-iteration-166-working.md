@@ -131,6 +131,8 @@ partially clipped row.
 | 2026-12-12 | `scripts/static-validate.py` | passed | 195015 files |
 | 2026-12-12 | `NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed | `tmp/clippy-166-rows2.log` |
 | 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-rows3.log` |
+| 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
+| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; checkout at `794c830`; `dist/Nexus-Terminal-windows-portable.zip` |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
 | 2026-12-12 | visual `tmp/visual-166-wheel3` | pass | `+500` scrolls to the start, `-500` returns to the end with the active tab visible |
 | 2026-12-12 | visual `tmp/visual-166-middle` | pass | middle insertion after clicking an early tab scrolls the new active tab fully into view |

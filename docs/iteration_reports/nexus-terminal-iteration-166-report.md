@@ -7,7 +7,7 @@
 
 **PARTIAL**
 
-All thirteen requested items are implemented and the local gate passes. The status is PARTIAL
+All requested items are implemented and the local gate passes. The status is PARTIAL
 because three UI-only verifications are still limited: the full GUI proxy flow was not captured,
 the OpenSSH advisory toast was not forced to fire on this machine, and no Windows UI capture was
 taken for the new tab chrome. The transport and parser paths behind those screens are covered by
@@ -147,7 +147,7 @@ tests.
 | `NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh clippy -p nexus-ui --all-targets --all-features -- -D warnings` | passed | `tmp/clippy-166-rows2.log` |
 | `scripts/check.sh` | passed | `tmp/check-166-rows3.log` |
 | `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus Terminal.app` |
-| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; Windows checkout at the iteration commit |
+| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; Windows checkout at `794c830` |
 | visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
 | visual `tmp/visual-166-wheel3` | passed | Horizontal wheel scrolls to the start and back to the active tab |
 | visual `tmp/visual-166-middle` | passed | A tab inserted after an early tab is scrolled fully into view |
