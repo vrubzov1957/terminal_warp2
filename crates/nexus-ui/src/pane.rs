@@ -1212,6 +1212,21 @@ fn normalize_terminal_row_height(font_size: f32, line_height: f32, scale: f32) -
     px((snapped / scale).max(1.0))
 }
 
+/// Height of a capture viewport that may paint whole rows only.
+///
+/// Line scrolling is a whole-row contract: a row that does not fit entirely is dropped and the
+/// sub-row stays a blank inset. Smooth mode keeps pixel rows. The classic capture surface uses
+/// this because its scene is painted as a sibling overlay, where the composer would otherwise cut
+/// the last row in half.
+fn capture_whole_row_height(available: Pixels, row: Pixels, whole_rows: bool) -> Pixels {
+    if !whole_rows {
+        return available;
+    }
+    let row = f32::from(row).max(1.0);
+    let rows = (f32::from(available) / row).floor();
+    px(rows * row)
+}
+
 /// Zero or more whole terminal rows as pixels. Chrome that is *by design* a number of rows
 /// (the block status band and the command/output gap) must use this instead
 /// of a raw `pt_/pb_/py_` value: a few stray pixels above each body would shift every following
@@ -12182,7 +12197,11 @@ impl PaneView {
 
     fn open_quick_open(&mut self, _: &OpenQuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        self.open_workspace_search_mode(WorkspaceSearchMode::Path, window, cx);
+        // Cmd+T / Cmd+O are the "quick open" affordance users reach for when composing a
+        // command: list the current directory's first-level entries and insert the chosen name
+        // into the prompt. The recursive workspace-search Path mode opened a review surface on
+        // Enter instead, which is not what the shortcut promises.
+        self.open_files(&OpenFiles, window, cx);
     }
 
     fn open_workspace_search_mode(
@@ -15185,6 +15204,11 @@ impl PaneView {
         .bottom(inset_y);
 
         let has_scene = scene.is_some();
+        // Line scrolling is a whole-row contract: a row that does not fit entirely is not shown,
+        // the sub-row stays a blank inset. Smooth mode keeps pixel rows. This mirrors the
+        // timeline overlay rule from iteration 154 and is what Rex does in its classic view.
+        let clip_to_whole_rows =
+            self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line;
         let paint_layer = scene.map(|scene| {
             let state = self.capture_render_state(cx);
             let telemetry = Arc::clone(&self.render_phase_telemetry);
@@ -15193,7 +15217,15 @@ impl PaneView {
                 move |bounds, (), window, _cx| {
                     let started = Instant::now();
                     let line_height = state.row_height;
-                    let content_bounds = window.content_mask().bounds;
+                    // The capture surface, not the whole window: the composer and the pane
+                    // header are siblings, so window content bounds let the last row paint under
+                    // them and get cut in half.
+                    let mut content_bounds = bounds;
+                    content_bounds.size.height = capture_whole_row_height(
+                        content_bounds.size.height,
+                        line_height,
+                        clip_to_whole_rows,
+                    );
                     let paint_stats = paint_terminal_scene_chunk_at_bounds(
                         &scene.chunk,
                         bounds,
@@ -34940,6 +34972,31 @@ mod tests {
         assert_eq!(super::snap_scroll_offset(px(31.0), row), px(16.0));
         assert_eq!(super::snap_scroll_offset(px(32.0), row), px(32.0));
         assert_eq!(super::snap_scroll_offset(px(7.0), px(0.0)), px(7.0));
+    }
+
+    #[test]
+    fn iteration_165_capture_clips_to_whole_rows_only_in_line_mode() {
+        let row = px(16.0);
+        // A viewport that fits 3.4 rows keeps three whole rows in line mode; the sub-row is a
+        // blank inset instead of a half-painted row under the composer.
+        assert_eq!(
+            super::capture_whole_row_height(px(54.4), row, true),
+            px(48.0)
+        );
+        assert_eq!(
+            super::capture_whole_row_height(px(54.4), row, false),
+            px(54.4)
+        );
+        // Exact multiples and a zero row are stable.
+        assert_eq!(
+            super::capture_whole_row_height(px(48.0), row, true),
+            px(48.0)
+        );
+        assert_eq!(super::capture_whole_row_height(px(0.0), row, true), px(0.0));
+        assert_eq!(
+            super::capture_whole_row_height(px(20.0), px(0.0), true),
+            px(20.0)
+        );
     }
 
     #[test]

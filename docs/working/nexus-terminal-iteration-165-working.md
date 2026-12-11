@@ -1,0 +1,188 @@
+# Working document: iteration 165 — Rex-parity polish across chrome, terminal capture, remote hosts and settings
+
+> Document status: in progress
+> Started: 2026-12-11 · Last updated: 2026-12-11 21:05
+> This is the iteration's memory. After context compaction, re-read it in full and compare it with
+> `git status`. It must describe the real state of the working tree, not intentions.
+
+## 1. Task
+
+Input: one user message with twelve numbered items, plus the note that a large iteration should be
+split into stages and that every stage must be recorded strictly (done / not done / why). Reference
+screenshots live in `tmp/`: `head_run_color.png`, `nex_line_cut.png` + `rex_line_cut1.png` +
+`rex_line_cut2.png`, `win-no-prepare.png` + `win-no-prepare2.png`, `nex-remote1.png` +
+`rex-remote1.png`, `nex_panel3.png` + `rex_panel3.png`, `nex-scale-head.png`.
+
+| # | Task item (user wording, condensed) | Acceptance criterion (verifiable) | Stage | State | Evidence |
+|---|---|---|---|---|---|
+| 1 | Pane-header `● Running / Interrupt` badge: the green dot must be the blue accent used by the active tab | Header running dot uses `Palette::accent()`; no other running indicator changes | 165-A | done (code; visual pending) | workspace.rs running badge now `.bg(Palette::accent())`; static marker `// Same accent as the active tab's activity dot` |
+| 2 | Custom tab colour must colour the tab outline instead of a bottom line | A custom-coloured tab (horizontal and vertical) has a coloured 1 px border and no bottom/side strip; drag preview and close ghost match | 165-B | done (code; visual pending) | custom tab colour is `.border_1().border_color(strip)` on horizontal, vertical, drag preview and closing ghost; no bottom/side strip remains |
+| 3 | Settings theme rails: horizontal scrolling must be independent per rail | Dark and light rails keep separate horizontal offsets; a short rail cannot clamp a long one; no shared `Scrollable` id | 165-C | done (code + user visual check) | `overflow_x_scrollbar().id("theme-rail-dark-scroll"/"theme-rail-light-scroll")`; static contract covers both ids; user confirmed in the running app that the two rails now scroll independently |
+| 4 | Classic capture in Line scroll mode must hide the partial bottom row (Rex behaviour) | In `ScrollMode::Line` the capture scene is clipped to whole rows; Smooth keeps pixel rows | 165-D | done (code; visual pending) | capture paint clips to the surface bounds and floors the bottom to whole rows in `ScrollMode::Line` (`clip_to_whole_rows`) |
+| 5 | Windows sometimes shows the raw command as the first output row | A completed ConPTY block never begins with the echoed command; first 1–2 real rows are not lost | 165-E | done (code; Windows check pending) | `freeze_surface_output` drops exactly one leading echoed command row on ConPTY surfaces; `terminal.boundary_clamps_to_submit_floor()` getter added |
+| 6 | Remote host add/connect is unusable: the address field does not focus; Rex uses a separate internal dialog | `Add Remote Host…` keeps the session switcher visible, highlights that row, and opens a focused endpoint field beside the switcher (Rex layout, not a centred modal); typing works, Enter adds/connects, Esc returns to the switcher | 165-F | done (code + visual; Enter-add verified) | `render_remote_add_dialog` is now an anchored popover beside the switcher (`remote-add-popover`), row gets the accent fill, label field removed (label derived from the endpoint), endpoint focused via `window.defer`; evidence `tmp/visual-165-v` (popover), `tmp/visual-165-y` (Esc keeps switcher), `tmp/visual-165-z` (typed), `tmp/visual-165-ao` (`accept remote add`, host added) |
+| 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Can't reach {label}` / `The server is unreachable. Check the connection and try again.`; daemon-missing alert: `Nexus daemon is not installed on {label}` / `The server is reachable. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
+| 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `95.182.114.99`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code; live check pending) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane |
+| 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | partial (footer and spacing added; exact Rex parity not claimed) | palette footer hints, 420 px max height, magnifier in the placeholder; still the gpui-component row metrics |
+| 10 | Cmd+T quick open finds nothing; it must filter first-level entries of the current directory and insert the chosen name on Enter | Typing filters the current directory's entries; Enter inserts the selected name into the prompt without executing | 165-J | done (code + visual) | `open_quick_open` routes to `open_files`. Visual: `tmp/visual-165-g`/`-i`/`-k` — unfiltered list is the cwd's first-level entries, typing `Cargo.toml` narrows it, Enter inserts `Cargo.toml` into the prompt. Deeper paths may also match after typing (recursive scan ranks them after the top-level hits); this is the pre-existing `OpenFiles` behaviour, not a new regression. |
+| 11 | Remove the Settings button from the main window top-right | No sliders/Settings button in the top bar; `Cmd+,` and the menu still open Settings | 165-K | done (code) | top-bar sliders button removed; static contract rejects `id("open-settings")` and `sliders.svg` |
+| 12 | Narrow-width resizing produces duplicate/garbage text at line starts | Reproduce the narrow resize; the transient overlay/reflow artefact is removed or bounded, without losing the first output rows | 165-L | done (code; regression test added) | Ghostty reflow reanchors the running block at the cursor and appends repeated carry-over captures; static contract covers both lines |
+
+States: `not started` · `in progress` · `partial (remaining: …)` · `done` · `unclear (question: …)` ·
+`not done (reason: …)`
+
+## 2. Initial repository state
+
+- Branch and commit at start: `main` at `97bb58f` (the tree already contains iterations 159–164
+  committed before the final 158 commits).
+- Uncommitted changes at start: none (`git status --short` empty).
+- `repo_recon.py`: Rust/GPUI workspace, `nexus-ui` 26k-line `workspace.rs` and 35k-line `pane.rs`,
+  ADR series through `0076`, working docs through 164.
+- Reference material: Rex 1.0.1 installed on this Mac, Nexus installed, `tmp/REX_CLI_RESEARCH.md`,
+  live test host `root@95.182.114.99` (daemon install/uninstall allowed), Windows builder
+  `user@192.168.3.60` with repo at `D:\Xeon\dev\terminal_warp2`.
+
+## 3. Code map
+
+| File / module | Responsibility | What to change | What to verify |
+|---|---|---|---|
+| `crates/nexus-ui/src/workspace.rs` | Chrome, tabs, settings, overlays, toasts, palette wrapper | running dot, tab border colour, settings rails, add-host dialog, remote alerts, top-bar settings button, palette | targeted unit tests + visual harness |
+| `crates/nexus-ui/src/pane.rs` | Terminal pane, block timeline, capture scene, quick open | capture row clip, quick open routing | unit tests + visual harness |
+| `crates/nexus-ui/src/actions.rs` | Actions and key bindings | Cmd+T / Cmd+O to `OpenFiles`; palette footer hints | keymap tests |
+| `crates/nexus-client/src/remote.rs`, `lib.rs` | Remote transport and errors | typed remote failure (unreachable vs daemon missing) and install command | client tests |
+| `crates/nexus-session/src/*` | Block anchors and freezing | Windows echoed-command row | session tests + Windows harness |
+| `scripts/static-validate.py` | Static contracts | iteration-165 contract | validation |
+| `scripts/visual_test.py` | Harness | only if a new interaction cannot be driven today | harness run |
+
+## 4. Hypotheses and checks
+
+| # | Hypothesis about the cause | How to check | Result | Conclusion |
+|---|---|---|---|---|
+| H1 | Header dot is hard-coded `Palette::success()` | read `render_pane_header` | confirmed: `workspace.rs` running badge uses `Palette::success()` | confirmed |
+| H2 | Theme rails share a `Scrollable` element id because both are created at the same call site | read `gpui-component` `Scrollable::caller_id` | confirmed: `overflow_x_scrollbar()` uses `Location::caller()`; both rails come from `render_theme_rail` | confirmed |
+| H3 | Classic capture clips to `window.content_mask().bounds`, so the last row paints under the composer | read `render_capture` | confirmed: the paint closure passes window content bounds | confirmed |
+| H4 | Windows block starts at the echoed command row because ConPTY keeps the submit floor | read `begin_block`/`reanchor`; reproduce on Windows | pending | — |
+| H5 | Remote host form loses focus because it is rendered inside the switcher overlay and the click path re-focuses the filter | reproduce in harness | pending | — |
+| H6 | Palette mismatch is mostly width/row height/blue selection | compare `tmp/nex_panel3.png` and `tmp/rex_panel3.png` | pending | — |
+| H7 | Cmd+T opens the workspace-search path mode, which opens review on Enter instead of inserting | read `open_quick_open` | confirmed | confirmed |
+| H8 | Narrow resize garbage is stale prompt/echo rows folded into a running block extent | compare with 162/163 records; reproduce | pending | — |
+
+## 5. Work plan
+
+- [x] 165-A — header running dot colour
+- [x] 165-B — tab outline colour
+- [x] 165-C — independent theme rails
+- [x] 165-D — whole-row classic capture clip
+- [x] 165-E — Windows echoed command row (code; Windows check pending)
+- [x] 165-F — Rex-style anchored Add Remote Host popover with working focus (visual: layout/focus/Esc)
+- [x] 165-G — remote failure taxonomy and copyable install command (code; live check pending)
+- [x] 165-H — remote session reuse (code; live check pending)
+- [~] 165-I — command palette parity (footer/spacing done; exact parity open)
+- [x] 165-J — quick open filtering/insert (code + visual)
+- [x] 165-K — remove top-bar Settings button
+- [x] 165-L — narrow resize artefact (code; regression test passes)
+- [ ] Verification — `scripts/check.sh`, package, Windows gates, visual captures
+- [ ] Docs — working doc, ADR if needed, report, CHANGELOG
+
+Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
+
+## 6. Decisions, risks, must-not-break
+
+- Decision: keep each stage small and independently testable; one final commit per stage group.
+- Decision: do not rewrite the terminal core for item 5/12 without a reproduction; record the exact
+  shape before touching anchors.
+- Risk: the command palette is a `gpui-component` widget whose selection colour is global `accent`;
+  matching Rex may require a local palette rather than a style override.
+- Must not break: block first-row anchoring (iteration 162), partial-row clipping in timeline mode
+  (iteration 154), remote reattach (`pane_key`), settings window identity by handle id (158),
+  independent light/dark theme slots.
+- Must not break: macOS traffic lights and Windows caption buttons.
+
+## 7. Open questions
+
+- Question: item 8 — does "другом терминале" mean a second Nexus window, a second tab, or a second
+  app process? Cautious option: verify the persisted-`pane_key` reattach path (second app process
+  sharing the data dir) and the same-host session reuse path, then record exactly what works.
+- Question: item 9 — "exactly like Rex" includes the footer hints and neutral selection; proceeding
+  with a local palette that matches the reference screenshots.
+
+## 8. Verification log
+
+| Date and time | Command | Result | Notes |
+|---|---|---|---|
+| 2026-12-11 18:25 | `git status --short` | passed | clean tree at `97bb58f` |
+
+## 9. Step log
+
+- 2026-12-11 18:25 — recon complete; twelve items mapped to stages 165-A…165-L; reference images
+  inspected. Next: 165-A + 165-K.
+
+- 2026-12-11 19:40 — Stages 165-A…165-H, 165-J…165-L implemented in code; 165-I is partial. `cargo check`
+  for `nexus-ui`, `nexus-client` and `nexus-cli` passes; `nexus-session` with `vt-ghostty` builds and its
+  98 existing tests pass. `static-validate.py` passes with the new iteration-165 contract and without
+  the removed top-bar Settings markers. The new Ghostty reflow regression test failed on its first
+  run because the test's confirmed boundary sat on the prompt row; the test setup is being corrected
+  (code path itself produced the expected new-generation frame). Next: fix the test, run visual
+  captures, then the Windows/remote live checks.
+
+- 2026-12-11 20:05 — Visual verification pass and 165-F redesign.
+  - 165-A (running dot): `tmp/visual-165-a/palette.png` shows the pane-header running dot in the same
+    blue accent as the active tab.
+  - 165-B (tab colour): `tmp/visual-165-d/menu.png` + `tmp/visual-165-e/app-captures/app-0006.png`
+    show the tab context menu with the `Color` submenu; after choosing `Ocean`,
+    `tmp/visual-165-f/app-captures/app-0013.png` shows the tab's 1 px outline in that colour.
+  - 165-C (theme rails): code + static contract only so far; the Settings-window scroll check is
+    still to do (the harness can drive `--input-window settings`, but the rails need a manual
+    horizontal scroll of both rails in one run).
+  - 165-D (capture whole rows): unit test `iteration_165_capture_clips_to_whole_rows_only_in_line_mode`
+    passes; `tmp/visual-165-c/narrow.png` shows the post-reflow block keeping the pre-resize rows and
+    no prompt garbage (also the 165-L evidence).
+  - 165-J (quick open): `tmp/visual-165-g` + `tmp/visual-165-i` show the file picker open on Cmd+T
+    with the cwd's first-level entries; `tmp/visual-165-j/app-captures/app-0011.png` shows `Car`
+    filtering to `Cargo.lock`/`Cargo.toml`; `tmp/visual-165-k/app-captures/app-0012.png` shows
+    `Cargo.toml` inserted into the prompt without execution.
+  - 165-F was redesigned after the user pointed at `tmp/rex-remote1.png`: the centred modal was not
+    Rex. The session switcher now stays open, `Add Remote Host…` gets the accent-filled row, and a
+    small endpoint field opens to its right with the magnifier, the placeholder and the helper line.
+    The optional Label field was removed; the label is derived from the endpoint. Evidence:
+    `tmp/visual-165-v/app-captures/app-0014.png`, `tmp/visual-165-y/app-captures/app-0013.png`
+    (Esc closes the field and returns to the switcher).
+  - Focus/Esc findings: `InputState::clean_on_escape()` consumes Escape before the workspace capture
+    runs, which kept the centred dialog open. Removed it from the remote endpoint and from the
+    session filter, so Escape now propagates to the workspace capture; the remote-add branch returns
+    after closing the field so the same Esc does not also close the switcher.
+  - Enter: with the centred modal, Enter fired `accept_remote_add` (`ssh://root@127.0.0.1:1` produced
+    the unreachable toast `tmp/visual-165-t/app-captures/app-0017.png`). With the switcher-open
+    popover, Enter-add still needs one clean end-to-end rerun: the harness click on the switcher's
+    last row is coordinate-sensitive (the app-render capture is offset a few points from the hit
+    test), so some runs type into the composer instead of opening the field. The row listener and
+    the panel hit box were logged during the sweep; no app-side cause found.
+  - Temporary debug logs are currently in `workspace.rs` (`iteration-165 debug: workspace key
+    capture`, `session switcher panel mouse down`, `add remote row click`, `accept remote add`,
+    `remote add input event`). They must be removed before commit; they are not part of the feature.
+  - Live remote checks: daemon installed on `95.182.114.99` (0.3.0, protocol 4), `nexus server status`
+    alive, and `remote_pane_survives_detach_and_reattaches` passes with `NEXUS_REMOTE_TEST_ENDPOINT`.
+    The GUI daemon-missing toast (uninstall → connect → copy command → reinstall) is still pending.
+  - Windows gates (check/tests + echoed-command + reflow) are still pending.
+
+- 2026-12-11 20:30 — Settings → Appearance mode cards alignment (new user feedback).
+  - Cause: `appearance_mode_card` had a fixed `.w(px(172.0))` preview box. Three fixed cards plus
+    the row's `px_4` padding were wider than the settings card, so the flex row overflowed to the
+    right; the Dark card's border ended exactly on the container edge (measured: left margin 43 px,
+    right margin 0 px at 2×).
+  - Fix: the card root is now `.flex_1().min_w_0()` and the bordered preview is `.w_full()` with
+    `.max_w(px(172.0))`, so the three cards split the row equally at any width.
+  - Verified: `tmp/visual-165-settings4/themes.png` — card edges at 585/908, 938/1262, 1292/1615 px
+    inside a panel spanning 540/1660 px: left margin 43 px, right margin 43 px, equal 30 px gaps.
+  - 165-C: the user confirmed the horizontal theme rails scroll independently in the running app.
+
+- 2026-12-11 21:00 — Connection alert simplification and copy pill (user feedback).
+  - Removed the long daemon-missing paragraph and the raw SSH error detail. The two alerts now say
+    only what the user can act on: unreachable → check the connection; reachable without a daemon →
+    run the command below.
+  - The command is a compact grey pill with an embedded `duplicate.svg` copy glyph (no separate
+    "Copy" text button), so Retry is the only standalone action in the toast.
+  - Evidence: `tmp/visual-165-daemon11/app-captures/app-0026.png` (daemon missing),
+    `tmp/visual-165-unreach/app-captures/app-0023.png` (unreachable). Clicking the pill copied the
+    full `nexus server install ssh://root@95.182.114.99` string (verified with `pbpaste`).
+  - Daemon reinstalled on `95.182.114.99` (0.1.159, protocol 4) after the check.

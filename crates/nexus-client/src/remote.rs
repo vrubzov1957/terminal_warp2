@@ -320,9 +320,85 @@ pub enum RemoteError {
     Io(#[from] io::Error),
 }
 
+/// What kind of remote failure the UI should present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteFailureKind {
+    /// ssh could not reach the host at all (network, DNS, auth, port, socket).
+    Unreachable,
+    /// ssh reached the host but the Nexus helper/daemon is not installed or not answering.
+    DaemonMissing,
+    /// Bad endpoint or another error that is neither of the two states above.
+    Other,
+}
+
+/// A classified remote connection failure.
+///
+/// The GUI shows different alerts for the two actionable states: "cannot reach this host" versus
+/// "this host is reachable, install the daemon". The exact install command travels with the
+/// failure so the alert can copy it without reconstructing the endpoint.
+#[derive(Clone, Debug)]
+pub struct RemoteFailure {
+    pub kind: RemoteFailureKind,
+    pub endpoint: String,
+    pub detail: String,
+    pub install_command: Option<String>,
+}
+
+impl RemoteFailure {
+    #[must_use]
+    pub fn unreachable(endpoint: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            kind: RemoteFailureKind::Unreachable,
+            endpoint: endpoint.into(),
+            detail: detail.into(),
+            install_command: None,
+        }
+    }
+
+    #[must_use]
+    pub fn daemon_missing(endpoint: impl Into<String>, detail: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        Self {
+            install_command: Some(format!("nexus server install {endpoint}")),
+            kind: RemoteFailureKind::DaemonMissing,
+            endpoint,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn other(endpoint: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            kind: RemoteFailureKind::Other,
+            endpoint: endpoint.into(),
+            detail: detail.into(),
+            install_command: None,
+        }
+    }
+}
+
 impl From<RemoteError> for DaemonError {
     fn from(value: RemoteError) -> Self {
-        DaemonError::Unavailable(value.to_string())
+        let failure = match &value {
+            RemoteError::InvalidEndpoint(endpoint)
+            | RemoteError::UnsupportedTransport(endpoint) => {
+                RemoteFailure::other(endpoint.clone(), value.to_string())
+            }
+            RemoteError::HelperMissing(target) => {
+                RemoteFailure::daemon_missing(target.clone(), value.to_string())
+            }
+            RemoteError::HelperForArch(target) => RemoteFailure {
+                kind: RemoteFailureKind::DaemonMissing,
+                endpoint: target.clone(),
+                detail: value.to_string(),
+                install_command: None,
+            },
+            RemoteError::Ssh { target, .. } | RemoteError::TunnelTimeout { target } => {
+                RemoteFailure::unreachable(target.clone(), value.to_string())
+            }
+            RemoteError::Io(_) => RemoteFailure::unreachable("", value.to_string()),
+        };
+        DaemonError::RemoteFailure(failure)
     }
 }
 
@@ -341,7 +417,10 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
             Err(error) => {
                 tunnel_debug(format!("local connect failed: {error}"));
                 if Instant::now() >= deadline {
-                    break DaemonError::Unavailable(error.to_string());
+                    break DaemonError::RemoteFailure(RemoteFailure::unreachable(
+                        endpoint,
+                        error.to_string(),
+                    ));
                 }
                 std::thread::sleep(TUNNEL_POLL);
                 continue;
@@ -355,9 +434,13 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
             }
             Err(error @ DaemonError::Incompatible { .. }) => return Err(error),
             Err(DaemonError::Protocol(message)) => {
-                return Err(DaemonError::Unavailable(format!(
-                    "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: \
-                     {message}. Check `systemctl --user status nexus-daemon` on that host"
+                return Err(DaemonError::RemoteFailure(RemoteFailure::daemon_missing(
+                    endpoint,
+                    format!(
+                        "the SSH tunnel to {endpoint} opened, but the remote daemon did not \
+                         answer: {message}. Check `systemctl --user status nexus-daemon` on that \
+                         host"
+                    ),
                 )));
             }
             Err(error) => {
@@ -369,15 +452,25 @@ pub fn connect_remote(endpoint: &str, client_name: &str) -> Result<DaemonClient,
             }
         }
     };
-    Err(last)
+    Err(match last {
+        error @ DaemonError::RemoteFailure(_) => error,
+        error => DaemonError::RemoteFailure(RemoteFailure::daemon_missing(
+            endpoint,
+            format!(
+                "the SSH tunnel to {endpoint} opened, but the remote daemon did not answer: \
+                 {error}"
+            ),
+        )),
+    })
 }
 
 /// Resolve an endpoint string that may be a local path, `unix://`, `ssh://` or an SSH host.
 pub fn connect_endpoint(endpoint: &str, client_name: &str) -> Result<DaemonClient, DaemonError> {
     if endpoint.starts_with("https://") || endpoint.starts_with("http://") {
-        return Err(DaemonError::Unavailable(
+        return Err(DaemonError::RemoteFailure(RemoteFailure::other(
+            endpoint,
             RemoteError::UnsupportedTransport(endpoint.to_owned()).to_string(),
-        ));
+        )));
     }
     if endpoint.starts_with("ssh://") || looks_like_bare_ssh(endpoint) {
         return connect_remote(endpoint, client_name);
@@ -1311,6 +1404,33 @@ mod tests {
         assert_eq!(policy.delay_before(1), Duration::ZERO);
         assert_eq!(policy.delay_before(2), Duration::from_secs(1));
         assert_eq!(policy.delay_before(3), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn remote_errors_split_unreachable_from_a_missing_helper() {
+        let missing: DaemonError = RemoteError::HelperMissing("root@build".to_owned()).into();
+        match missing {
+            DaemonError::RemoteFailure(failure) => {
+                assert_eq!(failure.kind, RemoteFailureKind::DaemonMissing);
+                assert_eq!(
+                    failure.install_command.as_deref(),
+                    Some("nexus server install root@build")
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        let unreachable: DaemonError = RemoteError::Ssh {
+            target: "root@build".to_owned(),
+            detail: "connection refused".to_owned(),
+        }
+        .into();
+        match unreachable {
+            DaemonError::RemoteFailure(failure) => {
+                assert_eq!(failure.kind, RemoteFailureKind::Unreachable);
+                assert!(failure.install_command.is_none());
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]

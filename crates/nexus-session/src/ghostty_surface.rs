@@ -386,6 +386,11 @@ impl GhosttySurface {
         self.inner.lock().boundary_clamps_to_submit_floor = value;
     }
 
+    #[must_use]
+    pub(crate) fn boundary_clamps_to_submit_floor(&self) -> bool {
+        self.inner.lock().boundary_clamps_to_submit_floor
+    }
+
     /// Record the next prompt's row at a trusted `OSC 133;A` boundary.
     pub(crate) fn note_prompt_row_at_cursor(&self) {
         let mut state = self.inner.lock();
@@ -682,8 +687,26 @@ fn active_block_frame_locked(
         .max_absolute_line
         .max(state.trimmed_total.saturating_add(state.cursor_screen_y()));
     let start = anchor.min_absolute_line;
-    let (lines, first_absolute, truncated) =
+    let (mut lines, first_absolute, mut truncated) =
         state.snapshot_range(start, end, max_live_lines, false);
+    // A resize freezes the pre-reflow rows into the carry-over. Keep showing them while the block
+    // runs; without this the live block looked truncated to the rows written after the drag.
+    if let Some((carry_lines, carry_truncated)) = state
+        .carryover
+        .as_ref()
+        .filter(|carry| carry.block_id == block_id)
+        .map(|carry| (carry.lines.clone(), carry.truncated_before))
+    {
+        let mut merged = carry_lines;
+        merged.extend(lines);
+        let limit = max_live_lines.max(1);
+        let excess = merged.len().saturating_sub(limit);
+        if excess > 0 {
+            merged.drain(0..excess);
+        }
+        lines = merged;
+        truncated |= carry_truncated || excess > 0;
+    }
     let output_start_line =
         usize::try_from((first_absolute - anchor.absolute_line).max(0)).unwrap_or(usize::MAX);
     state.frame_from_lines(
@@ -885,7 +908,14 @@ impl GhosttySurfaceState {
         let cursor = self.cursor_screen_y();
         let candidate = self.trimmed_total.saturating_add(cursor);
         let existing = self.anchors.get(&block_id).copied();
-        let floor = existing.map_or(candidate, |anchor| anchor.floor_absolute_line);
+        // A confirmed `C` keeps the submit floor that protects a ConPTY prompt. The unconfirmed
+        // call is the reflow path: the old absolute indices are gone (`trimmed_total` resets), so
+        // the new generation starts at the cursor and the pre-resize rows live in the carry-over.
+        let floor = if confirmed {
+            existing.map_or(candidate, |anchor| anchor.floor_absolute_line)
+        } else {
+            candidate
+        };
         // ConPTY can deliver the marker before the echoed rows, so the submit floor keeps the
         // prompt row out. Unix shells emit `C` after the line editor is finished; there a
         // transient prompt redraw may move the cursor above the submit anchor, and the cursor at
@@ -899,15 +929,11 @@ impl GhosttySurfaceState {
             Some(mut anchor) => {
                 anchor.absolute_line = absolute;
                 anchor.max_absolute_line = anchor.max_absolute_line.max(absolute);
-                // A confirmed `C` boundary is the first output row. Everything above it is
-                // prompt chrome: the submit-time floor only protects the prompt when the
-                // marker arrives before the echo (ConPTY), and keeping the earlier minimum
-                // folded the transient prompt into the block on multi-line prompts.
-                anchor.min_absolute_line = if confirmed {
-                    absolute
-                } else {
-                    anchor.min_absolute_line.min(absolute).max(floor)
-                };
+                // The start is always the confirmed boundary or, on reflow, the cursor. Keeping
+                // the earlier minimum across a resize pointed it into reflowed prompt rows and
+                // duplicated the carry-over at completion.
+                anchor.min_absolute_line = absolute;
+                anchor.floor_absolute_line = floor;
                 anchor.confirmed = confirmed;
                 anchor
             }
@@ -939,6 +965,25 @@ impl GhosttySurfaceState {
             .max(self.trimmed_total.saturating_add(self.cursor_screen_y()));
         let (lines, _first, truncated) =
             self.snapshot_range(anchor.min_absolute_line, end, max_live_lines.max(1), false);
+        // A drag resizes several times. After the first reflow the anchor starts at the cursor,
+        // so each capture holds only the rows written since the previous resize; appending keeps
+        // the earlier output instead of dropping it on every step.
+        if let Some(carry) = self
+            .carryover
+            .as_mut()
+            .filter(|carry| carry.block_id == block_id)
+        {
+            let mut merged = std::mem::take(&mut carry.lines);
+            merged.extend(lines);
+            let limit = max_live_lines.max(1);
+            let excess = merged.len().saturating_sub(limit);
+            if excess > 0 {
+                merged.drain(0..excess);
+            }
+            carry.lines = merged;
+            carry.truncated_before |= truncated || excess > 0;
+            return;
+        }
         self.carryover = Some(ReflowCarryover {
             block_id,
             lines,
@@ -1297,6 +1342,61 @@ mod tests {
         let frame = surface.frame_for_completed_block(5_000, None, false);
         let lines = plain_lines(&frame);
         assert_eq!(lines, vec!["one".to_owned(), "two".to_owned()], "{lines:?}");
+    }
+
+    #[test]
+    fn reflow_restarts_the_running_block_at_the_cursor_and_keeps_the_carryover() {
+        let surface = surface();
+        surface.advance(b"PROMPT> ");
+        surface.note_prompt_row_at_cursor();
+        let block = BlockId::new();
+        surface.begin_block(block);
+        // The trusted `C` boundary is the output row: the shell has already echoed the command
+        // and moved to a new line.
+        surface.advance(b"\r\n");
+        surface.confirm_active_block_output_boundary_at_cursor();
+        surface.advance(b"one\r\ntwo\r\n");
+        let before: Vec<String> = plain_lines(&surface.frame_for_active_block(5_000))
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(before, vec!["one".to_owned(), "two".to_owned()]);
+
+        // A narrower grid reflows the prompt and the old rows. The running block must not keep a
+        // stale absolute start (that painted prompt fragments and duplicated the carry-over); the
+        // new generation starts at the cursor and the pre-resize rows live in the carry-over.
+        surface.resize(dimensions(12, 6), 5_000);
+        let after: Vec<String> = plain_lines(&surface.frame_for_active_block(5_000))
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            after,
+            vec!["one".to_owned(), "two".to_owned()],
+            "post-reflow live frame lost the carry-over: {after:?}"
+        );
+
+        surface.advance(b"three\r\n");
+        // A drag resizes several times; the second reflow must append to the carry-over rather
+        // than replace it.
+        surface.resize(dimensions(10, 6), 5_000);
+        surface.advance(b"four\r\n");
+        surface.note_prompt_row_at_cursor();
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        let lines: Vec<String> = plain_lines(&frame)
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "one".to_owned(),
+                "two".to_owned(),
+                "three".to_owned(),
+                "four".to_owned()
+            ],
+            "{lines:?}"
+        );
     }
 
     #[test]

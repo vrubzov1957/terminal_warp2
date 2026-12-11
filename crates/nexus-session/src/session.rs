@@ -1752,7 +1752,7 @@ fn freeze_surface_output(
     prompt_under_cursor: bool,
 ) -> bool {
     let capture = terminal.capture_progress(block_id);
-    let frame = terminal.frame_for_completed_block(
+    let mut frame = terminal.frame_for_completed_block(
         max_live_lines.max(1),
         prompt_cells,
         prompt_under_cursor,
@@ -1764,6 +1764,27 @@ fn freeze_surface_output(
             "could not freeze completed output from the authoritative terminal anchor"
         );
         return false;
+    }
+    // Windows ConPTY can echo the submitted command on its own row below the prompt. The
+    // submit floor keeps that row in the block, so a completed `pwd` showed `pwd` as its first
+    // output line. The block already renders the command in its header; drop exactly one leading
+    // row when it repeats the command. Only the first retained row can be the echo, and only
+    // ConPTY surfaces keep the submit floor.
+    if frame.output_start_line == 0
+        && terminal.boundary_clamps_to_submit_floor()
+        && let Some(record) = engine.block_record(block_id)
+    {
+        let command = record.command.trim();
+        let echoed = frame
+            .lines
+            .first()
+            .map(|line| line.plain_text().trim().to_owned());
+        if !command.is_empty() && echoed.as_deref() == Some(command) {
+            frame.lines = Arc::new(frame.lines[1..].to_vec());
+            frame.output_start_line = frame.output_start_line.saturating_add(1);
+            frame.output_total_lines = frame.output_total_lines.saturating_sub(1);
+            tracing::debug!(%block_id, "dropped the echoed command row from a ConPTY block");
+        }
     }
     let frozen = !frame.lines.is_empty();
     if let Some(store) = nexus_output_store::global().filter(|store| store.is_enabled()) {

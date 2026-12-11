@@ -69,6 +69,7 @@ impl From<DaemonError> for CliError {
                 Self::Unavailable(other.to_string())
             }
             DaemonError::Remote { message, .. } => Self::Command(message),
+            DaemonError::RemoteFailure(failure) => Self::Unavailable(failure.detail),
             DaemonError::Unexpected => {
                 Self::Command("the daemon returned an unexpected response".to_owned())
             }

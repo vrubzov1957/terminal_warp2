@@ -1174,6 +1174,12 @@ impl AlacrittySurface {
         self.inner.lock().boundary_clamps_to_submit_floor = value;
     }
 
+    /// Whether this surface keeps the ConPTY submit floor (Windows local shells).
+    #[must_use]
+    pub fn boundary_clamps_to_submit_floor(&self) -> bool {
+        self.inner.lock().boundary_clamps_to_submit_floor
+    }
+
     /// Confirm the active block's output boundary at the current cursor exactly once.
     /// The terminal-model worker calls this while consuming the trusted private C marker,
     /// before any later bytes from the same PTY batch can move the cursor past short output.
@@ -2537,6 +2543,16 @@ impl TerminalSurfaceHandle {
             SurfaceHandleInner::Ghostty(surface) => {
                 surface.set_boundary_clamps_to_submit_floor(value);
             }
+        }
+    }
+
+    /// Whether this surface keeps the `ConPTY` submit floor.
+    #[must_use]
+    pub fn boundary_clamps_to_submit_floor(&self) -> bool {
+        match &self.inner {
+            SurfaceHandleInner::Alacritty(surface) => surface.boundary_clamps_to_submit_floor(),
+            #[cfg(feature = "vt-ghostty")]
+            SurfaceHandleInner::Ghostty(surface) => surface.boundary_clamps_to_submit_floor(),
         }
     }
 

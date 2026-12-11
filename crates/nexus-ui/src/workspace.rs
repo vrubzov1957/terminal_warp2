@@ -315,6 +315,8 @@ struct Toast {
     detail: String,
     level: NotificationLevel,
     action: Option<ToastAction>,
+    /// A command the user can copy with one click (remote daemon install).
+    command: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -810,10 +812,11 @@ impl TabColor {
         }
     }
 
-    /// Colour accent painted as a thin strip under the pill.
+    /// Outline colour of a tab with a user-assigned colour.
     ///
-    /// The tab background stays neutral in both states; only this strip carries the user's
+    /// The tab background stays neutral in both states; only the 1 px outline carries the user's
     /// colour, matching the Rex-style chrome where the whole tab is never filled with an accent.
+    /// (Iteration 165 replaced the old bottom strip with the outline.)
     fn strip(self) -> Option<gpui::Rgba> {
         match self {
             Self::Standard => None,
@@ -1328,16 +1331,8 @@ impl Render for TabDragPreview {
             .text_size(px(11.0))
             .text_color(Palette::foreground())
             .when_some(self.color.strip(), |this, strip| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(7.0))
-                        .right(px(7.0))
-                        .bottom(px(2.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(strip),
-                )
+                // Preview the tab exactly as it will land: the custom colour is the outline.
+                this.border_color(strip)
             })
             .child(
                 div()
@@ -1857,7 +1852,7 @@ pub struct WorkspaceView {
     /// Remote hosts loaded from the inventory shared with `nexus hosts`.
     remote_hosts: Vec<nexus_client::RemoteHost>,
     remote_add_open: bool,
-    remote_add_label: Entity<InputState>,
+    remote_add_error: Option<String>,
     remote_add_endpoint: Entity<InputState>,
     remote_connecting: Option<String>,
     ssh_filter: Entity<InputState>,
@@ -2933,11 +2928,8 @@ impl WorkspaceView {
             window,
             cx,
         );
-        let session_filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter or create…")
-                .clean_on_escape()
-        });
+        let session_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter or create…"));
         cx.subscribe_in(
             &session_filter,
             window,
@@ -2960,27 +2952,21 @@ impl WorkspaceView {
             },
         )
         .detach();
-        let remote_add_label = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Label (optional)")
-                .clean_on_escape()
-        });
-        let remote_add_endpoint = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("ssh://me@host, user@host, or /sock")
-                .clean_on_escape()
-        });
-        for input in [&remote_add_label, &remote_add_endpoint] {
-            cx.subscribe_in(input, window, |this, _, event, window, cx| {
+        let remote_add_endpoint =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ssh://me@host, user@host, /sock"));
+        cx.subscribe_in(
+            &remote_add_endpoint,
+            window,
+            |this, _, event, window, cx| {
                 if let InputEvent::PressEnter {
                     secondary: false, ..
                 } = event
                 {
                     this.accept_remote_add(window, cx);
                 }
-            })
-            .detach();
-        }
+            },
+        )
+        .detach();
         let archive_capacity = config.session_archive.max_archives;
         let initial_dark = matches!(
             window.appearance(),
@@ -3123,7 +3109,7 @@ impl WorkspaceView {
             next_toast_id: 1,
             remote_hosts: Vec::new(),
             remote_add_open: false,
-            remote_add_label,
+            remote_add_error: None,
             remote_add_endpoint,
             remote_connecting: None,
             ssh_filter,
@@ -6265,19 +6251,33 @@ impl WorkspaceView {
     }
 
     fn open_remote_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Rex keeps the session switcher visible and opens a small endpoint field beside it, so
+        // the switcher row stays the selected surface and the field reads as its input.
+        self.session_context_menu = None;
         self.remote_add_open = true;
-        for input in [&self.remote_add_label, &self.remote_add_endpoint] {
-            input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-        }
-        self.remote_add_endpoint
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.remote_add_error = None;
+        self.remote_add_endpoint.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        // The field's first frame does not exist yet, so focus after it is inserted.
+        let endpoint = self.remote_add_endpoint.clone();
+        window.defer(cx, move |window, cx| {
+            endpoint.update(cx, |input, cx| input.focus(window, cx));
+        });
         cx.notify();
     }
 
-    fn close_remote_add(&mut self, cx: &mut Context<Self>) {
+    fn close_remote_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remote_add_open = false;
+        self.remote_add_error = None;
+        if self.session_switcher.is_some() {
+            let filter = self.session_filter.clone();
+            window.defer(cx, move |window, cx| {
+                filter.update(cx, |input, cx| input.focus(window, cx));
+            });
+        } else {
+            self.focus_active(window, cx);
+        }
         cx.notify();
     }
 
@@ -6308,23 +6308,19 @@ impl WorkspaceView {
         if !self.remote_add_open {
             return;
         }
-        let label = self.remote_add_label.read(cx).value().trim().to_owned();
         let endpoint = self.remote_add_endpoint.read(cx).value().trim().to_owned();
         let endpoint = match Self::normalize_remote_endpoint(&endpoint) {
             Ok(endpoint) => endpoint,
             Err(message) => {
-                self.push_toast("Add remote host", message, NotificationLevel::Error, None);
+                self.remote_add_error = Some(message);
+                cx.notify();
                 return;
             }
         };
-        let label = if label.is_empty() {
-            endpoint
-                .trim_start_matches("ssh://")
-                .trim_start_matches("unix://")
-                .to_owned()
-        } else {
-            label
-        };
+        let label = endpoint
+            .trim_start_matches("ssh://")
+            .trim_start_matches("unix://")
+            .to_owned();
         match self
             .services
             .remote_hosts
@@ -6332,25 +6328,19 @@ impl WorkspaceView {
         {
             Ok(host) => {
                 self.remote_add_open = false;
+                self.remote_add_error = None;
                 self.reload_remote_hosts(cx);
                 tracing::info!(host = %host.label, %endpoint, "added remote host");
                 self.open_remote_session(&host.id, window, cx);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.push_toast(
-                    "Add remote host",
-                    format!("A host labelled {label:?} already exists"),
-                    NotificationLevel::Warning,
-                    None,
-                );
+                self.remote_add_error = Some(format!("A host labelled {label:?} already exists"));
+                cx.notify();
             }
             Err(error) => {
-                self.push_toast(
-                    "Add remote host",
-                    format!("The inventory could not be updated: {error}"),
-                    NotificationLevel::Error,
-                    None,
-                );
+                self.remote_add_error =
+                    Some(format!("The inventory could not be updated: {error}"));
+                cx.notify();
             }
         }
     }
@@ -6358,6 +6348,22 @@ impl WorkspaceView {
     /// Connect to a remote host off the UI thread, then create (or reuse) its session and tab.
     fn open_remote_session(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.remote_connecting.as_deref() == Some(host_id) {
+            return;
+        }
+        // Adding the same host again must pick up the session that is already attached to the
+        // remote daemon, not spawn a second PTY and hide the first one. Rex behaves the same way:
+        // the host row is a session entry, and the remote daemon owns the live shell.
+        if let Some(session_index) = self.sessions.iter().position(|session| {
+            matches!(
+                &session.endpoint,
+                SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id
+            )
+        }) && self
+            .session_tab_indices(self.sessions[session_index].id)
+            .first()
+            .is_some()
+        {
+            self.switch_session(session_index, window, cx);
             return;
         }
         self.session_switcher = None;
@@ -6405,15 +6411,64 @@ impl WorkspaceView {
                     Ok(Ok(client)) => this.finish_remote_session(host, client, window, cx),
                     Ok(Err(error)) => {
                         this.services.invalidate_remote(&host.id);
-                        let detail = error.to_string();
-                        this.push_toast(
-                            format!("Couldn't connect to {}", host.label),
-                            format!("{} · {}", host.endpoint().unwrap_or("-"), detail),
-                            NotificationLevel::Error,
-                            Some(ToastAction::RetryRemote {
-                                host_id: host.id.clone(),
-                            }),
-                        );
+                        match error {
+                            nexus_client::DaemonError::RemoteFailure(failure)
+                                if failure.kind
+                                    == nexus_client::RemoteFailureKind::DaemonMissing =>
+                            {
+                                let command =
+                                    failure.install_command.clone().unwrap_or_else(|| {
+                                        format!("nexus server install {}", failure.endpoint)
+                                    });
+                                // Keep the alert short: the command pill below is the only
+                                // actionable detail a user needs.
+                                this.push_command_toast(
+                                    "Nexus daemon is not installed",
+                                    "The server is reachable, but the daemon is not running. Run the command below.",
+                                    NotificationLevel::Error,
+                                    command,
+                                    Some(ToastAction::RetryRemote {
+                                        host_id: host.id.clone(),
+                                    }),
+                                );
+                            }
+                            nexus_client::DaemonError::RemoteFailure(failure) => {
+                                // This alert is shared by daemon-backed remote sessions and plain
+                                // SSH tabs, so the wording stays host-agnostic.
+                                let (title, detail) = if failure.kind
+                                    == nexus_client::RemoteFailureKind::Unreachable
+                                {
+                                    (
+                                        "Server unavailable".to_owned(),
+                                        "Check the connection to the server and try again.",
+                                    )
+                                } else {
+                                    (
+                                        "Server unavailable".to_owned(),
+                                        "Check the connection and try again.",
+                                    )
+                                };
+                                this.push_toast(
+                                    title,
+                                    detail,
+                                    NotificationLevel::Error,
+                                    Some(ToastAction::RetryRemote {
+                                        host_id: host.id.clone(),
+                                    }),
+                                );
+                            }
+                            error => {
+                                let detail = error.to_string();
+                                this.push_toast(
+                                    format!("Couldn't connect to {}", host.label),
+                                    format!("{} · {}", host.endpoint().unwrap_or("-"), detail),
+                                    NotificationLevel::Error,
+                                    Some(ToastAction::RetryRemote {
+                                        host_id: host.id.clone(),
+                                    }),
+                                );
+                            }
+                        }
                     }
                     Err(_) => {
                         this.push_toast(
@@ -6796,8 +6851,24 @@ impl WorkspaceView {
             detail: detail.into(),
             level,
             action,
+            command: None,
         });
         self.toasts.truncate(4);
+    }
+
+    /// Push an alert that carries a copyable command.
+    fn push_command_toast(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        level: NotificationLevel,
+        command: String,
+        action: Option<ToastAction>,
+    ) {
+        self.push_toast(title, detail, level, action);
+        if let Some(toast) = self.toasts.front_mut() {
+            toast.command = Some(command);
+        }
     }
 
     /// Show or update one alert identified by `key`, so reconnect attempts do not stack.
@@ -6831,6 +6902,7 @@ impl WorkspaceView {
             detail,
             level,
             action,
+            command: None,
         });
         self.toasts.truncate(4);
     }
@@ -12853,7 +12925,61 @@ impl WorkspaceView {
                                     .text_size(px(10.5))
                                     .text_color(Palette::muted())
                                     .child(toast.detail.clone()),
-                            ),
+                            )
+                            .when_some(toast.command.clone(), |this, command| {
+                                let copied = command.clone();
+                                // One compact grey pill: the command text and an embedded copy
+                                // glyph share the same surface, so the toast has a single action
+                                // (Retry) and no second text button competing with it.
+                                this.child(
+                                    div()
+                                        .id((
+                                            "nexus-toast-copy",
+                                            usize::try_from(id).unwrap_or(usize::MAX),
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .mt_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(Palette::background())
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(Palette::surface()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copied.clone(),
+                                                ));
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family("SF Mono, Menlo, Consolas, monospace")
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::foreground())
+                                                .overflow_hidden()
+                                                // Wrap at the spaces so the whole install command
+                                                // stays readable; the pill copies it verbatim.
+                                                .child(command),
+                                        )
+                                        .child(
+                                            gpui::svg()
+                                                .data(include_bytes!(
+                                                    "../assets/icons/duplicate.svg"
+                                                ))
+                                                .w(px(12.0))
+                                                .h(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(Palette::muted()),
+                                        ),
+                                )
+                            }),
                     )
                     .when_some(action, |this, action| {
                         this.child(
@@ -13514,6 +13640,11 @@ impl WorkspaceView {
                                     .border_1()
                                     .border_color(rgba_opacity(Palette::foreground(), 0.10))
                             })
+                            // A user colour is the outline of the whole tab, not a strip inside
+                            // it; it wins over the neutral selected border.
+                            .when_some(tab_color.strip(), |this, strip| {
+                                this.border_1().border_color(strip)
+                            })
                             .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
                             .when(dragging_source, |this| this.opacity(0.0))
                             .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
@@ -13709,19 +13840,6 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
-                            .when_some(tab_color.strip(), |this, strip| {
-                                // Custom colour is a bottom accent, never the pill background.
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(7.0 * zoom))
-                                        .right(px(7.0 * zoom))
-                                        .bottom(px(2.0 * zoom))
-                                        .h(px(2.0 * zoom))
-                                        .rounded_full()
-                                        .bg(strip),
-                                )
-                            })
                             }
                             .into_any_element());
                         }
@@ -13856,32 +13974,6 @@ impl WorkspaceView {
                     .child("⌘")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_command_palette_action(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("open-settings")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(38.0 * zoom))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .hover(|this| this.bg(Palette::surface_raised()))
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::element(|_, _| "Settings")
-                            .build(window, cx)
-                    })
-                    .child(
-                        gpui::svg()
-                            .data(include_bytes!("../assets/icons/sliders.svg"))
-                            .w(px(16.0 * zoom))
-                            .h(px(16.0 * zoom))
-                            .text_color(Palette::muted()),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(window, cx);
                     })),
             )
             // Windows has no native caption to host system buttons: the app draws them itself,
@@ -14039,16 +14131,8 @@ impl WorkspaceView {
                     })
                     .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
                     .when_some(color.strip(), |this, strip| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(1.0 * zoom))
-                                .top(px(5.0 * zoom))
-                                .bottom(px(5.0 * zoom))
-                                .w(px(2.0 * zoom))
-                                .rounded_full()
-                                .bg(strip),
-                        )
+                        // The vertical rail uses the same outline language as the strip.
+                        this.border_1().border_color(strip)
                     })
                     .child(
                         div()
@@ -15457,7 +15541,9 @@ impl WorkspaceView {
                                         div()
                                             .size(px(6.0 * zoom))
                                             .rounded_full()
-                                            .bg(Palette::success()),
+                                            // Same accent as the active tab's activity dot: the
+                                            // running state is one visual language everywhere.
+                                            .bg(Palette::accent()),
                                     )
                                     .child("Running")
                                     .child(
@@ -16367,126 +16453,54 @@ impl WorkspaceView {
         }
 
         let mut remote_rows: Vec<AnyElement> = Vec::new();
-        if self.remote_add_open {
+        for (position, host) in self.remote_hosts.clone().into_iter().enumerate() {
+            let host_id = host.id.clone();
+            let connecting = self.remote_connecting.as_deref() == Some(host.id.as_str());
             remote_rows.push(
                 div()
-                    .id("session-switcher-remote-add")
+                    .id(("remote-host-row", position))
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
-                    .p_2()
+                    .h(px(34.0))
+                    .px_2()
                     .rounded_md()
-                    .bg(Palette::surface())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Input::new(&self.remote_add_label)
-                            .appearance(false)
-                            .text_size(px(11.5)),
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.14)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_remote_session(&host_id, window, cx);
+                        }),
                     )
-                    .child(
-                        Input::new(&self.remote_add_endpoint)
-                            .appearance(false)
-                            .text_size(px(11.5)),
-                    )
-                    .child(div().text_size(px(9.5)).text_color(Palette::faint()).child(
-                        "ssh:// user@host, a local socket path, or https:// \
-                                 (TLS arrives after 157)",
-                    ))
+                    .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("remote-add-cancel")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_color(Palette::muted())
-                                    .hover(|this| this.bg(Palette::background()))
-                                    .child("Cancel")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.close_remote_add(cx);
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("remote-add-submit")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgba_opacity(Palette::accent(), 0.22))
-                                    .text_color(Palette::accent())
-                                    .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.32)))
-                                    .child("Add host")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.accept_remote_add(window, cx);
-                                        }),
-                                    ),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(host.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .text_color(if connecting {
+                                Palette::accent()
+                            } else {
+                                Palette::faint()
+                            })
+                            .child(if connecting {
+                                "Connecting…".to_owned()
+                            } else {
+                                host.endpoint().unwrap_or("no endpoint").to_owned()
+                            }),
                     )
                     .into_any_element(),
             );
-        } else {
-            for (position, host) in self.remote_hosts.clone().into_iter().enumerate() {
-                let host_id = host.id.clone();
-                let connecting = self.remote_connecting.as_deref() == Some(host.id.as_str());
-                remote_rows.push(
-                    div()
-                        .id(("remote-host-row", position))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(34.0))
-                        .px_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.14)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_remote_session(&host_id, window, cx);
-                            }),
-                        )
-                        .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(host.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(9.5))
-                                .text_color(if connecting {
-                                    Palette::accent()
-                                } else {
-                                    Palette::faint()
-                                })
-                                .child(if connecting {
-                                    "Connecting…".to_owned()
-                                } else {
-                                    host.endpoint().unwrap_or("no endpoint").to_owned()
-                                }),
-                        )
-                        .into_any_element(),
-                );
-            }
         }
 
         let remote_section = if remote_rows.is_empty() {
@@ -16631,7 +16645,6 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("session-switcher-remote")
-                    .when(self.remote_add_open, |this| this.opacity(0.45))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -16640,12 +16653,25 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
+                    .when(self.remote_add_open, |this| {
+                        this.bg(Palette::accent()).text_color(Palette::background())
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(tab_kind_icon(TabKindIcon::Ssh, 1, 0.92))
+                            .child(
+                                gpui::svg()
+                                    .data(include_bytes!("../assets/icons/ssh.svg"))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .text_color(if self.remote_add_open {
+                                        Palette::background()
+                                    } else {
+                                        Palette::accent()
+                                    }),
+                            )
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .child("Add Remote Host…"),
@@ -16665,12 +16691,113 @@ impl WorkspaceView {
         self.session_switcher = None;
         self.session_context_menu = None;
         self.session_rename_target = None;
+        self.remote_add_open = false;
+        self.remote_add_error = None;
         self.session_filter
             .update(cx, |input, cx| input.set_value("", window, cx));
         if self.screen == WorkspaceScreen::Terminal {
             self.focus_active(window, cx);
         }
         cx.notify();
+    }
+
+    /// Rex-style `Add Remote Host…` field: the session switcher stays visible, its row is
+    /// highlighted, and a small endpoint input opens to the right of the switcher. Enter adds and
+    /// connects, Esc returns to the switcher.
+    fn render_remote_add_dialog(
+        &mut self,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let (switcher_left, switcher_top) = self.session_switcher.map_or_else(
+            || (px(130.0), px(42.0)),
+            |switcher| {
+                let left = clamp_pixels(
+                    switcher.anchor.x - px(14.0),
+                    px(8.0),
+                    pixels_max(px(8.0), viewport.width - px(238.0) - px(8.0)),
+                );
+                let top = clamp_pixels(
+                    switcher.anchor.y + px(8.0),
+                    px(42.0),
+                    pixels_max(px(42.0), viewport.height - px(420.0) - px(8.0)),
+                );
+                (left, top)
+            },
+        );
+        let panel_width = px(330.0);
+        let left = clamp_pixels(
+            switcher_left + px(238.0) + px(24.0),
+            px(8.0),
+            pixels_max(px(8.0), viewport.width - panel_width - px(8.0)),
+        );
+        let top = clamp_pixels(
+            switcher_top + px(8.0),
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - px(104.0) - px(8.0)),
+        );
+        let error = self.remote_add_error.clone();
+        div()
+            .id("remote-add-popover")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(panel_width)
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgba_opacity(Palette::foreground(), 0.12))
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_2()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(34.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if error.is_some() {
+                        Palette::danger()
+                    } else {
+                        rgba_opacity(Palette::foreground(), 0.16)
+                    })
+                    .bg(Palette::background())
+                    .child(
+                        Input::new(&self.remote_add_endpoint)
+                            .appearance(false)
+                            .text_size(px(12.5))
+                            .prefix(
+                                gpui::svg()
+                                    .data(include_bytes!("../assets/icons/settings-search.svg"))
+                                    .w(px(12.0))
+                                    .h(px(12.0))
+                                    .text_color(Palette::faint()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .px_2()
+                    .text_size(px(10.0))
+                    .text_color(if error.is_some() {
+                        Palette::danger()
+                    } else {
+                        Palette::faint()
+                    })
+                    .child(error.unwrap_or_else(|| {
+                        "Type the address, ssh:// login, or socket path".to_owned()
+                    })),
+            )
+            .into_any_element()
     }
 
     fn session_menu_row(
@@ -16934,8 +17061,11 @@ impl WorkspaceView {
         };
         let workspace = cx.entity();
         let mut command = Command::new(&palette)
-            .placeholder(nexus_i18n::tr("Search commands, tabs and settings…"))
-            .max_h(px(380.0))
+            .placeholder(format!(
+                "⌕  {}",
+                nexus_i18n::tr("Search commands, tabs and settings…")
+            ))
+            .max_h(px(360.0))
             .bg(Palette::surface())
             .text_color(Palette::foreground())
             .border_color(Palette::border());
@@ -16967,6 +17097,22 @@ impl WorkspaceView {
                     }
                     cx.notify();
                 });
+            })
+            // Rex puts a quiet hint strip under the list; without it the palette looked cut
+            // off at the last visible row.
+            .footer(|_, _, _| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(Palette::border())
+                    .px_3()
+                    .py_2()
+                    .text_size(px(10.0))
+                    .text_color(Palette::faint())
+                    .child("↑↓ navigate   ↩ run")
+                    .child("esc close")
             });
         self.palette_opacity
             .set_target(1.0, self.config.appearance.reduced_motion);
@@ -18825,6 +18971,15 @@ impl WorkspaceView {
                     .pb_2()
                     .track_scroll(&scroll)
                     .overflow_x_scrollbar()
+                    // `Scrollable` derives its element id from the caller location, and both
+                    // rails are built by this one function. Without an explicit id the light and
+                    // dark rails share one scroll offset: a short rail clamps the long one and
+                    // the wheel moves both at once.
+                    .id(if dark {
+                        "theme-rail-dark-scroll"
+                    } else {
+                        "theme-rail-light-scroll"
+                    })
                     .children(cards),
             )
             .child(
@@ -22159,6 +22314,11 @@ impl Render for WorkspaceView {
                     }
                     cx.notify();
                 }
+                if this.remote_add_open && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_remote_add(window, cx);
+                    return;
+                }
                 if this.session_switcher.is_some() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.close_session_switcher(window, cx);
@@ -22318,6 +22478,9 @@ impl Render for WorkspaceView {
             })
             .when(self.command_palette_open, |this| {
                 this.child(self.render_command_palette(window, cx))
+            })
+            .when(self.remote_add_open, |this| {
+                this.child(self.render_remote_add_dialog(window, cx))
             })
             .when(self.notifications_open, |this| {
                 this.child(self.render_notifications(cx))
@@ -22821,16 +22984,8 @@ fn closing_tab_slot(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
                 .child(ghost.title.clone()),
         )
         .when_some(ghost.color.strip(), |this, strip| {
-            this.child(
-                div()
-                    .absolute()
-                    .left(px(7.0 * zoom))
-                    .right(px(7.0 * zoom))
-                    .bottom(px(2.0 * zoom))
-                    .h(px(2.0 * zoom))
-                    .rounded_full()
-                    .bg(strip),
-            )
+            // The disappearing pill keeps its custom outline while it fades.
+            this.border_1().border_color(strip)
         })
         .into_any_element()
 }
@@ -22858,6 +23013,9 @@ fn closing_tab_row(ghost: &ClosingTabGhost, zoom: f32) -> AnyElement {
                 .text_color(Palette::muted())
                 .child(ghost.title.clone()),
         )
+        .when_some(ghost.color.strip(), |this, strip| {
+            this.border_1().border_color(strip)
+        })
         .into_any_element()
 }
 
@@ -23332,6 +23490,8 @@ fn appearance_mode_card(
     div()
         .id(id)
         .flex()
+        .flex_1()
+        .min_w_0()
         .flex_col()
         .items_center()
         .gap_2()
@@ -23341,7 +23501,10 @@ fn appearance_mode_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(172.0))
+                // Three cards share the row equally: a fixed width made the group overflow to
+                // the right inside the settings card, so the Dark card touched the edge.
+                .w_full()
+                .max_w(px(172.0))
                 .h(px(98.0))
                 .rounded_lg()
                 .border_2()

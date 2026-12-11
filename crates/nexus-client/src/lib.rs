@@ -7,10 +7,10 @@
 pub mod remote;
 
 pub use remote::{
-    HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteHost,
-    RemoteHostStore, SshEndpoint, capture_command, check_hosts, connect_endpoint, connect_remote,
-    find_remote_helper, host_matches, linux_helper_candidates, looks_like_endpoint,
-    spawn_remote_helper_updater, update_remote_helper,
+    HelperUpdate, HelperUpdatePolicy, HostCheck, ReconnectPolicy, RemoteError, RemoteFailure,
+    RemoteFailureKind, RemoteHost, RemoteHostStore, SshEndpoint, capture_command, check_hosts,
+    connect_endpoint, connect_remote, find_remote_helper, host_matches, linux_helper_candidates,
+    looks_like_endpoint, spawn_remote_helper_updater, update_remote_helper,
 };
 
 use flume::{Receiver, Sender};
@@ -769,6 +769,10 @@ pub enum DaemonError {
     Timeout,
     #[error("daemon rejected the request ({code:?}): {message}")]
     Remote { code: ErrorCode, message: String },
+    /// A remote endpoint failed before/at the handshake, classified so the GUI can tell an
+    /// unreachable host from a reachable host without the Nexus helper.
+    #[error("{}", .0.detail)]
+    RemoteFailure(crate::remote::RemoteFailure),
     #[error("daemon unavailable: {0}")]
     Unavailable(String),
     #[error("daemon response was not the expected kind")]

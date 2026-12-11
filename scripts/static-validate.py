@@ -2348,8 +2348,6 @@ def iteration_158_contracts() -> None:
         'title: Some("Settings".into())',
         "settings-theme-toggle",
         "toggle_light_dark_appearance",
-        'id("open-settings")',
-        '"../assets/icons/sliders.svg"',
         "with_spring(",
         "schedule_save_config",
         "fn is_settings_window(&self, window: &Window)",
@@ -2416,6 +2414,74 @@ def iteration_159_contracts() -> None:
             fail(f"iteration 159: settings binding {chord} is missing")
 
 
+def iteration_165_contracts() -> None:
+    """Iteration 165: Rex-parity chrome, remote host dialog and reflow/capture fixes."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if 'id("open-settings")' in workspace:
+        fail("iteration-165 contract: the top-bar Settings button is back")
+    if '"../assets/icons/sliders.svg"' in workspace:
+        fail("iteration-165 contract: the top-bar sliders glyph is back")
+    for marker in (
+        "// Same accent as the active tab's activity dot",
+        "// A user colour is the outline of the whole tab",
+        "theme-rail-dark-scroll",
+        "theme-rail-light-scroll",
+        "fn render_remote_add_dialog",
+        'id("remote-add-layer")',
+        "remote_add_error",
+        "RemoteFailureKind::DaemonMissing",
+        "fn push_command_toast",
+        '"nexus-toast-copy"',
+        "↑↓ navigate   ↩ run",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-165 contract: workspace marker lost ({marker!r})")
+    open_remote_add = workspace.find("fn open_remote_add(")
+    if open_remote_add == -1:
+        fail("iteration-165 contract: open_remote_add disappeared")
+    add_body = workspace[open_remote_add : open_remote_add + 1600]
+    if "window.defer(cx" not in add_body:
+        fail("iteration-165 contract: the Add Remote Host endpoint is focused too early")
+
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        "clip_to_whole_rows",
+        "content_bounds.size.height = px(whole_rows * row)",
+        "self.open_files(&OpenFiles, window, cx)",
+    ):
+        if marker not in pane:
+            fail(f"iteration-165 contract: pane marker lost ({marker!r})")
+
+    ghostty = (ROOT / "crates/nexus-session/src/ghostty_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "anchor.min_absolute_line = absolute;",
+        "carry.truncated_before |= truncated || excess > 0;",
+    ):
+        if marker not in ghostty:
+            fail(f"iteration-165 contract: ghostty reflow marker lost ({marker!r})")
+
+    session = (ROOT / "crates/nexus-session/src/session.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "dropped the echoed command row from a ConPTY block" not in session:
+        fail("iteration-165 contract: the ConPTY echoed-command drop is lost")
+
+    remote = (ROOT / "crates/nexus-client/src/remote.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "pub enum RemoteFailureKind",
+        "pub struct RemoteFailure",
+        "install_command: Some(format!(\"nexus server install {endpoint}\"))",
+    ):
+        if marker not in remote:
+            fail(f"iteration-165 contract: remote failure marker lost ({marker!r})")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2451,6 +2517,7 @@ def main() -> int:
     iteration_156c_lifecycle_contracts()
     iteration_158_contracts()
     iteration_159_contracts()
+    iteration_165_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()
