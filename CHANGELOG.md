@@ -1,3 +1,19 @@
+# Iteration 158 — Settings in its own window
+
+- **Settings is a real OS window.** `Cmd+,`, the macOS `Settings…` menu item and a sliders button in
+  the main title bar open one non-modal Settings window over the live terminal. `Done`, the back
+  control, `Esc` and `Cmd+W` close only that window; closing the terminal closes Settings. The
+  in-window screen remains behind `NEXUS_SETTINGS_WINDOW=0` for headless paths.
+- **One config, two hosts.** The window reuses the existing settings tree and `WorkspaceView`
+  state through a small `SettingsWindowRoot`, so themes, typography and diagnostics stay in step
+  with the terminal. Saves made in Settings apply against the workspace window.
+- **Day/night control moved to Settings.** The top right of the Settings titlebar toggles explicit
+  Light/Dark (never System; System stays on the Appearance page). The old gear entry in the main
+  bar read as a sun and is now a sliders glyph.
+- **Animated switches without the open-time flicker.** Switches use a seeded element-local spring:
+  already-on rows paint at target on the first frame, and save/apply is debounced 220 ms after the
+  last click so persistence does not compete with the motion.
+
 # Iteration 160 — layered keymap and optional `init.lua` (implemented after 164)
 
 - **Shortcuts are one layered keymap.** `crates/nexus-keymap` resolves the built-in defaults, the

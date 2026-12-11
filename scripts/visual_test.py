@@ -56,8 +56,12 @@ STARTUP_TIMEOUT_S = 45.0
 LOG_TAIL_BYTES = 256 * 1024
 
 
-def window_for_pid(pid: int) -> dict | None:
+def window_for_pid(pid: int, want: str = "main") -> dict | None:
     """Return the largest on-screen Nexus window as a plain dict.
+
+    `want` selects the main workspace or the dedicated Settings window. CGWindowName is only
+    available to processes with Screen Recording permission, so this probe remains best-effort;
+    app render captures (app-*/settings-*) are the actual screenshot source.
 
     Only macOS exposes a non-invasive window probe here. Windows and Linux runs rely on the
     application's own render captures, which the harness already records.
@@ -72,6 +76,7 @@ def window_for_pid(pid: int) -> dict | None:
 import CoreGraphics
 import Foundation
 let pid = Int32(CommandLine.arguments[1])!
+let want = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "main"
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
 var best: [String: Any]? = nil
 var bestArea = 0.0
@@ -80,6 +85,9 @@ for w in list {
     let owner = (w[kCGWindowOwnerName as String] as? String ?? "").lowercased()
     let ownerPid = w[kCGWindowOwnerPID as String] as? Int32 ?? -1
     guard owner.contains("nexus") || ownerPid == pid else { continue }
+    let name = (w[kCGWindowName as String] as? String ?? "").lowercased()
+    if want == "settings" && !name.contains("settings") { continue }
+    if want == "main" && name.contains("settings") { continue }
     let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
     let width = bounds["Width"] as? Double ?? 0
     let height = bounds["Height"] as? Double ?? 0
@@ -108,7 +116,7 @@ if let w = best {
         path = handle.name
     try:
         result = subprocess.run(
-            ["swift", path, str(pid)],
+            ["swift", path, str(pid), want],
             capture_output=True,
             text=True,
             timeout=120,
@@ -124,11 +132,13 @@ if let w = best {
         return None
 
 
-def app_capture_at(directory: Path, started_wall: float, delay: float) -> Path | None:
+def app_capture_at(
+    directory: Path, started_wall: float, delay: float, prefix: str = "app"
+) -> Path | None:
     """Return the newest self-captured frame produced at or before `started_wall + delay`."""
     target = started_wall + delay
     candidates = []
-    for path in directory.glob("app-*.png"):
+    for path in directory.glob(f"{prefix}-*.png"):
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -140,9 +150,9 @@ def app_capture_at(directory: Path, started_wall: float, delay: float) -> Path |
     return max(candidates)[1]
 
 
-def list_app_captures(directory: Path) -> list[dict]:
+def list_app_captures(directory: Path, prefix: str = "app") -> list[dict]:
     captures = []
-    for path in sorted(directory.glob("app-*.png")):
+    for path in sorted(directory.glob(f"{prefix}-*.png")):
         try:
             stat = path.stat()
         except OSError:
@@ -513,6 +523,7 @@ class Session:
     resize_spec: str | None = None
     input_startup_ms: int = 2500
     input_delay_ms: int = 700
+    input_window: str = "main"
     command_startup_ms: int = 2500
     command_delay_ms: int = 1500
     action_startup_ms: int = 2500
@@ -586,6 +597,7 @@ class Session:
             NEXUS_VISUAL_TEST_INPUT="\n".join(self.inputs),
             NEXUS_VISUAL_TEST_INPUT_STARTUP_MS=str(self.input_startup_ms),
             NEXUS_VISUAL_TEST_INPUT_DELAY_MS=str(self.input_delay_ms),
+            NEXUS_VISUAL_TEST_INPUT_WINDOW=self.input_window,
             **({"NEXUS_VISUAL_TEST_RESIZE": self.resize_spec} if self.resize_spec else {}),
             **(
                 {"NEXUS_VISUAL_TEST_QUIT_AFTER_MS": str(self.quit_after_ms)}
@@ -1122,10 +1134,22 @@ def main() -> int:
         help="delay before the first --action is dispatched",
     )
     parser.add_argument(
+        "--input-window",
+        choices=("main", "settings"),
+        default="main",
+        help="deliver --input events to the main workspace or the Settings OS window",
+    )
+    parser.add_argument(
         "--action-delay-ms",
         type=int,
         default=1500,
         help="delay between --action dispatches",
+    )
+    parser.add_argument(
+        "--window",
+        choices=("main", "settings"),
+        default="main",
+        help="which window the self-captures and manifest describe (settings opens via --action)",
     )
     parser.add_argument("--wait", type=float, default=8.0, help="seconds before the first screenshot")
     parser.add_argument(
@@ -1342,6 +1366,7 @@ def main() -> int:
         resize_spec=resize_spec,
         input_startup_ms=max(0, args.input_startup_ms),
         input_delay_ms=max(50, args.input_delay_ms),
+        input_window=args.input_window,
         command_startup_ms=max(0, args.command_startup_ms),
         command_delay_ms=max(50, args.command_delay_ms),
         action_startup_ms=max(0, args.action_startup_ms),
@@ -1386,7 +1411,7 @@ def main() -> int:
     if sys.platform == "darwin":
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            window = window_for_pid(session.pid)
+            window = window_for_pid(session.pid, args.window)
             if window:
                 break
             time.sleep(0.5)
@@ -1398,7 +1423,10 @@ def main() -> int:
         target = max(0.0, started + delay - time.monotonic())
         if target:
             time.sleep(target)
-        source = app_capture_at(capture_dir, started_wall, time.monotonic() - started)
+        capture_prefix = "settings" if args.window == "settings" else "app"
+        source = app_capture_at(
+            capture_dir, started_wall, time.monotonic() - started, capture_prefix
+        )
         if source is None:
             print(f"[visual-test] no self-capture yet for {name}", file=sys.stderr)
             screenshots.append({"name": name, "ok": False, "at": round(time.monotonic() - started, 2)})
@@ -1434,6 +1462,7 @@ def main() -> int:
         "final_rss_bytes": (session.rss_samples[-1] if session.rss_samples else None),
     }
     captures = list_app_captures(capture_dir)
+    settings_captures = list_app_captures(capture_dir, "settings")
     restored: dict | None = None
     if args.relaunch:
         before = read_topology(out / "topology-run1.json")
@@ -1475,7 +1504,7 @@ def main() -> int:
             if sys.platform == "darwin":
                 deadline = time.monotonic() + 20.0
                 while time.monotonic() < deadline:
-                    restored_window = window_for_pid(restored_session.pid)
+                    restored_window = window_for_pid(restored_session.pid, "main")
                     if restored_window:
                         break
                     time.sleep(0.5)
@@ -1562,6 +1591,7 @@ def main() -> int:
             }
             for index, action in enumerate(args.action)
         ],
+        "input_window": args.input_window,
         "inputs": [
             {
                 "input": item,
@@ -1580,6 +1610,7 @@ def main() -> int:
         "external_created_pane_keys": external_facts["created"],
         "layout_checks": {"run1": run1_checks, "run2": run2_checks, "ok": layout_ok},
         "app_captures": captures,
+        "settings_captures": settings_captures,
         "screenshots": screenshots,
         "memory": memory,
         "exit_status": exit_status,
@@ -1596,6 +1627,8 @@ def main() -> int:
     print(f"[visual-test] manifest: {manifest_path}")
     if captures:
         print(f"[visual-test] app captures: {len(captures)} frame(s) in {capture_dir}")
+    if settings_captures:
+        print(f"[visual-test] settings captures: {len(settings_captures)} frame(s) in {capture_dir}")
     if any(s["ok"] for s in screenshots):
         print("[visual-test] screenshots: " + ", ".join(s["path"] for s in screenshots if s["ok"]))
     if restored and restored["screenshot"]["ok"]:
@@ -1606,7 +1639,12 @@ def main() -> int:
             "[visual-test] FAIL: --daemon requested but the app stayed in-process",
             file=sys.stderr,
         )
-    if (sys.platform == "darwin" and window is None) or not captures:
+    selected_captures = settings_captures if args.window == "settings" else captures
+    if (
+        sys.platform == "darwin" and window is None and args.window != "settings"
+    ) or not selected_captures:
+        # In settings mode the window probe is best-effort (CGWindowName may be redacted), so a
+        # missing self-captured settings frame is the only hard evidence requirement.
         status = 3
     elif args.daemon and session.daemon_pid is None:
         status = 6

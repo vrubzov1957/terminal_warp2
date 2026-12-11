@@ -28,12 +28,15 @@ use crate::{
     theme::{Palette, TextScale},
 };
 use gpui::{
-    AnyElement, BoxShadow, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window,
-    WindowControlArea, canvas, div, font, hsla, point, prelude::*, px,
+    AnimationExt as _, AnyElement, AnyWindowHandle, App, BoxShadow, ClipboardItem, Context,
+    DragMoveEvent, Entity, ExternalPaths, FocusHandle, Interpolate as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
+    SpringAnimation, SpringConfig, Task, TextRun, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, hsla, point, prelude::*, px,
+    size,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
+use gpui_component::Root;
 use gpui_component::Sizable as _;
 use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -1720,6 +1723,17 @@ pub struct WorkspaceView {
     tab_group_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
+    /// The single Settings window, if one is open. `None` means the fallback screen or a closed
+    /// window; a stale handle is dropped on the next open.
+    settings_window: Option<AnyWindowHandle>,
+    /// A deferred open is scheduled but the OS window does not exist yet. Guards rapid `Cmd+,`
+    /// presses, which would otherwise queue two windows in the same effect cycle.
+    settings_window_opening: bool,
+    /// Coalesced save/apply for switches and steppers. The owning task is dropped by the next
+    /// change, so a burst of clicks persists once, after the UI motion has had the frame budget.
+    pending_config_save: Option<Task<()>>,
+    /// Focus target for the Settings window root so keyboard actions work before the first click.
+    settings_window_focus: FocusHandle,
     appearance_subscription: Option<gpui::Subscription>,
     command_palette_open: bool,
     command_palette: Option<Entity<CommandState>>,
@@ -2609,6 +2623,7 @@ impl WorkspaceView {
             config.effective_ui_font_size(),
         )
         .rem()));
+        cx.set_reduce_motion(config.appearance.reduced_motion);
         nexus_i18n::set_language(config.language);
         let installed_font_names =
             normalized_font_family_names(window.text_system().all_font_names());
@@ -3009,6 +3024,10 @@ impl WorkspaceView {
             tab_group_bounds: Rc::new(Cell::new(None)),
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
+            settings_window: None,
+            settings_window_opening: false,
+            pending_config_save: None,
+            settings_window_focus: cx.focus_handle(),
             appearance_subscription: None,
             command_palette_open: false,
             command_palette: None,
@@ -7121,6 +7140,7 @@ impl WorkspaceView {
         }
         if nexus_domain::theme::set_active_theme_key(&key) {
             crate::theme::apply_component_theme(cx);
+            cx.refresh_windows();
             cx.notify();
         }
     }
@@ -7170,6 +7190,26 @@ impl WorkspaceView {
         crate::theme::apply_component_theme(cx);
         self.save_config(window, cx);
         cx.notify();
+    }
+
+    /// Whether the currently painted palette is a dark theme. This follows the active theme rather
+    /// than the saved mode: with `System`, the Settings toggle must flip the visible day/night
+    /// state into an explicit choice, never re-select `System`.
+    fn current_theme_is_dark() -> bool {
+        nexus_domain::theme::theme_by_key(nexus_domain::theme::active_theme_key())
+            .is_some_and(|theme| theme.appearance == nexus_domain::theme::ThemeAppearance::Dark)
+    }
+
+    /// Settings titlebar day/night control. It always writes an explicit Light/Dark mode so that
+    /// pressing it from System does not silently keep following the OS; System stays available
+    /// only as a card on the Appearance page.
+    fn toggle_light_dark_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if Self::current_theme_is_dark() {
+            nexus_domain::config::AppearanceMode::Light
+        } else {
+            nexus_domain::config::AppearanceMode::Dark
+        };
+        self.set_appearance_mode(next, window, cx);
     }
 
     fn toggle_vertical_tabs_action(
@@ -8425,7 +8465,7 @@ impl WorkspaceView {
     }
 
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen == WorkspaceScreen::Settings {
+        if Self::is_settings_window(window) || self.screen == WorkspaceScreen::Settings {
             self.close_settings(window, cx);
         } else if self.screen == WorkspaceScreen::Hosts {
             self.show_terminal(window, cx);
@@ -8447,6 +8487,7 @@ impl WorkspaceView {
     pub fn should_close_window(&mut self, cx: &mut Context<Self>) -> bool {
         if self.allow_window_close_once {
             self.allow_window_close_once = false;
+            self.close_settings_window(cx);
             return true;
         }
         let Some(index) = self
@@ -8454,6 +8495,7 @@ impl WorkspaceView {
             .iter()
             .position(|tab| tab.requires_close_confirmation(cx))
         else {
+            self.close_settings_window(cx);
             return true;
         };
         self.window_close_pending = true;
@@ -8959,8 +9001,13 @@ impl WorkspaceView {
         self.tasks.push(task);
     }
 
-    fn open_settings_action(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(cx);
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
     }
 
     /// Apply a language choice immediately and persist it.
@@ -8986,12 +9033,12 @@ impl WorkspaceView {
     fn open_keyboard_shortcuts(
         &mut self,
         _: &OpenKeyboardShortcuts,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.settings_section = SettingsSection::KeyboardShortcuts;
         self.settings_notice = None;
-        self.open_settings(cx);
+        self.open_settings(window, cx);
     }
 
     fn show_terminal_action(
@@ -9992,22 +10039,91 @@ impl WorkspaceView {
         }
     }
 
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.screen = WorkspaceScreen::Settings;
+    /// Open Settings in its own window, or bring the existing one forward.
+    ///
+    /// The in-window screen remains the fallback for `NEXUS_SETTINGS_WINDOW=0` and for tests that
+    /// never create a second OS window. The window is opened on a deferred effect: a view cannot
+    /// be re-borrowed to build another root while the action handler is still updating it.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_palette_open = false;
-        self.sync_tab_activity(cx);
-        cx.notify();
+        if !settings_window_enabled() {
+            self.screen = WorkspaceScreen::Settings;
+            self.sync_tab_activity(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(handle) = self.settings_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                cx.notify();
+                return;
+            }
+            self.settings_window = None;
+        }
+        if self.settings_window_opening {
+            return;
+        }
+        self.settings_window_opening = true;
+        let view = cx.entity();
+        let _ = window;
+        cx.defer(move |cx| {
+            let result = open_settings_window(cx, &view);
+            view.update(cx, |workspace, cx| {
+                workspace.settings_window_opening = false;
+                if result.is_err() {
+                    // Leave the fallback screen reachable when the platform refuses a second
+                    // window; the user still gets Settings instead of a silent failure.
+                    workspace.screen = WorkspaceScreen::Settings;
+                    workspace.sync_tab_activity(cx);
+                }
+                cx.notify();
+            });
+            match result {
+                Ok(handle) => tracing::info!(
+                    window_id = ?handle.window_id(),
+                    "opened the Settings window"
+                ),
+                Err(error) => tracing::warn!(%error, "could not open the Settings window"),
+            }
+        });
     }
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_settings_window(window) {
+            self.close_settings(window, cx);
+            return;
+        }
         self.screen = WorkspaceScreen::Terminal;
         self.command_palette_open = false;
         self.focus_active(window, cx);
         cx.notify();
     }
 
+    /// True when `window` is the dedicated Settings OS window rather than the workspace window.
+    fn is_settings_window(window: &Window) -> bool {
+        window.window_title() == "Settings"
+    }
+
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_settings_window(window) {
+            self.settings_window = None;
+            self.settings_window_opening = false;
+            tracing::info!("closed the Settings window");
+            window.remove_window();
+            cx.notify();
+            return;
+        }
         self.show_terminal(window, cx);
+    }
+
+    /// Close the Settings window together with the main window. The Settings window never owns a
+    /// session, so it must not keep the app looking alive after the terminal window went away.
+    fn close_settings_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
     }
 
     fn install_shell_integration(&mut self, cx: &mut Context<Self>) {
@@ -10269,7 +10385,7 @@ impl WorkspaceView {
     /// record even if writing the configuration file fails.
     fn apply_logging_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         nexus_logging::apply(&self.config.logging);
-        self.save_config(window, cx);
+        self.schedule_save_config(window, cx);
         let status = nexus_logging::status();
         self.settings_notice = Some(format!(
             "Logging updated — level {}, destination {}.",
@@ -10446,20 +10562,49 @@ impl WorkspaceView {
         self.settings_notice = Some(match self.config.clone().validated() {
             Ok(value) => match value.save() {
                 Ok(path) => {
-                    window.set_rem_size(px(TextScale::from_ui_font_size(
-                        value.effective_ui_font_size(),
-                    )
-                    .rem()));
+                    let rem =
+                        px(TextScale::from_ui_font_size(value.effective_ui_font_size()).rem());
                     self.config.clone_from(&value);
                     let panes = self
                         .tabs
                         .iter()
                         .map(|tab| tab.active_pane().clone())
                         .collect::<Vec<_>>();
-                    for pane in panes {
-                        pane.update(cx, |pane, cx| {
-                            pane.apply_config(value.clone(), window, cx);
+                    // Settings may be saved from the Settings OS window. Apply fonts and pane
+                    // config against the window that owns the terminal: composer auto-grow and
+                    // font fallback read that window's viewport, not the settings window's.
+                    // Apply against the workspace window, not the Settings window: the settings
+                    // window is the only one titled "Settings" and has a different viewport for
+                    // composer auto-grow and font fallback.
+                    let main_window = cx.windows().into_iter().find(|handle| {
+                        handle
+                            .update(cx, |_, window, _| window.window_title() != "Settings")
+                            .unwrap_or(false)
+                    });
+                    if let Some(handle) = main_window {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.set_rem_size(rem);
+                            for pane in &panes {
+                                pane.update(cx, |pane, cx| {
+                                    pane.apply_config(value.clone(), window, cx);
+                                });
+                            }
                         });
+                    } else {
+                        window.set_rem_size(rem);
+                        for pane in &panes {
+                            pane.update(cx, |pane, cx| {
+                                pane.apply_config(value.clone(), window, cx);
+                            });
+                        }
+                    }
+                    // UI font size is a window property; every open window must pick up the new rem
+                    // size or the Settings window would use the previous scale until relaunch.
+                    for handle in cx.windows() {
+                        if Some(handle.window_id()) != main_window.map(|handle| handle.window_id())
+                        {
+                            let _ = handle.update(cx, |_, window, _| window.set_rem_size(rem));
+                        }
                     }
                     format!(
                         "Saved settings to {} and applied prompt/UI settings to open tabs.",
@@ -10470,7 +10615,31 @@ impl WorkspaceView {
             },
             Err(error) => format!("Settings were rejected: {error}"),
         });
+        cx.set_reduce_motion(self.config.appearance.reduced_motion);
+        // A settings change may alter the global palette or a window-level rem size. Notify the
+        // workspace entity for the Settings window, and refresh every other window (the terminal)
+        // explicitly: `Palette` reads the global theme at paint time, so the terminal must repaint
+        // even when this save came from the Settings window.
+        cx.refresh_windows();
         cx.notify();
+    }
+
+    /// Persist and apply after the control's visible motion, not during it.
+    ///
+    /// A switch click flips `self.config` immediately (the row renders its target state at once),
+    /// but validating, writing and re-applying the whole config to panes on the same frame competes
+    /// with the thumb spring and is what made toggles feel stepped. This coalesces any burst of
+    /// edits into one save ~220 ms after the last click; dropping the old task cancels its timer.
+    fn schedule_save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_config_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(220))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.pending_config_save = None;
+                this.save_config(window, cx);
+            });
+        }));
     }
 
     /// Render the opt-in right-hand side panel overlay, or an empty element when the feature is
@@ -10741,10 +10910,10 @@ impl WorkspaceView {
                             )
                             .child(assistant_settings_button(
                                 configured,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.settings_section = SettingsSection::Ai;
                                     this.side_panel_open = false;
-                                    this.open_settings(cx);
+                                    this.open_settings(window, cx);
                                     this.scroll_active_tab_into_view();
                                 }),
                             )),
@@ -13005,7 +13174,7 @@ impl WorkspaceView {
         let session_pill_width = px(self.session_pill_width(zoom));
         let fixed_width = traffic_inset
             + f32::from(session_pill_width)
-            + (38.0 + 38.0 + 34.0 + 34.0) * zoom
+            + (38.0 + 38.0 + 38.0 + 34.0 + 34.0) * zoom
             + mascot_width
             + windows_caption_buttons_width(zoom);
         let available_width = pixels_max(window.viewport_size().width - px(fixed_width), px(0.0));
@@ -13684,6 +13853,32 @@ impl WorkspaceView {
                     .child("⌘")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_command_palette_action(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("open-settings")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(38.0 * zoom))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface_raised()))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::element(|_, _| "Settings")
+                            .build(window, cx)
+                    })
+                    .child(
+                        gpui::svg()
+                            .data(include_bytes!("../assets/icons/sliders.svg"))
+                            .w(px(16.0 * zoom))
+                            .h(px(16.0 * zoom))
+                            .text_color(Palette::muted()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
                     })),
             )
             // Windows has no native caption to host system buttons: the app draws them itself,
@@ -17918,6 +18113,60 @@ impl WorkspaceView {
             )
     }
 
+    /// Render the Settings OS window: the same settings tree as the fallback screen, hosted in its
+    /// own window root. The window keeps the native traffic lights but owns its drag region and
+    /// closes on Done, the back control, Escape or Cmd-W without touching the terminal window.
+    pub fn render_settings_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let zoom = self.config.appearance.zoom;
+        div()
+            .id("settings-window-root")
+            .relative()
+            .key_context("NexusWorkspace")
+            .track_focus(&self.settings_window_focus)
+            .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::open_keyboard_shortcuts))
+            .on_action(cx.listener(Self::show_terminal_action))
+            .on_action(cx.listener(Self::toggle_full_screen))
+            .on_action(cx.listener(Self::increase_text_size))
+            .on_action(cx.listener(Self::decrease_text_size))
+            .on_action(cx.listener(Self::reset_text_size))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.shortcut_recording.is_none() {
+                    cx.stop_propagation();
+                    this.close_settings(window, cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(Palette::background())
+            .font_family(self.config.appearance.resolved_ui_font_family().to_owned())
+            .text_size(px(TextScale::from_ui_font_size(
+                self.config.effective_ui_font_size(),
+            )
+            .body()))
+            .text_color(Palette::foreground())
+            .child(self.render_settings_titlebar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(10.0 * zoom))
+                    .child(self.render_settings(cx)),
+            )
+            .when(self.terminal_font_picker_open, |this| {
+                this.child(self.render_terminal_font_picker(cx))
+            })
+            .into_any_element()
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.settings_section;
         let search = self.settings_search.read(cx).value().trim().to_lowercase();
@@ -18105,6 +18354,38 @@ impl WorkspaceView {
                     .child("Settings"),
             )
             .child(div().flex_1())
+            .child({
+                let dark = Self::current_theme_is_dark();
+                div()
+                    .id("settings-theme-toggle")
+                    .mr_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.0 * zoom))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(13.0 * zoom))
+                    .text_color(Palette::muted())
+                    .hover(|this| {
+                        this.bg(Palette::surface_raised())
+                            .text_color(Palette::foreground())
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::element(move |_, _| {
+                            if dark {
+                                "Switch to light theme"
+                            } else {
+                                "Switch to dark theme"
+                            }
+                        })
+                        .build(window, cx)
+                    })
+                    .child(if dark { "☀" } else { "☾" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_light_dark_appearance(window, cx);
+                    }))
+            })
             .child(
                 div()
                     .id("settings-titlebar-done")
@@ -18221,7 +18502,7 @@ impl WorkspaceView {
                                     this.config.terminal.font_size =
                                         (this.config.terminal.font_size - 1.0).clamp(8.0, 24.0);
                                     this.config.appearance.typography_customized = true;
-                                    this.save_config(window, cx);
+                                    this.schedule_save_config(window, cx);
                                 }),
                             ))
                             .child(
@@ -18238,7 +18519,7 @@ impl WorkspaceView {
                                     this.config.terminal.font_size =
                                         (this.config.terminal.font_size + 1.0).clamp(8.0, 24.0);
                                     this.config.appearance.typography_customized = true;
-                                    this.save_config(window, cx);
+                                    this.schedule_save_config(window, cx);
                                 }),
                             ))
                             .into_any_element(),
@@ -18272,7 +18553,7 @@ impl WorkspaceView {
                                         window,
                                         cx,
                                     );
-                                    this.save_config(window, cx);
+                                    this.schedule_save_config(window, cx);
                                 }),
                             ))
                             .child(
@@ -18313,7 +18594,7 @@ impl WorkspaceView {
                                         window,
                                         cx,
                                     );
-                                    this.save_config(window, cx);
+                                    this.schedule_save_config(window, cx);
                                 }),
                             ))
                             .child(
@@ -18335,7 +18616,7 @@ impl WorkspaceView {
                                             window,
                                             cx,
                                         );
-                                        this.save_config(window, cx);
+                                        this.schedule_save_config(window, cx);
                                     })),
                             )
                             .into_any_element(),
@@ -19219,7 +19500,7 @@ impl WorkspaceView {
                         cx.listener(|this, _, window, cx| {
                             this.config.mascot.enabled = !this.config.mascot.enabled;
                             this.ensure_mascot_clock(window, cx);
-                            this.save_config(window, cx);
+                            this.schedule_save_config(window, cx);
                         }),
                     ))
                     .child(toggle_row(
@@ -19230,7 +19511,7 @@ impl WorkspaceView {
                         cx.listener(|this, _, window, cx| {
                             this.config.mascot.animation = !this.config.mascot.animation;
                             this.ensure_mascot_clock(window, cx);
-                            this.save_config(window, cx);
+                            this.schedule_save_config(window, cx);
                         }),
                     ))
                 })
@@ -19243,7 +19524,7 @@ impl WorkspaceView {
                         this.config.appearance.reduced_motion =
                             !this.config.appearance.reduced_motion;
                         this.ensure_mascot_clock(window, cx);
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .when(nexus_i18n::available().len() > 1, |this| {
@@ -19285,12 +19566,12 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.running_command_presentation =
                             RunningCommandPresentation::PersistentComposer;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.running_command_presentation =
                             RunningCommandPresentation::WarpLike;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19300,7 +19581,7 @@ impl WorkspaceView {
                     "general-omnibox-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.omnibox.enabled = !this.config.omnibox.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19310,7 +19591,7 @@ impl WorkspaceView {
                     "general-workspace-search-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.workspace_search.enabled = !this.config.workspace_search.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .when(cfg!(feature = "skills"), |this| {
@@ -19325,7 +19606,7 @@ impl WorkspaceView {
                                 "Skills setting saved; new and reopened terminal tabs use the updated runtime state."
                                     .to_owned(),
                             );
-                            this.save_config(window, cx);
+                            this.schedule_save_config(window, cx);
                         }),
                     ))
                     .child(toggle_row(
@@ -19340,7 +19621,7 @@ impl WorkspaceView {
                                 "Mini-app completion block preference saved and applied to open terminal tabs."
                                     .to_owned(),
                             );
-                            this.save_config(window, cx);
+                            this.schedule_save_config(window, cx);
                         }),
                     ))
                 })
@@ -19351,7 +19632,7 @@ impl WorkspaceView {
                     "general-session-archive-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.session_archive.enabled = !this.config.session_archive.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19362,7 +19643,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.enabled = !this.config.mcp.server.enabled;
                         this.settings_notice = Some("MCP server setting saved; restart Nexus to apply it.".to_owned());
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19376,7 +19657,7 @@ impl WorkspaceView {
                         this.settings_notice = Some(
                             "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19390,7 +19671,7 @@ impl WorkspaceView {
                         this.settings_notice = Some(
                             "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19404,7 +19685,7 @@ impl WorkspaceView {
                         this.settings_notice = Some(
                             "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19418,7 +19699,7 @@ impl WorkspaceView {
                         this.settings_notice = Some(
                             "MCP path disclosure grant saved; restart Nexus to apply it.".to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19433,7 +19714,7 @@ impl WorkspaceView {
                             "MCP host-label disclosure grant saved; restart Nexus to apply it."
                                 .to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_value_row(
@@ -19460,7 +19741,7 @@ impl WorkspaceView {
                             } else {
                                 nexus_domain::config::ScrollMode::Smooth
                             };
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19484,7 +19765,7 @@ impl WorkspaceView {
                                 VtEngineKind::Ghostty
                             };
                         this.config.terminal.vt_engine_explicit = true;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_value_row(
@@ -19503,22 +19784,22 @@ impl WorkspaceView {
                     "terminal-cursor-blink-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_blink = !this.config.terminal.cursor_blink;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(cursor_style_row(
                     self.config.terminal.cursor_style,
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Beam;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Block;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Underline;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19529,7 +19810,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.blocks.show_syntax_selector =
                             !this.config.blocks.show_syntax_selector;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19544,7 +19825,7 @@ impl WorkspaceView {
                             "SSH welcome setting saved; new connections use the updated behavior."
                                 .to_owned(),
                         );
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 )),
             SettingsSection::ShellIntegration => {
@@ -19558,7 +19839,7 @@ impl WorkspaceView {
                         cx.listener(|this, _, window, cx| {
                             this.config.shell.integration_enabled =
                                 !this.config.shell.integration_enabled;
-                            this.save_config(window, cx);
+                            this.schedule_save_config(window, cx);
                         }),
                     ))
                     .child(
@@ -19634,7 +19915,7 @@ impl WorkspaceView {
                             UI_FONT_CHOICES,
                         );
                         this.config.appearance.typography_customized = true;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_stepper_row(
@@ -19646,13 +19927,13 @@ impl WorkspaceView {
                         this.config.appearance.ui_font_size =
                             (this.config.appearance.ui_font_size - 1.0).clamp(8.0, 24.0);
                         this.config.appearance.typography_customized = true;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.appearance.ui_font_size =
                             (this.config.appearance.ui_font_size + 1.0).clamp(8.0, 24.0);
                         this.config.appearance.typography_customized = true;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_stepper_row(
@@ -19681,7 +19962,7 @@ impl WorkspaceView {
                             false,
                             cx.listener(|this, _, window, cx| {
                                 this.config.appearance.zoom = 1.0;
-                                this.save_config(window, cx);
+                                this.schedule_save_config(window, cx);
                             }),
                         )),
                 )
@@ -19693,7 +19974,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.appearance.vertical_tabs =
                             !this.config.appearance.vertical_tabs;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_value_row(
@@ -19711,7 +19992,7 @@ impl WorkspaceView {
                     "ergonomics-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.ergonomics.enabled = !this.config.ergonomics.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19722,7 +20003,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.ergonomics.autosuggestions.enabled =
                             !this.config.ergonomics.autosuggestions.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19733,7 +20014,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.ergonomics.autosuggestions.contextual_next_command =
                             !this.config.ergonomics.autosuggestions.contextual_next_command;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19743,7 +20024,7 @@ impl WorkspaceView {
                     "git-context-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.ergonomics.git.enabled = !this.config.ergonomics.git.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 )),
             SettingsSection::ReviewSearch => header
@@ -19754,7 +20035,7 @@ impl WorkspaceView {
                     "git-review-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.git_review.enabled = !this.config.git_review.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19764,7 +20045,7 @@ impl WorkspaceView {
                     "git-word-diff-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.git_review.word_diff = !this.config.git_review.word_diff;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19775,7 +20056,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.workspace_search.show_preview =
                             !this.config.workspace_search.show_preview;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 )),
             SettingsSection::Ai => header
@@ -19786,7 +20067,7 @@ impl WorkspaceView {
                     "ai-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.ai.enabled = !this.config.ai.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19797,7 +20078,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         this.config.ergonomics.autosuggestions.intent_tip.enabled =
                             !this.config.ergonomics.autosuggestions.intent_tip.enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19808,7 +20089,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         let setting = &mut this.config.ergonomics.autosuggestions.intent_tip;
                         setting.show_shortcut_hint = !setting.show_shortcut_hint;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
@@ -19819,7 +20100,7 @@ impl WorkspaceView {
                     cx.listener(|this, _, window, cx| {
                         let setting = &mut this.config.ergonomics.autosuggestions.intent_tip;
                         setting.online_fallback_enabled = !setting.online_fallback_enabled;
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(
@@ -20113,7 +20394,7 @@ impl WorkspaceView {
                             .services
                             .history
                             .set_paused(!this.config.ergonomics.history.enabled);
-                        this.save_config(window, cx);
+                        this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_value_row(
@@ -22069,6 +22350,107 @@ impl Render for WorkspaceView {
     }
 }
 
+/// Root view of the dedicated Settings window.
+///
+/// The settings tree and all of its UI-local state already live on `WorkspaceView`, and both the
+/// fallback screen and this window must render exactly that tree. Rather than duplicating ~4k
+/// lines of render code (and creating a second source of config truth), the Settings window is a
+/// second host for the same entity: `Root` owns a tiny wrapper whose render delegates to
+/// `WorkspaceView::render_settings_window`. Entity notifications therefore repaint both windows,
+/// which is what keeps live theme and typography changes in sync.
+struct SettingsWindowRoot {
+    workspace: Entity<WorkspaceView>,
+}
+
+impl Render for SettingsWindowRoot {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.render_settings_window(window, cx)
+        })
+    }
+}
+
+/// Open the one Settings window and focus it.
+///
+/// Must run outside an update of `WorkspaceView` (the caller defers it): opening a window draws
+/// its first frame synchronously, and that frame re-borrows the workspace view.
+fn open_settings_window(
+    cx: &mut App,
+    view: &Entity<WorkspaceView>,
+) -> anyhow::Result<AnyWindowHandle> {
+    let bounds = WindowBounds::centered(size(px(980.0), px(720.0)), cx);
+    let handle = cx.open_window(
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("Settings".into()),
+                appears_transparent: true,
+                // AppKit owns the placement; the settings titlebar reserves the same inset as the
+                // workspace titlebar, so the traffic lights never cover the back control.
+                traffic_light_position: None,
+            }),
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(px(760.0), px(520.0))),
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            app_id: Some("dev.nexus.NexusTerminal".to_owned()),
+            ..Default::default()
+        },
+        {
+            let view = view.clone();
+            move |window, cx| {
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    // The red traffic light, Cmd-W and `remove_window` all end here. Clear the
+                    // handle so the next `Cmd+,` opens a fresh window instead of focusing a dead
+                    // one.
+                    let _ = weak.update(cx, |workspace, cx| {
+                        workspace.settings_window = None;
+                        workspace.settings_window_opening = false;
+                        cx.notify();
+                    });
+                    tracing::info!("closed the Settings window");
+                    true
+                });
+                let root_view = cx.new(|_| SettingsWindowRoot {
+                    workspace: view.clone(),
+                });
+                cx.new(|cx| Root::new(root_view, window, cx))
+            }
+        },
+    )?;
+    let handle: AnyWindowHandle = handle.into();
+    view.update(cx, |workspace, cx| {
+        workspace.settings_window = Some(handle);
+        cx.notify();
+    });
+    // Focus the settings root, not the terminal pane the main window still holds: without this the
+    // first Cmd-W or Escape in the new window has no focused node to dispatch through.
+    let focus = view.read(cx).settings_window_focus.clone();
+    let _ = handle.update(cx, |_, window, cx| {
+        window.focus(&focus, cx);
+        window.activate_window();
+    });
+    cx.activate(true);
+    Ok(handle)
+}
+
+/// Whether Settings should open as a real OS window. The in-window screen stays available for
+/// environments that cannot create a second window (and for deterministic one-window tests).
+fn settings_window_enabled() -> bool {
+    settings_window_enabled_from(std::env::var("NEXUS_SETTINGS_WINDOW").ok().as_deref())
+}
+
+fn settings_window_enabled_from(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "screen"
+        ),
+        None => true,
+    }
+}
+
 fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
     if value < minimum {
         minimum
@@ -23581,7 +23963,10 @@ fn toggle_row(
     id: impl Into<gpui::ElementId>,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let id: gpui::ElementId = id.into();
+    // `with_spring` owns its thumb spring in window keyed state. That state is created
+    // already resting on the current `checked` value, so opening Settings never plays an
+    // off-to-on animation for toggles that were already enabled. Only a real click retargets the
+    // spring; reduced motion is honoured through the app-level flag.
     div()
         .flex()
         .items_center()
@@ -23617,34 +24002,53 @@ fn toggle_row(
                         .child(description),
                 ),
         )
-        .child(
-            div()
-                .id(id.clone())
-                .relative()
-                .flex_shrink_0()
-                .w(px(42.0))
-                .h(px(22.0))
-                .rounded_full()
-                .cursor_pointer()
-                .bg(if enabled {
-                    Palette::accent()
-                } else {
-                    Palette::surface_raised()
-                })
-                .child(
+        .child(toggle_switch(id, enabled, listener))
+}
+
+/// The Settings ON/OFF control.
+///
+/// `with_spring` keeps the spring in element state and re-renders only this small subtree while it
+/// moves, so a toggle never re-renders the ~4k-line Settings tree per frame. A freshly mounted
+/// spring starts at its target (`SpringAnimation::new(..).to(target)` without `from`), which is
+/// what prevents the old open-time defect: every switch that is already ON paints fully on in the
+/// first frame instead of animating off-to-on when the window appears. Real clicks retarget the
+/// same spring from wherever the thumb is, preserving velocity on rapid repeat clicks.
+fn toggle_switch(
+    id: impl Into<gpui::ElementId>,
+    enabled: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let id: gpui::ElementId = id.into();
+    let target = if enabled { 1.0 } else { 0.0 };
+    let track_off: gpui::Hsla = Palette::surface_raised().into();
+    let track_on: gpui::Hsla = Palette::accent().into();
+    let thumb_off: gpui::Hsla = Palette::faint().into();
+    let thumb_on: gpui::Hsla = gpui::hsla(0.0, 0.0, 1.0, 1.0);
+    div()
+        .id(id.clone())
+        .relative()
+        .flex_shrink_0()
+        .w(px(42.0))
+        .h(px(22.0))
+        .rounded_full()
+        .cursor_pointer()
+        .on_click(listener)
+        .with_spring(
+            (id, "toggle-spring"),
+            SpringAnimation::new(SpringConfig::new(520.0, 38.0, 1.0)).to(target),
+            move |this, phase: f32| {
+                let track = gpui::Hsla::interpolate(track_off, track_on, phase);
+                let thumb = gpui::Hsla::interpolate(thumb_off, thumb_on, phase);
+                this.bg(track).child(
                     div()
                         .absolute()
                         .top(px(2.0))
-                        .left(px(if enabled { 22.0 } else { 2.0 }))
+                        .left(px(2.0 + 20.0 * phase.clamp(0.0, 1.0)))
                         .size(px(18.0))
                         .rounded_full()
-                        .bg(if enabled {
-                            gpui::rgba(0xffff_ffff)
-                        } else {
-                            Palette::muted()
-                        }),
+                        .bg(thumb),
                 )
-                .on_click(listener),
+            },
         )
 }
 
@@ -24875,7 +25279,7 @@ mod tests {
         human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
         maximize_transition_rects, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
         persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches,
+        resolved_ssh_host_platform, settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
         tail_tab_title, vertical_tab_drop_index,
@@ -24898,6 +25302,17 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn iteration_158_settings_window_env_switch() {
+        assert!(settings_window_enabled_from(None));
+        assert!(settings_window_enabled_from(Some("1")));
+        assert!(settings_window_enabled_from(Some("true")));
+        assert!(!settings_window_enabled_from(Some("0")));
+        assert!(!settings_window_enabled_from(Some("false")));
+        assert!(!settings_window_enabled_from(Some(" off ")));
+        assert!(!settings_window_enabled_from(Some("screen")));
+    }
 
     #[test]
     fn floating_card_restores_by_pane_key_and_drops_a_stale_one() {

@@ -1,7 +1,8 @@
 # Iteration 158 — post-flip cleanup, performance and the deferred Settings window
 
-> **Document status: PLANNED — not started.** Written 2026-12-08 while closing iteration 154 so the
-> fallback decisions and the deferred Settings window are not lost between reports.
+> **Document status: PARTIAL — 158-A implemented 2026-12-12 after iterations 159/160/164; 158-B,
+> 158-C and frame persistence remain deferred.** Written 2026-12-08 while closing iteration 154 so
+> the fallback decisions and the deferred Settings window are not lost between reports.
 > Roadmap: `docs/working/nexus-terminal-roadmap-152-158.md`.
 > Predecessors: `nexus-terminal-iteration-153-working.md` (A2/logical-line triggers),
 > `nexus-terminal-iteration-154-working.md` (Settings fallback and contrast candidates), ADR 0046,
@@ -203,7 +204,69 @@ This closes the 151 report item that has been waiting for a harness mode.
 - Reports: close 153/154 observations that land here; leave anything not done in the next report
   with the same explicit “deferred to N” format.
 
-## 9. References
+## 9. Implementation status (2026-12-12)
+
+### 158-A — shipped
+
+The Settings screen now opens as a real, non-modal macOS window while the terminal stays alive
+behind it. The implementation deliberately avoids the ~4k-line extraction the 2026-12-08 plan
+assumed: `SettingsWindowRoot` in `crates/nexus-ui/src/workspace.rs` is a tiny second host for the
+same `WorkspaceView` entity. Its `Render` delegates to `WorkspaceView::render_settings_window`, so:
+
+- both windows read one `AppConfig`, one settings-section/search state and one palette;
+- a `cx.notify()` repaints the settings window and the terminal; theme, typography and pane config
+  stay in step without a store or a second copy;
+- the fallback `WorkspaceScreen::Settings` still works through `NEXUS_SETTINGS_WINDOW=0` (also
+  `false`, `off`, `no`, `screen`) and stays the no-window path.
+
+Lifecycle details:
+
+- `Cmd+,` and the menu `Settings…` call the same `OpenSettings` action. `open_settings` focuses the
+  existing window (one instance) or defers `open_window` so the workspace is not re-borrowed while
+  it is still handling the action. `settings_window_opening` suppresses a double `Cmd+,` in the
+  same effect cycle.
+- `Done`, the back control, `Esc` and `Cmd+W` call `close_settings`; in the Settings window that
+  removes only that window. `should_close_window` closes Settings with the main window. The red
+  traffic light clears the handle in `on_window_should_close`.
+- The Settings window title is `Settings`; that title is the stable discriminator for close,
+  self-capture and `save_config`. Pane config is applied against the workspace window (found by
+  title), because composer auto-grow and font fallback read that window's viewport.
+- At startup or on save, UI font changes call `window.set_rem_size` on every open window.
+
+### Entry points and small-window controls
+
+- The main top bar has a **sliders** button (`sliders.svg`, id `open-settings`) next to the command
+  palette; the previous gear glyph read as a sun and was rejected in review.
+- The Settings titlebar keeps a day/night control at the top right. It always writes an explicit
+  `Light`/`Dark` `AppearanceMode` (never `System`); `System` remains only as a card on the
+  Appearance page. The icon is `☀` while dark and `☾` while light.
+- Switches use the classic track/thumb geometry with a **seeded `with_spring`**: a newly mounted
+  spring starts at its target, so opening the window never animates already-on rows, while a click
+  retargets only the switch's small subtree. Config validation, disk write and pane re-apply are
+  coalesced 220 ms after the last edit (`schedule_save_config`), so the save work does not compete
+  with the first animation frames. A probe during development measured 12 frames / ~200 ms
+  (≈60 fps) on the switch spring.
+
+### Harness
+
+- `scripts/visual_test.py` accepts `--window main|settings` and `--input-window main|settings`.
+  Settings self-captures are written as `settings-NNNN.png`; the manifest carries both lists.
+  The macOS window probe is best-effort for Settings (CGWindowName may be redacted); the
+  self-captured frame is the hard evidence.
+- `crates/nexus-app/src/main.rs` captures the Settings window by title in the same task as the
+  main-window capture.
+
+### Not done in 158
+
+- 158-B text-contrast/force-palette policy.
+- 158-C fullscreen harness mode.
+- Settings window frame/size persistence across launches (the window is centered at 980×720 with a
+  760×520 minimum). This is the remaining acceptance item for 158-A; it needs a small window-state
+  schema so it is not silently folded into `AppConfig`.
+- `SettingsView` extraction and a shared `Entity<SettingsStore>` are not needed by the shipped
+  design and remain a future refactor only if a second settings host appears.
+
+## 10. References
 
 - `docs/adr/0047-rex-line-scrolling-theme-data-and-settings.md`
 - `docs/iteration_reports/nexus-terminal-iteration-154-report.md`

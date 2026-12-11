@@ -2334,6 +2334,49 @@ def executable_bits() -> None:
             fail(f"script is not executable: {path.relative_to(ROOT)}")
 
 
+def iteration_158_contracts() -> None:
+    """Iteration 158: the dedicated Settings window and its small-window controls."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "struct SettingsWindowRoot",
+        "fn open_settings_window",
+        "fn render_settings_window",
+        "settings_window_enabled_from",
+        "NEXUS_SETTINGS_WINDOW",
+        'title: Some("Settings".into())',
+        "settings-theme-toggle",
+        "toggle_light_dark_appearance",
+        'id("open-settings")',
+        '"../assets/icons/sliders.svg"',
+        "with_spring(",
+        "schedule_save_config",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-158 contract: settings window marker lost ({marker!r})")
+
+    harness = (ROOT / "scripts/visual_test.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        '"--window"',
+        'capture_prefix = "settings" if args.window == "settings" else "app"',
+        '"--input-window"',
+        "settings_captures",
+    ):
+        if marker not in harness:
+            fail(f"iteration-158 contract: harness selector marker lost ({marker!r})")
+
+    app = (ROOT / "crates/nexus-app/src/main.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if 'MenuItem::action(nexus_i18n::tr("Settings…"), OpenSettings)' not in app:
+        fail("iteration-158 contract: macOS Settings… menu item lost")
+    if "settings-{index:04}.png" not in app:
+        fail("iteration-158 contract: settings self-capture lost")
+
+
 def iteration_159_contracts() -> None:
     """Iteration 159: localization, settings chords and palette cleanup."""
     catalog = ROOT / "crates" / "nexus-i18n" / "assets" / "locales" / "ru.json"
@@ -2396,6 +2439,7 @@ def main() -> int:
     iteration_156_contracts()
     iteration_156a_contracts()
     iteration_156c_lifecycle_contracts()
+    iteration_158_contracts()
     iteration_159_contracts()
     packaging_contracts()
     rust_source_sanity()

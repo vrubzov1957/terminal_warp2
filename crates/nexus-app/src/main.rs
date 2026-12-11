@@ -636,6 +636,7 @@ fn install_visual_test_capture(handle: WindowHandle<Root>, cx: &mut App) {
         tracing::warn!(%error, path = %directory.display(), "visual-test capture directory unavailable");
         return;
     }
+    let settings_directory = directory.clone();
     cx.spawn(async move |cx| {
         for index in 0..limit {
             cx.background_executor()
@@ -654,6 +655,37 @@ fn install_visual_test_capture(handle: WindowHandle<Root>, cx: &mut App) {
                 Err(error) => {
                     tracing::debug!(%error, "visual-test window closed; stopping capture");
                     break;
+                }
+            }
+        }
+    })
+    .detach();
+
+    // A second host: capture the dedicated Settings window with its own prefix so the harness can
+    // select it without depending on Screen Recording permission or CGWindowName.
+    cx.spawn(async move |cx| {
+        for index in 0..limit {
+            cx.background_executor()
+                .timer(Duration::from_millis(interval_ms))
+                .await;
+            let windows = cx.update(|cx| cx.windows());
+            for window in windows {
+                let is_settings = window
+                    .update(cx, |_, window, _| window.window_title() == "Settings")
+                    .unwrap_or(false);
+                if !is_settings {
+                    continue;
+                }
+                let path = settings_directory.join(format!("settings-{index:04}.png"));
+                match window.update(cx, |_, window, _| {
+                    let image = window.render_to_image()?;
+                    image.save(&path).map_err(anyhow::Error::from)
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, path = %path.display(), "settings capture failed");
+                    }
+                    Err(_) => break,
                 }
             }
         }
@@ -797,6 +829,8 @@ fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(700)
         .max(50);
+    let target_settings = std::env::var("NEXUS_VISUAL_TEST_INPUT_WINDOW")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("settings"));
     let items = script
         .lines()
         .map(str::trim)
@@ -817,11 +851,32 @@ fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
             };
             let kind = kind.to_owned();
             let payload = payload.to_owned();
-            let result = handle.update(cx, move |_, window, cx| {
-                window.defer(cx, move |window, cx| {
-                    dispatch_visual_input(&kind, &payload, window, cx);
-                });
-            });
+            // Settings-window input goes to that OS window; the main handle only owns the
+            // terminal window and would silently miss every click on the settings surface.
+            let settings_target = if target_settings {
+                cx.update(|cx| {
+                    cx.windows().into_iter().find(|window| {
+                        window
+                            .update(cx, |_, window, _| window.window_title() == "Settings")
+                            .unwrap_or(false)
+                    })
+                })
+            } else {
+                None
+            };
+            let result = if let Some(settings) = settings_target {
+                settings.update(cx, move |_, window, cx| {
+                    window.defer(cx, move |window, cx| {
+                        dispatch_visual_input(&kind, &payload, window, cx);
+                    });
+                })
+            } else {
+                handle.update(cx, move |_, window, cx| {
+                    window.defer(cx, move |window, cx| {
+                        dispatch_visual_input(&kind, &payload, window, cx);
+                    });
+                })
+            };
             if let Err(error) = result {
                 tracing::debug!(%error, "visual-test window closed; stopping input");
                 break;
