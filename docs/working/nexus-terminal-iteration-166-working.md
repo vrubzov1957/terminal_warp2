@@ -165,8 +165,8 @@ inside its strip.
 | 2026-12-12 | `scripts/static-validate.py` | passed | 197418 files; manifest `c1878e754050` |
 | 2026-12-12 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
 | 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
-| 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
-| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | checkout `33a256b`; `tmp/package-166-vert-windows.log`; `verify-package` 16 checks |
+| 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-settle-macos.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
+| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | checkout `9356e97`; `tmp/package-166-settle-windows.log`; `verify-package` 16 checks |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
 | 2026-12-12 | visual `tmp/visual-166-wheel3` | pass | `+500` scrolls to the start, `-500` returns to the end with the active tab visible |
 | 2026-12-12 | visual `tmp/visual-166-middle` | pass | middle insertion after clicking an early tab scrolls the new active tab fully into view |
@@ -188,9 +188,9 @@ inside its strip.
 | 2026-12-12 | visual `tmp/visual-166-horiz-draghold2` | pass | full-size lifted pill, X-only, real icon/title/close, shadow |
 | 2026-12-12 | visual `tmp/visual-166-vert-slide` | pass | reorder moves the placeholder; neighbour slide springs settle into the new slots |
 | 2026-12-12 | visual `tmp/visual-166-vert-settle` | pass | 50 ms captures: held drag shows the lifted row and marker; the frame after release shows the real row in its final slot |
-| 2026-12-12 | Windows debug visual build `visual-test-capture,vt-ghostty` | pass | `tmp/win-build-visual3.log`; checkout `33a256b` |
-| 2026-12-12 | Windows visual `tmp/visual-166-win-vert` | pass | black rail, capsule rows, selected outline and close cross; mid-drag shows the full-width lifted row and the accent insertion line |
-| 2026-12-12 | Windows visual `tmp/visual-166-win-horiz` | pass | full-size lifted pill, X-only, accent insertion line over the pill |
+| 2026-12-12 | Windows debug visual build `visual-test-capture,vt-ghostty` | pass | `tmp/win-build-visual4.log`; checkout `9356e97` |
+| 2026-12-12 | Windows visual `tmp/visual-166-win2-vert` | pass | black rail, capsule rows, selected outline and close cross; mid-drag shows the full-width lifted row and the accent insertion line |
+| 2026-12-12 | Windows visual `tmp/visual-166-win2-horiz` | pass | full-size lifted pill, X-only, accent insertion line over the pill |
 
 ## Open questions
 

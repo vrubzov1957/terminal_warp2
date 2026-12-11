@@ -98,7 +98,7 @@ covered by tests.
     horizontal pills. The rail background is `Palette::background()` (the common black), not the
     grey `surface_muted()`, and the session pill has a subtle always-on backing plus a brighter
     hover fill. Evidence: `tmp/visual-166-vert1`, `tmp/visual-166-vert-hover`,
-    `tmp/visual-166-vert-round`, `tmp/visual-166-win-vert`.
+    `tmp/visual-166-vert-round`, `tmp/visual-166-win2-vert`.
 17. **Vertical add and close animate on the shared spring — done.** A new row grows
     `0 → 34 pt` and fades in through the same `tab_opacity` presence spring as the horizontal
     strip; its gap grows with it. A removed row is a `ClosingTabGhost` that collapses
@@ -112,8 +112,8 @@ covered by tests.
     away and springs back, so the rows/pills slide into place instead of teleporting. On release
     the lifted pill glides to the final slot over the same short spring before the real tab takes
     over. Evidence: `tmp/visual-166-horiz-draghold2`, `tmp/visual-166-vert-draghold4`,
-    `tmp/visual-166-vert-slide`, `tmp/visual-166-vert-settle`, `tmp/visual-166-win-horiz`,
-    `tmp/visual-166-win-vert`.
+    `tmp/visual-166-vert-slide`, `tmp/visual-166-vert-settle`, `tmp/visual-166-win2-horiz`,
+    `tmp/visual-166-win2-vert`.
 19. **Drag affordances are explicit — done.** Tab tooltips are suppressed while any tab drag is
     active, and a 2 px accent insertion line is drawn above the lifted pill at the target slot in
     both orientations. The visual harness gained `draghold:` and `release:` inputs so a screenshot
@@ -187,11 +187,11 @@ covered by tests.
 | `python3 scripts/static-validate.py` | passed | 197418 files; workspace manifest `c1878e754050` |
 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
 | `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
-| `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus Terminal.app` |
-| Windows debug visual build (`visual-test-capture,vt-ghostty`) | passed | `tmp/win-build-visual3.log`; checkout `33a256b` |
-| Windows vertical visual `tmp/visual-166-win-vert` | passed | Black rail, capsule rows, selected outline and close cross; mid-drag capture shows the full-width lifted row and the 2 px accent insertion line |
-| Windows horizontal visual `tmp/visual-166-win-horiz` | passed | Full-size lifted pill, X-only motion, real icon/title/close and the accent insertion line over the pill |
-| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-vert-windows.log`; checkout `33a256b`; `verify-package` 16 checks, `Nexus-Terminal-windows-portable.zip` |
+| `./scripts/package-macos.sh` | passed | `tmp/package-166-settle-macos.log`; `dist/Nexus Terminal.app` |
+| Windows debug visual build (`visual-test-capture,vt-ghostty`) | passed | `tmp/win-build-visual4.log`; checkout `9356e97` |
+| Windows vertical visual `tmp/visual-166-win2-vert` | passed | Black rail, capsule rows, selected outline and close cross; mid-drag capture shows the full-width lifted row and the 2 px accent insertion line |
+| Windows horizontal visual `tmp/visual-166-win2-horiz` | passed | Full-size lifted pill, X-only motion, real icon/title/close and the accent insertion line over the pill |
+| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-settle-windows.log`; checkout `9356e97`; `verify-package` 16 checks, `Nexus-Terminal-windows-portable.zip` |
 | visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
 | visual `tmp/visual-166-wheel3` | passed | Horizontal wheel scrolls to the start and back to the active tab |
 | visual `tmp/visual-166-middle` | passed | A tab inserted after an early tab is scrolled fully into view |
@@ -248,7 +248,7 @@ python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
 
 # mid-drag capture (press and glide, then release on a later input)
 python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
-  --out tmp/visual-166-win-horiz --wait 12 \
+  --out tmp/visual-166-win2-horiz --wait 12 \
   --action new-tab --action new-tab \
   --input draghold:200,20,400,20 --input release:400,20
 ```
