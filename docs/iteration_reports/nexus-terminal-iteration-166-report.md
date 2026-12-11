@@ -7,11 +7,11 @@
 
 **PARTIAL**
 
-All requested items are implemented and the local gate passes. The status is PARTIAL
-because three UI-only verifications are still limited: the full GUI proxy flow was not captured,
-the OpenSSH advisory toast was not forced to fire on this machine, and no Windows UI capture was
-taken for the new tab chrome. The transport and parser paths behind those screens are covered by
-tests.
+All requested items are implemented, the local gate passes, and the new vertical rail and both
+drag directions are captured on Windows. The status is PARTIAL because two UI-only verifications
+are still limited: the full GUI proxy flow was not captured, and the OpenSSH advisory toast was
+not forced to fire on this machine. The transport and parser paths behind those screens are
+covered by tests.
 
 ## What was done
 
@@ -98,7 +98,7 @@ tests.
     horizontal pills. The rail background is `Palette::background()` (the common black), not the
     grey `surface_muted()`, and the session pill has a subtle always-on backing plus a brighter
     hover fill. Evidence: `tmp/visual-166-vert1`, `tmp/visual-166-vert-hover`,
-    `tmp/visual-166-vert-round`.
+    `tmp/visual-166-vert-round`, `tmp/visual-166-win-vert`.
 17. **Vertical add and close animate on the shared spring — done.** A new row grows
     `0 → 34 pt` and fades in through the same `tab_opacity` presence spring as the horizontal
     strip; its gap grows with it. A removed row is a `ClosingTabGhost` that collapses
@@ -109,7 +109,7 @@ tests.
     icon, tint, title, activity dot and close cross; the old `>_` icon, the 45 pt vertical stub and
     the free 2D ghost are gone. The grab point comes from GPUI's cursor offset, so the pill stays
     under the pointer from the first frame. Evidence: `tmp/visual-166-horiz-draghold2`,
-    `tmp/visual-166-vert-draghold4`.
+    `tmp/visual-166-vert-draghold4`, `tmp/visual-166-win-horiz`, `tmp/visual-166-win-vert`.
 19. **Drag affordances are explicit — done.** Tab tooltips are suppressed while any tab drag is
     active, and a 2 px accent insertion line is drawn above the lifted pill at the target slot in
     both orientations. The visual harness gained `draghold:` and `release:` inputs so a screenshot
@@ -176,8 +176,11 @@ tests.
 | `python3 scripts/static-validate.py` | passed | 197418 files; workspace manifest `c1878e754050` |
 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-vert.log` |
 | `scripts/check.sh` | passed | `tmp/check-166-vert2.log` |
-| `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus Terminal.app` |
-| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; Windows checkout at `794c830` |
+| `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus Terminal.app` |
+| Windows debug visual build (`visual-test-capture,vt-ghostty`) | passed | `tmp/win-build-visual3.log`; checkout `33a256b` |
+| Windows vertical visual `tmp/visual-166-win-vert` | passed | Black rail, capsule rows, selected outline and close cross; mid-drag capture shows the full-width lifted row and the 2 px accent insertion line |
+| Windows horizontal visual `tmp/visual-166-win-horiz` | passed | Full-size lifted pill, X-only motion, real icon/title/close and the accent insertion line over the pill |
+| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-vert-windows.log`; checkout `33a256b`; `verify-package` 16 checks, `Nexus-Terminal-windows-portable.zip` |
 | visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
 | visual `tmp/visual-166-wheel3` | passed | Horizontal wheel scrolls to the start and back to the active tab |
 | visual `tmp/visual-166-middle` | passed | A tab inserted after an early tab is scrolled fully into view |
@@ -247,7 +250,6 @@ python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
 |---|---|---|
 | Full GUI proxy flow visual capture | `--seed-remote-host` shows the `jump`/`loop` rows, but the timed click sequence did not open the second host; the client e2e already proves the transport. | `tmp/visual-166-proxyui4`; opt-in e2e |
 | OpenSSH advisory toast forced visually | This Mac has a current OpenSSH client; the version parser and both toast branches are unit-tested and the probe runs on every Hosts open. | `crates/nexus-ui/src/workspace.rs` tests |
-| Windows UI capture for the new tab chrome | Windows packaging was rerun, but no screenshot of the new tab chrome or dots was taken on Windows. | `tmp/package-166-windows3.log` |
 
 ## Notes for the next iteration
 

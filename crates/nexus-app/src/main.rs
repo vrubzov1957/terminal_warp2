@@ -991,7 +991,8 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 return;
             };
             let position = gpui::point(gpui::px(x), gpui::px(y));
-            window.simulate_mouse_move(position, cx);
+            // Do not synthesize a move first: with the button still held it would start a second
+            // drag on whatever row is under the release point.
             window.dispatch_event(
                 PlatformInput::MouseUp(MouseUpEvent {
                     button: MouseButton::Left,

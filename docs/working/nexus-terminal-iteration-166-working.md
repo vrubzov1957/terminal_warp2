@@ -157,8 +157,8 @@ inside its strip.
 | 2026-12-12 | `scripts/static-validate.py` | passed | 197418 files; manifest `c1878e754050` |
 | 2026-12-12 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-vert.log` |
 | 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-vert2.log` |
-| 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-macos2.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
-| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-windows3.log`; checkout at `794c830`; `dist/Nexus-Terminal-windows-portable.zip` |
+| 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-vert-macos.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
+| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | checkout `33a256b`; `tmp/package-166-vert-windows.log`; `verify-package` 16 checks |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
 | 2026-12-12 | visual `tmp/visual-166-wheel3` | pass | `+500` scrolls to the start, `-500` returns to the end with the active tab visible |
 | 2026-12-12 | visual `tmp/visual-166-middle` | pass | middle insertion after clicking an early tab scrolls the new active tab fully into view |
@@ -178,6 +178,9 @@ inside its strip.
 | 2026-12-12 | visual `tmp/visual-166-vert-round` | pass | 34 pt `rounded_full` rows match the horizontal capsule language |
 | 2026-12-12 | visual `tmp/visual-166-vert-draghold4` | pass | full-width lifted row, Y-only, accent insertion line, source slot hidden |
 | 2026-12-12 | visual `tmp/visual-166-horiz-draghold2` | pass | full-size lifted pill, X-only, real icon/title/close, shadow |
+| 2026-12-12 | Windows debug visual build `visual-test-capture,vt-ghostty` | pass | `tmp/win-build-visual3.log`; checkout `33a256b` |
+| 2026-12-12 | Windows visual `tmp/visual-166-win-vert` | pass | black rail, capsule rows, selected outline and close cross; mid-drag shows the full-width lifted row and the accent insertion line |
+| 2026-12-12 | Windows visual `tmp/visual-166-win-horiz` | pass | full-size lifted pill, X-only, accent insertion line over the pill |
 
 ## Open questions
 
