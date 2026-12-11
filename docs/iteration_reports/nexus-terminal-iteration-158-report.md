@@ -47,6 +47,9 @@ of this change.
    the first Windows run opened the window but wrote no `settings-*.png` and routed Settings-window
    input to the terminal. Lifecycle, config apply, capture and harness input now compare window
    ids, which is correct on every platform.
+10. **Windows caption controls.** The Settings titlebar now carries the same minimize/maximize/close
+    controls and draggable middle as the main window when GPUI hides the native title bar on
+    Windows. macOS traffic lights are unchanged.
 
 ## Verification
 

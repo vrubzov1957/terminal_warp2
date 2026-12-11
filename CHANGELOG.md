@@ -19,6 +19,9 @@
 - **Windows window identity.** The Settings window is matched by window handle, not title, for
   lifecycle, config apply, self-capture and harness input. GPUI's title accessor is macOS-only, so
   the title comparison silently treated both windows as the terminal on Windows.
+- **Windows caption controls in Settings.** With the native title bar hidden on Windows, the
+  Settings titlebar now draws the same minimize/maximize/close controls as the main window and
+  makes the empty middle draggable.
 
 # Iteration 160 — layered keymap and optional `init.lua` (implemented after 164)
 

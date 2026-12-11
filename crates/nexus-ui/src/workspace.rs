@@ -18356,7 +18356,11 @@ impl WorkspaceView {
                     .text_color(Palette::foreground())
                     .child("Settings"),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().when(cfg!(target_os = "windows"), |this| {
+                // The native title bar is hidden on Windows, so the empty middle of this bar
+                // must opt into native dragging explicitly.
+                this.window_control_area(WindowControlArea::Drag)
+            }))
             .child({
                 let dark = Self::current_theme_is_dark();
                 div()
@@ -18409,6 +18413,7 @@ impl WorkspaceView {
                         this.close_settings(window, cx);
                     })),
             )
+            .children(windows_caption_buttons(zoom))
             .into_any_element()
     }
 

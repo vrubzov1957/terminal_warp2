@@ -258,6 +258,9 @@ Lifecycle details:
   `AnyWindowHandle::window_id()`, because GPUI's `window_title()` is empty on Windows.
 - Window identity in `workspace.rs` (`is_settings_window`, the main-window lookup in
   `save_config`) also uses the stored handle id rather than the title.
+- On Windows, `render_settings_titlebar` appends `windows_caption_buttons(zoom)` and turns the
+  flexible middle into a drag area, mirroring the main window; the native caption is hidden by
+  `appears_transparent`, so otherwise the Settings window had no minimize/close controls.
 
 ### Not done in 158
 
