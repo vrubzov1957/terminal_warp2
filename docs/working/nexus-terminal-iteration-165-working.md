@@ -141,6 +141,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
 | 2026-12-12 01:10 | Windows GUI run via `PsExec -i 1` + `scp` | passed | `tmp/visual-165-win-lua/app-captures/app-0032.png`: custom action split the pane and showed the green `Documentation opened` toast. |
 | 2026-12-12 01:15 | Windows narrow-resize GUI run | passed | `tmp/visual-165-win-resize/app-captures/app-0040.png`: 520×400 window, `win-line-1`…`win-line-20` intact, no duplicated line-start text. |
 | 2026-12-12 01:25 | Final macOS visual run on `0bbd57d` | passed | `tmp/visual-165-lua-final-filter/app-captures/app-0021.png` (filtered custom row), `tmp/visual-165-lua-final-run/app-captures/app-0025.png` (split + green toast). |
+| 2026-12-12 01:55 | Windows `just package-windows` | passed | `PACKAGE_EXIT=0`; 16 package checks; `dist/Nexus-Terminal-windows-portable.zip`. Fixed the `--locked` failure: `cargo-nexus.sh` now hashes the effective patch config, resolves the target-local lock before every `--locked` build and writes the config/fingerprint atomically; `package-windows.sh` accepts `python`/`python3`. Log `tmp/win-package-165.log`. |
 
 ## 9. Step log
 

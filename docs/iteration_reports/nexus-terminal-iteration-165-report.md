@@ -119,6 +119,8 @@ starts).
 | `crates/nexus-ui/src/keymap.rs` | `CustomAction`, `run_custom_action`/`run_custom_action_at`, Lua actions carried in `KeymapRuntime`. |
 | `crates/nexus-config/src/lib.rs` | `LuaAction`, `ActionOutcome`, `nexus.action`, `nexus.invoke`, `run_action`, registry storage and first-line error extraction. |
 | `scripts/visual_test.py` | `--seed-file SOURCE=DEST` for seeding `init.lua` into the isolated HOME. |
+| `scripts/cargo-nexus.sh` | Fingerprint includes the effective patch config; every `--locked` call resolves the target-local lock first; config/fingerprint writes are atomic. |
+| `scripts/package-windows.sh` | Accepts `python`/`python3` (or `NEXUS_PYTHON`) and requires Python 3.8+. |
 | `docs/adr/0075-layered-keymap-and-lua-config.md` | Update: the `nexus.action`/palette relation and its remaining limits. |
 | `crates/nexus-ui/src/pane.rs` | Quick-open routing; whole-row capture clip + unit test. |
 | `crates/nexus-session/src/ghostty_surface.rs` | Reflow reanchor and carry-over append/merge + regression test. |
@@ -176,6 +178,7 @@ starts).
 | `python3 scripts/static-validate.py` | passed | Iteration-165 contract now also covers `nexus.action`, `run_action`, `CustomAction`, `PaletteEntry::Custom` and the fixed-row marker. |
 | Visual harness, Lua fixture (`--seed-file`) | passed | `tmp/visual-165-lua-final-filter` custom row, `-lua-final-run` Enter + green toast, `tmp/visual-165-lua13` Esc; `tmp/visual-165-rows2-full` / `-few` prove identical 40 pt rows. |
 | Windows GUI via `PsExec -i 1` + `scp` | passed | `tmp/visual-165-win` echo test; `tmp/visual-165-win-lua` Lua action split + success toast; `tmp/visual-165-win-resize` narrow 520×400 capture with all 20 lines intact. |
+| Windows `just package-windows` | passed | `PACKAGE_EXIT=0`; 16 package checks; `dist/Nexus-Terminal-windows-portable.zip`. The packager now self-heals its target-local patched-dependency lock under `--locked`; log `tmp/win-package-165.log`. |
 | `./scripts/check.sh` | passed | `CHECK_EXIT=0` on the final code; full workspace fmt/check/clippy/test with `--all-features`, log `tmp/check-165-lua3.log`. |
 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; 19 package checks; archive `dist/Nexus-Terminal-macos-unsigned.zip`; log `tmp/package-165-lua.log`. |
 
@@ -236,6 +239,9 @@ NEXUS_VISUAL_TEST_SKIP_BUILD=1 python3 scripts/visual_test.py \
   action-id contract; do not add a second action registry.
 - The Windows GUI echo, Lua-action and narrow-resize paths are recorded; keep using `PsExec -i 1`
   plus `scp` for future interactive Windows captures.
+- Keep `cargo-nexus.sh` as the only owner of `target/nexus-third-party/Cargo.lock`; packagers pass
+  `--locked` and the wrapper normalizes the lock first. Do not run a patched build with plain
+  `cargo` on Windows, or the effective lock and fingerprint can drift.
 - Keep the `RemoteFailureKind` split when adding new transports; the alert copy is intentionally
   short and host-agnostic.
 - Do not reintroduce a fixed width on the appearance cards; the row must stay `flex_1` with the
