@@ -663,6 +663,7 @@ fn install_visual_test_capture(handle: WindowHandle<Root>, cx: &mut App) {
 
     // A second host: capture the dedicated Settings window with its own prefix so the harness can
     // select it without depending on Screen Recording permission or CGWindowName.
+    let main_window_id = gpui::AnyWindowHandle::from(handle).window_id();
     cx.spawn(async move |cx| {
         for index in 0..limit {
             cx.background_executor()
@@ -670,10 +671,9 @@ fn install_visual_test_capture(handle: WindowHandle<Root>, cx: &mut App) {
                 .await;
             let windows = cx.update(|cx| cx.windows());
             for window in windows {
-                let is_settings = window
-                    .update(cx, |_, window, _| window.window_title() == "Settings")
-                    .unwrap_or(false);
-                if !is_settings {
+                // The only non-main window is the Settings host. Match by id: GPUI's
+                // `window_title()` is macOS-only and returns an empty string on Windows.
+                if window.window_id() == main_window_id {
                     continue;
                 }
                 let path = settings_directory.join(format!("settings-{index:04}.png"));
@@ -853,13 +853,13 @@ fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
             let payload = payload.to_owned();
             // Settings-window input goes to that OS window; the main handle only owns the
             // terminal window and would silently miss every click on the settings surface.
+            // Match by id: `window_title()` is empty on Windows.
             let settings_target = if target_settings {
+                let main_window_id = gpui::AnyWindowHandle::from(handle).window_id();
                 cx.update(|cx| {
-                    cx.windows().into_iter().find(|window| {
-                        window
-                            .update(cx, |_, window, _| window.window_title() == "Settings")
-                            .unwrap_or(false)
-                    })
+                    cx.windows()
+                        .into_iter()
+                        .find(|window| window.window_id() != main_window_id)
                 })
             } else {
                 None

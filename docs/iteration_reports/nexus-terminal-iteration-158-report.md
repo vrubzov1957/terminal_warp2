@@ -42,14 +42,19 @@ of this change.
 8. **Small-window polish.** The settings content uses `overflow_y_scrollbar`, so the long pages
    have a visible scrollbar. Search-result rows set `w_full`/`flex_1` on the text column, so a match
    keeps normal line lengths instead of collapsing into one-character columns.
+9. **Portable window identity.** The Settings window is identified by its `AnyWindowHandle` id, not
+   by its title. GPUI's `get_title` is macOS-only (the trait default returns `""` on Windows), so
+   the first Windows run opened the window but wrote no `settings-*.png` and routed Settings-window
+   input to the terminal. Lifecycle, config apply, capture and harness input now compare window
+   ids, which is correct on every platform.
 
 ## Verification
 
 | Check | Result | Evidence |
 |---|---|---|
-| `./scripts/check.sh` | passed | `CHECK_EXIT=0`; fmt/clippy/tests; log `tmp/check-iter158-a.log` |
+| `./scripts/check.sh` | passed | `CHECK_EXIT=0`; fmt/clippy/tests; log `tmp/check-iter158-c.log` |
 | `cargo test -p nexus-ui --lib --features lua-config iteration_158` | passed | 1 test for the env switch |
-| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; log `tmp/package-iter158-a.log` |
+| `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; log `tmp/package-iter158-b.log` |
 | `scripts/static-validate.py` | passed | `iteration_158_contracts()`; workspace manifest `c1878e754050` |
 | `cargo fmt --all --check`, `cargo metadata --locked`, `git diff --check` | passed | clean after the final edits |
 | Settings window opens from `open-settings` | passed | `tmp/visual-158-final-settings/initial.png` |

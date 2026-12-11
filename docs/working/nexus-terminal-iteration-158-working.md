@@ -253,8 +253,11 @@ Lifecycle details:
   Settings self-captures are written as `settings-NNNN.png`; the manifest carries both lists.
   The macOS window probe is best-effort for Settings (CGWindowName may be redacted); the
   self-captured frame is the hard evidence.
-- `crates/nexus-app/src/main.rs` captures the Settings window by title in the same task as the
-  main-window capture.
+- `crates/nexus-app/src/main.rs` captures the Settings window in the same task as the main-window
+  capture. Both the capture and the Settings-targeted input skip the main window by
+  `AnyWindowHandle::window_id()`, because GPUI's `window_title()` is empty on Windows.
+- Window identity in `workspace.rs` (`is_settings_window`, the main-window lookup in
+  `save_config`) also uses the stored handle id rather than the title.
 
 ### Not done in 158
 

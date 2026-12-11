@@ -16,6 +16,9 @@
 - **Small settings-screen polish.** The settings content now has a real vertical scrollbar, and
   search-result rows keep their text at full width instead of collapsing into one-character
   columns.
+- **Windows window identity.** The Settings window is matched by window handle, not title, for
+  lifecycle, config apply, self-capture and harness input. GPUI's title accessor is macOS-only, so
+  the title comparison silently treated both windows as the terminal on Windows.
 
 # Iteration 160 — layered keymap and optional `init.lua` (implemented after 164)
 

@@ -8465,7 +8465,7 @@ impl WorkspaceView {
     }
 
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::is_settings_window(window) || self.screen == WorkspaceScreen::Settings {
+        if self.is_settings_window(window) || self.screen == WorkspaceScreen::Settings {
             self.close_settings(window, cx);
         } else if self.screen == WorkspaceScreen::Hosts {
             self.show_terminal(window, cx);
@@ -10091,7 +10091,7 @@ impl WorkspaceView {
     }
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::is_settings_window(window) {
+        if self.is_settings_window(window) {
             self.close_settings(window, cx);
             return;
         }
@@ -10102,12 +10102,17 @@ impl WorkspaceView {
     }
 
     /// True when `window` is the dedicated Settings OS window rather than the workspace window.
-    fn is_settings_window(window: &Window) -> bool {
-        window.window_title() == "Settings"
+    ///
+    /// Identify the window by its handle, not by its title: GPUI's `get_title` is macOS-only and
+    /// returns an empty string on Windows, so a title comparison silently classifies both windows
+    /// as the workspace window there.
+    fn is_settings_window(&self, window: &Window) -> bool {
+        self.settings_window
+            .is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::is_settings_window(window) {
+        if self.is_settings_window(window) {
             self.settings_window = None;
             self.settings_window_opening = false;
             tracing::info!("closed the Settings window");
@@ -10573,14 +10578,12 @@ impl WorkspaceView {
                     // Settings may be saved from the Settings OS window. Apply fonts and pane
                     // config against the window that owns the terminal: composer auto-grow and
                     // font fallback read that window's viewport, not the settings window's.
-                    // Apply against the workspace window, not the Settings window: the settings
-                    // window is the only one titled "Settings" and has a different viewport for
-                    // composer auto-grow and font fallback.
-                    let main_window = cx.windows().into_iter().find(|handle| {
-                        handle
-                            .update(cx, |_, window, _| window.window_title() != "Settings")
-                            .unwrap_or(false)
-                    });
+                    // Match by handle id; `window_title()` is empty on Windows.
+                    let settings_window_id = self.settings_window.map(|handle| handle.window_id());
+                    let main_window = cx
+                        .windows()
+                        .into_iter()
+                        .find(|handle| Some(handle.window_id()) != settings_window_id);
                     if let Some(handle) = main_window {
                         let _ = handle.update(cx, |_, window, cx| {
                             window.set_rem_size(rem);
