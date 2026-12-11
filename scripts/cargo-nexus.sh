@@ -94,7 +94,11 @@ if [[ -n "$PTY_SOURCE" ]]; then
   NATIVE_PTY_SOURCE="$(nexus_native_path "$PTY_SOURCE")"
   PTY_PATCH_ENTRY="portable-pty = { path = \"${NATIVE_PTY_SOURCE}\" }"
 fi
-cat > "$CONFIG_FILE" <<EOF_CONFIG
+# Write the effective config atomically: a concurrent Cargo process must never read a half-written
+# file, and the fingerprint below hashes exactly the bytes Cargo will use.
+CONFIG_TMP="$CONFIG_FILE.tmp.$$"
+trap 'rm -f "$CONFIG_TMP"' EXIT
+cat > "$CONFIG_TMP" <<EOF_CONFIG
 [patch.crates-io]
 gpui-base = { path = "${NATIVE_GPUI_SOURCE}" }
 alacritty_terminal = { path = "${NATIVE_ALACRITTY_SOURCE}" }
@@ -103,6 +107,8 @@ ${PTY_PATCH_ENTRY}
 [resolver]
 lockfile-path = "${NATIVE_PATCH_LOCKFILE}"
 EOF_CONFIG
+mv -f "$CONFIG_TMP" "$CONFIG_FILE"
+trap - EXIT
 
 # One lockfile owner: normalize the effective lockfile exactly once per dependency-graph change,
 # then run every request with `--locked` semantics. The fingerprint combines the base lock, the
@@ -137,15 +143,38 @@ if [[ -n "$PTY_SOURCE" ]]; then
 fi
 # The host is part of the fingerprint: a target directory reachable from more than one OS (shared
 # checkout, synced workspace) must regenerate the effective config/lockfile instead of reusing the
-# other platform's patch set.
-FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$MANIFEST_SHA|$GPUI_STAMP|$ALACRITTY_STAMP|$PTY_STAMP"
+# other platform's patch set. The effective config is part of it too: a patch entry can change
+# without changing the base lock or a source stamp, and an old lockfile then fails under --locked.
+CONFIG_SHA="$(hash_file "$CONFIG_FILE")"
+FINGERPRINT="$HOST_OS|$BASE_LOCK_SHA|$MANIFEST_SHA|$GPUI_STAMP|$ALACRITTY_STAMP|$PTY_STAMP|$CONFIG_SHA"
+
+# Does the caller ask Cargo to refuse any lockfile update? The packagers use --locked. The
+# effective lockfile is target-local, not tracked, so it can be stale even when the source
+# fingerprint matches (for example after a patch entry is added, after a direct cargo run, or after
+# target cleanup). Resolve it once before Cargo enforces --locked instead of failing the build.
+LOCKED_REQUESTED=0
+for argument in "$@"; do
+  if [[ "$argument" == "--locked" ]]; then
+    LOCKED_REQUESTED=1
+    break
+  fi
+done
 
 cd "$ROOT"
+NEEDS_RESOLVE=0
 if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$FINGERPRINT" ]]; then
+  NEEDS_RESOLVE=1
+fi
+if [[ "$LOCKED_REQUESTED" -eq 1 || ! -s "$PATCH_LOCKFILE" ]]; then
+  NEEDS_RESOLVE=1
+fi
+if [[ "$NEEDS_RESOLVE" -eq 1 ]]; then
   # A deliberate, unlocked resolution pass normalizes the target-local lockfile for the local path
   # patches. The fingerprint is written only after a successful resolution.
   "$REAL_CARGO" --config "$NATIVE_CONFIG_FILE" metadata --format-version 1 >/dev/null
-  printf '%s\n' "$FINGERPRINT" > "$FINGERPRINT_FILE"
+  FINGERPRINT_TMP="$FINGERPRINT_FILE.tmp.$$"
+  printf '%s\n' "$FINGERPRINT" > "$FINGERPRINT_TMP"
+  mv -f "$FINGERPRINT_TMP" "$FINGERPRINT_FILE"
 fi
 
 # `cargo clippy` is an external subcommand: it re-invokes cargo for the actual check without the

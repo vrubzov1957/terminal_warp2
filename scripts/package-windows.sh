@@ -72,8 +72,21 @@ require_file "third_party/cactus/LICENSE-CACTUS" \
 require_file "third_party/needle/LICENSE-NEEDLE" \
   "tracked license file is missing; restore with \`git restore third_party/needle/LICENSE-NEEDLE\`"
 
-command -v python3 >/dev/null 2>&1 ||
-  fail "python3 is required to build the .ico and the zip" "install Python 3 and make sure 'python3' resolves"
+# Windows installs often expose `python` but not `python3`; both are the same interpreter for the
+# stdlib-only icon and zip helpers. An explicit NEXUS_PYTHON always wins.
+PYTHON="${NEXUS_PYTHON:-}"
+if [[ -z "$PYTHON" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+  elif command -v python >/dev/null 2>&1; then
+    PYTHON=python
+  else
+    fail "Python 3 is required to build the .ico and the zip" \
+      "install Python 3 (or set NEXUS_PYTHON to its executable) and make sure it resolves"
+  fi
+fi
+"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' ||
+  fail "the selected Python is older than 3.8: $PYTHON" "set NEXUS_PYTHON to a Python 3.8+ executable"
 
 cd "$ROOT"
 if ! "$ROOT/scripts/prepare-cactus-needle.sh"; then
@@ -175,7 +188,7 @@ cp third_party/needle/LICENSE-NEEDLE "$STAGE/licenses/Needle-LICENSE.txt"
 # same deterministic sources using only the Python standard library (PNG payloads inside an ICO
 # container are understood by every Windows version this app targets). It is placed next to the
 # exe for shortcuts/taskbar pinning; the icon is not compiled into the PE image.
-python3 - "$STAGE/nexus-terminal.ico" <<'PY'
+"$PYTHON" - "$STAGE/nexus-terminal.ico" <<'PY'
 import struct
 import sys
 from pathlib import Path
@@ -281,7 +294,7 @@ TXT
 # No `zip` binary is guaranteed on Windows and Compress-Archive cannot produce deterministic
 # output; the standard library is available everywhere this repository already runs Python.
 rm -f "$ARCHIVE"
-python3 - "$STAGE" "$ARCHIVE" "$APP_NAME" <<'PY'
+"$PYTHON" - "$STAGE" "$ARCHIVE" "$APP_NAME" <<'PY'
 import sys
 import zipfile
 from pathlib import Path
@@ -293,7 +306,7 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(path, f"{folder}/{path.relative_to(stage).as_posix()}")
 PY
 
-python3 "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE" \
+"$PYTHON" "$ROOT/scripts/verify-package.py" windows "$STAGE" --archive "$ARCHIVE" \
   --features "${NEXUS_BUNDLE_EXTRA_FEATURES:-}"
 echo "Created dist/$APP_NAME/ (runnable folder)"
 echo "Created dist/$(basename "$ARCHIVE")"
