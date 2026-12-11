@@ -135,10 +135,10 @@ reported that the right card touched the settings container edge.
 | `cargo test -p nexus-session --features vt-ghostty` (macOS) | passed | 98 tests; includes the reflow regression test. |
 | `cargo test -p nexus-client` (macOS) | passed | Includes the unreachable/daemon-missing classification test. |
 | Windows `./scripts/cargo-nexus.sh check -p nexus-app` | passed | `WIN_CHECK_EXIT=0`; the wrapper materialized the Windows-only patched `portable-pty`. |
-| Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed (targeted regression; full suite rerunning) | `windows_powershell_one_line_output_never_leaks_the_next_prompt` now passes after the prompt-prefixed echo drop; the earlier run had 4/5 integration tests green. |
+| Windows `./scripts/cargo-nexus.sh test -p nexus-session --features vt-ghostty` | passed | Full suite: all 5 `windows_powershell_integration` tests (including the one-line and wrapped-echo cases) and all 4 `windows_pty_fixture` tests. |
 | Windows `./scripts/cargo-nexus.sh test -p nexus-client` | passed | Includes the live `remote_pane_survives_detach_and_reattaches` test. |
-| `./scripts/check.sh` | pending result | Full workspace fmt/check/clippy/test gate. |
-| `./scripts/package-macos.sh` | pending result | Bundle verification. |
+| `./scripts/check.sh` | running | Final rerun after the last contract update; log `tmp/check-165-full6.log`. |
+| `./scripts/package-macos.sh` | pending result | Bundle verification after the final gate. |
 
 ## Commands
 

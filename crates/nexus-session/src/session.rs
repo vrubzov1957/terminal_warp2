@@ -1741,7 +1741,7 @@ fn coalesce_semantic_bytes(first: Vec<u8>, bytes_rx: &flume::Receiver<Vec<u8>>) 
 
 /// Whether a prompt prefix ends in a shell prompt sigil.
 ///
-/// ConPTY echoes the prompt and the submitted command into the block. The prompt is user
+/// `ConPTY` echoes the prompt and the submitted command into the block. The prompt is user
 /// configurable, but every common shell ends it with one of these characters; requiring one keeps
 /// a real output row that happens to end with the command text from being mistaken for the echo.
 fn prompt_ends(prefix: &str) -> bool {

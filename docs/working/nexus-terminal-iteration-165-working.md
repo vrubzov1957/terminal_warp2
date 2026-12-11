@@ -213,3 +213,13 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     command (prompt-prefixed echo). Only the first row is considered, so real output is preserved.
   - Also fixed a clippy `unnecessary_first_then_check` in the remote-session reuse guard.
   - Rerunning the Windows one-line test and the full local gate.
+
+- 2026-12-11 22:20 — The full Windows suite showed the echo can wrap over two rows.
+  - Round 2 produced `PS C:\Users\User>` on one row and `Write-Output 'one-line-2'` on the next;
+    the first-row `ends_with(command)` check could not match either row alone.
+  - Fix: rebuild the leading rows (tight and space-joined), and drop all rows up to the one where
+    the reconstructed text ends with the command, provided the remaining prefix is empty or ends
+    with a shell prompt sigil (`> $ # % ] ❯ λ`). Capped at 8 rows; only ConPTY and only when
+    `output_start_line == 0`. This also keeps a real output row that merely ends with the command
+    text from being dropped.
+  - Rerunning the full Windows `nexus-session` suite and the local gate.
