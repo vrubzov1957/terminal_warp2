@@ -17,7 +17,9 @@ use crate::{
         validate_shortcut,
     },
     font_family_available,
-    motion::{SpringValue, close_config, focus_config, overlay_config, split_config},
+    motion::{
+        SpringValue, close_config, floating_config, focus_config, overlay_config, split_config,
+    },
     native_window, normalized_font_family_names,
     pane::{GitBadge, TabActivity, migrate_snapshot_output_to_store},
     resolve_runtime_terminal_font_family,
@@ -27,10 +29,10 @@ use crate::{
     theme::{Palette, TextScale},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window, WindowControlArea, canvas, div,
-    font, point, prelude::*, px,
+    AnyElement, BoxShadow, ClipboardItem, Context, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollHandle, SharedString, Task, TextRun, WeakEntity, Window,
+    WindowControlArea, canvas, div, font, hsla, point, prelude::*, px,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::command::{Command, CommandItem, CommandState};
@@ -953,6 +955,10 @@ fn closing_divider_factor(
 /// Card border on each side of a pane: the pane view starts inside the 1 px border.
 const PANE_CARD_BORDER_SPAN: f32 = 2.0;
 
+/// The floating wrapper adds its own 1 px border outside the pane card, so the terminal content
+/// is four points narrower than the floating rectangle.
+const FLOATING_CARD_BORDER_SPAN: f32 = 2.0;
+
 /// Settled content width for every leaf under the model's final flexes.
 ///
 /// The split tree is the layout truth: the renderer allocates the children area after subtracting
@@ -975,9 +981,17 @@ fn target_leaf_content_widths(root: &SplitNode, body_width: Pixels) -> HashMap<P
 /// divided by the normalized flexes. Keeping this separate from the tree walk makes the arithmetic
 /// directly testable.
 fn split_axis_child_widths(count: usize, flexes: &[f32], width: Pixels) -> Vec<Pixels> {
+    split_axis_child_spans(count, flexes, width)
+}
+
+/// Width or height of every child of one axis, before the per-card border.
+///
+/// The renderer removes the fixed divider spans first and divides the rest by the normalized
+/// flexes. Both axes use the same arithmetic, so the rectangle helper reuses it for heights.
+fn split_axis_child_spans(count: usize, flexes: &[f32], span: Pixels) -> Vec<Pixels> {
     #[allow(clippy::cast_precision_loss)]
     let divider_count = count.saturating_sub(1) as f32;
-    let children_width = (width - px(SPLIT_DIVIDER_SPAN * divider_count)).max(px(1.0));
+    let children_span = (span - px(SPLIT_DIVIDER_SPAN * divider_count)).max(px(1.0));
     let total = flexes
         .iter()
         .copied()
@@ -992,9 +1006,204 @@ fn split_axis_child_widths(count: usize, flexes: &[f32], width: Pixels) -> Vec<P
                 .filter(|flex| flex.is_finite())
                 .unwrap_or(0.0)
                 .max(0.0);
-            px(f32::from(children_width) * weight / total)
+            px(f32::from(children_span) * weight / total)
         })
         .collect()
+}
+
+/// Rectangle of every leaf under the renderer's layout rules.
+///
+/// Used by the floating card: the dock side is chosen from the rectangle under the card centre,
+/// and the card morphs into the final leaf rectangle when the pane docks. Coordinates are relative
+/// to the tab body, the same space as [`FloatingRect`].
+fn layout_leaf_rects(
+    root: &SplitNode,
+    body_width: Pixels,
+    body_height: Pixels,
+) -> Vec<(PaneId, FloatingRect)> {
+    layout_leaf_rects_skipping(root, body_width, body_height, None)
+}
+
+/// Leaf rectangles as they are visible while one leaf is floating.
+///
+/// The renderer omits the floating child from its parent axis but keeps every other flex value and
+/// renders one fewer divider. Removing the leaf from a tree clone would re-equalize the survivors
+/// instead, so the dock target would not match what the user sees.
+fn layout_leaf_rects_skipping(
+    root: &SplitNode,
+    body_width: Pixels,
+    body_height: Pixels,
+    skip: Option<PaneId>,
+) -> Vec<(PaneId, FloatingRect)> {
+    let mut rects = Vec::new();
+    collect_leaf_rects(root, 0.0, 0.0, body_width, body_height, skip, &mut rects);
+    rects
+}
+
+fn collect_leaf_rects(
+    node: &SplitNode,
+    origin_x: f32,
+    origin_y: f32,
+    width: Pixels,
+    height: Pixels,
+    skip: Option<PaneId>,
+    rects: &mut Vec<(PaneId, FloatingRect)>,
+) {
+    match node {
+        SplitNode::Leaf { pane_id, .. } => {
+            if skip != Some(*pane_id) {
+                rects.push((
+                    *pane_id,
+                    FloatingRect {
+                        x: origin_x,
+                        y: origin_y,
+                        width: f32::from(width),
+                        height: f32::from(height),
+                    },
+                ));
+            }
+        }
+        SplitNode::Axis {
+            axis,
+            children,
+            flexes,
+            ..
+        } => {
+            let indices: Vec<usize> = children
+                .iter()
+                .enumerate()
+                .filter(|(_, child)| !split_node_is_floating(child, skip))
+                .map(|(index, _)| index)
+                .collect();
+            let child_flexes: Vec<f32> = indices
+                .iter()
+                .map(|index| flexes.get(*index).copied().unwrap_or(0.0))
+                .collect();
+            if axis.is_horizontal() {
+                let widths = split_axis_child_spans(indices.len(), &child_flexes, width);
+                let mut x = origin_x;
+                for (slot, index) in indices.iter().enumerate() {
+                    let child_width = widths.get(slot).copied().unwrap_or(px(0.0));
+                    collect_leaf_rects(
+                        &children[*index],
+                        x,
+                        origin_y,
+                        child_width,
+                        height,
+                        skip,
+                        rects,
+                    );
+                    x += f32::from(child_width);
+                    if slot + 1 < indices.len() {
+                        x += SPLIT_DIVIDER_SPAN;
+                    }
+                }
+            } else {
+                let heights = split_axis_child_spans(indices.len(), &child_flexes, height);
+                let mut y = origin_y;
+                for (slot, index) in indices.iter().enumerate() {
+                    let child_height = heights.get(slot).copied().unwrap_or(px(0.0));
+                    collect_leaf_rects(
+                        &children[*index],
+                        origin_x,
+                        y,
+                        width,
+                        child_height,
+                        skip,
+                        rects,
+                    );
+                    y += f32::from(child_height);
+                    if slot + 1 < indices.len() {
+                        y += SPLIT_DIVIDER_SPAN;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Insertion side for a docked floating card.
+///
+/// The reference behaviour is position-driven: the horizontal centre band docks left or right of
+/// the leaf under the card, and the outer quarter of the vertical axis docks above or below it.
+/// When the card centre is outside every tiled leaf, the nearest leaf wins so the pane always has
+/// a destination.
+fn floating_dock_target(
+    rect: FloatingRect,
+    leaves: &[(PaneId, FloatingRect)],
+) -> Option<(PaneId, SplitAxis, bool)> {
+    let center_x = rect.x + rect.width * 0.5;
+    let center_y = rect.y + rect.height * 0.5;
+    let (pane_id, target) = leaves.iter().copied().min_by(|(_, left), (_, right)| {
+        point_rect_distance_sq(center_x, center_y, *left)
+            .total_cmp(&point_rect_distance_sq(center_x, center_y, *right))
+    })?;
+    let nx = ((center_x - target.x) / target.width.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((center_y - target.y) / target.height.max(1.0)).clamp(0.0, 1.0);
+    if ny < 0.25 {
+        Some((pane_id, SplitAxis::Vertical, true))
+    } else if ny > 0.75 {
+        Some((pane_id, SplitAxis::Vertical, false))
+    } else if nx < 0.5 {
+        Some((pane_id, SplitAxis::Horizontal, true))
+    } else {
+        Some((pane_id, SplitAxis::Horizontal, false))
+    }
+}
+
+fn point_rect_distance_sq(x: f32, y: f32, rect: FloatingRect) -> f32 {
+    let nearest_x = x.clamp(rect.x, rect.x + rect.width.max(0.0));
+    let nearest_y = y.clamp(rect.y, rect.y + rect.height.max(0.0));
+    let dx = x - nearest_x;
+    let dy = y - nearest_y;
+    dx * dx + dy * dy
+}
+
+fn lerp_floating_rect(start: FloatingRect, end: FloatingRect, progress: f32) -> FloatingRect {
+    let progress = progress.clamp(0.0, 1.0);
+    let lerp = |from: f32, to: f32| from + (to - from) * progress;
+    FloatingRect {
+        x: lerp(start.x, end.x),
+        y: lerp(start.y, end.y),
+        width: lerp(start.width, end.width),
+        height: lerp(start.height, end.height),
+    }
+}
+
+/// Default floating card: a little over half the tab body, centred horizontally and slightly
+/// above the vertical centre. Kept in f32 so the dock/float math stays in one coordinate space.
+/// Start and target rectangles for a tiled maximize or restore.
+///
+/// Every other leaf stays put; only the moving pane swaps between its tiled rectangle and the
+/// whole tab body. Sharing the float/dock transition means the maximize gets the same 4-edge,
+/// one-progress motion instead of a separate layout animation.
+fn maximize_transition_rects(
+    tiled: &HashMap<PaneId, FloatingRect>,
+    pane_id: PaneId,
+    body: FloatingRect,
+    restoring: bool,
+) -> (HashMap<PaneId, FloatingRect>, HashMap<PaneId, FloatingRect>) {
+    let mut start = tiled.clone();
+    let mut target = tiled.clone();
+    if restoring {
+        start.insert(pane_id, body);
+    } else {
+        target.insert(pane_id, body);
+    }
+    (start, target)
+}
+
+fn default_floating_rect(body_width: f32, body_height: f32) -> FloatingRect {
+    let max_width = body_width.max(320.0);
+    let max_height = body_height.max(200.0);
+    let width = (max_width * 0.58).clamp(320.0, max_width);
+    let height = (max_height * 0.58).clamp(200.0, max_height);
+    FloatingRect {
+        x: ((max_width - width) * 0.5).max(0.0),
+        y: ((max_height - height) * 0.4).max(0.0),
+        width,
+        height,
+    }
 }
 
 fn collect_target_leaf_widths(
@@ -1181,9 +1390,12 @@ struct TabMenuState {
 struct FloatingPane {
     pane_id: PaneId,
     rect: FloatingRect,
+    /// The card is expanded to the whole tab body; `restore_rect` is where ⤢ returns it.
+    zoomed: bool,
+    restore_rect: FloatingRect,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct FloatingRect {
     x: f32,
     y: f32,
@@ -1197,6 +1409,40 @@ struct FloatingDragState {
     start_pointer: Point<Pixels>,
     start_rect: FloatingRect,
     resizing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneTransitionKind {
+    /// The leaf is leaving its tiled slot and becoming a card.
+    Float,
+    /// The card is entering the tiled slot chosen by the dock placement.
+    Dock,
+    /// The floating card is expanding to (or returning from) the whole tab body.
+    Zoom,
+    /// A tiled leaf is expanding to the whole tab body.
+    Maximize,
+    /// A maximized leaf is returning to its tiled rectangle.
+    Restore,
+}
+
+/// One geometry motion: float, dock, zoom, maximize or restore.
+///
+/// A single progress spring drives one rectangle per pane: `start_rects` is the exact tiled /
+/// floating geometry before the action and `target_rects` is the geometry after it. The transition
+/// frame renders those panes absolutely at the interpolated rectangles, so every edge of every pane
+/// moves on the same progress and the card can never detach from the slot it is entering.
+#[derive(Clone, Debug)]
+struct PaneTransition {
+    tab_id: TabId,
+    pane_id: PaneId,
+    kind: PaneTransitionKind,
+    start_rect: FloatingRect,
+    target_rect: FloatingRect,
+    /// The zoom state the card settles into (ignored for Float/Dock).
+    target_zoomed: bool,
+    start_rects: Rc<HashMap<PaneId, FloatingRect>>,
+    target_rects: Rc<HashMap<PaneId, FloatingRect>>,
+    progress: SpringValue,
 }
 
 /// Drag payload for moving/resizing a floating pane. The gesture state lives on the workspace;
@@ -1468,6 +1714,9 @@ pub struct WorkspaceView {
     /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
     /// removes it from the tiled layout and draws it as a card.
     floating_drag: Option<FloatingDragState>,
+    /// In-flight float/dock/zoom/maximize morph for the active tab. At most one, so two animations
+    /// can never fight over the same geometry.
+    pane_transition: Option<PaneTransition>,
     tab_group_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     last_tab_gap_click: Option<Instant>,
     screen: WorkspaceScreen,
@@ -1488,14 +1737,21 @@ pub struct WorkspaceView {
     /// clears it at the first settled frame so the PTY geometry flush lands with the end of
     /// the motion instead of a delayed second jump.
     split_layout_animating: bool,
-    pane_opacity: HashMap<PaneId, SpringValue>,
-    /// Header-control fade per pane. The right-side buttons are part of the focused pane chrome,
-    /// so they follow focus (and hover) with the same spring instead of popping when a split or
-    /// close moves focus to another pane.
+    /// Incremented on every begin. The 1200 ms fallback from an older motion must not finish a
+    /// newer transition that happens to be in flight when it fires.
+    layout_animation_generation: u64,
+    /// Birth fade for a freshly split pane. Focus dimming is instant; this spring only softens the
+    /// first appearance of a new terminal so it does not pop into the layout.
+    pane_reveal: HashMap<PaneId, SpringValue>,
+    /// Pre-motion header widths. The header is laid out at its old width for the whole motion and
+    /// re-lays out once when the springs settle, while the terminal content reflows at t = 0. This
+    /// is the Rex split contract: content first, chrome at the end.
+    pane_header_frozen_widths: HashMap<PaneId, Pixels>,
+    /// Header-button fade per pane. The terminal dim is instant, but the right-side chrome still
+    /// fades in and out with focus during a split or close.
     pane_controls_opacity: HashMap<PaneId, SpringValue>,
-    /// Whole-card fade for a closing pane, including its border and background. Kept separate
-    /// from `pane_opacity` so the inactive dim does not leak into the close and the fade uses the
-    /// snappier `close_config` rather than the slower focus spring.
+    /// Whole-card fade for a closing pane, including its border and background. Kept separate from
+    /// the terminal dim so the close fade uses the snappier `close_config`.
     pane_close_opacity: HashMap<PaneId, SpringValue>,
     pane_bounds: Rc<RefCell<HashMap<PaneId, gpui::Bounds<Pixels>>>>,
     hovered_pane: Option<PaneId>,
@@ -2749,6 +3005,7 @@ impl WorkspaceView {
             tab_menu: None,
             tab_drag: None,
             floating_drag: None,
+            pane_transition: None,
             tab_group_bounds: Rc::new(Cell::new(None)),
             last_tab_gap_click: None,
             screen: WorkspaceScreen::Terminal,
@@ -2763,7 +3020,9 @@ impl WorkspaceView {
             closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
             split_layout_animating: false,
-            pane_opacity: HashMap::new(),
+            layout_animation_generation: 0,
+            pane_reveal: HashMap::new(),
+            pane_header_frozen_widths: HashMap::new(),
             pane_controls_opacity: HashMap::new(),
             pane_close_opacity: HashMap::new(),
             pane_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -3866,14 +4125,17 @@ impl WorkspaceView {
         let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
         let floating = tab_layout.floating.as_ref().and_then(|floating| {
             let pane_id = *ids.get(&floating.pane_key)?;
+            let rect = FloatingRect {
+                x: floating.x,
+                y: floating.y,
+                width: floating.width,
+                height: floating.height,
+            };
             Some(FloatingPane {
                 pane_id,
-                rect: FloatingRect {
-                    x: floating.x,
-                    y: floating.y,
-                    width: floating.width,
-                    height: floating.height,
-                },
+                rect,
+                zoomed: false,
+                restore_rect: rect,
             })
         });
 
@@ -8798,7 +9060,9 @@ impl WorkspaceView {
         if let Some(tab) = self.tabs.get_mut(tab_index) {
             tab.maximized = None;
         }
-        self.pane_opacity
+        self.pane_reveal
+            .insert(outcome.pane_id, SpringValue::new(0.0, focus_config()));
+        self.pane_controls_opacity
             .insert(outcome.pane_id, SpringValue::new(0.0, focus_config()));
         let config = split_config();
         for (index, flex) in outcome.previous_flexes.iter().enumerate() {
@@ -8814,6 +9078,7 @@ impl WorkspaceView {
             // only moves/clips the card. A vertical split leaves the widths unchanged, so this is
             // a no-op there and rows keep their existing deferred path.
             self.publish_split_target_widths(tab_index, cx);
+            self.freeze_pane_header_widths();
             self.begin_pane_layout_animation(window, cx, true);
             self.focus_active(window, cx);
         }
@@ -9248,6 +9513,38 @@ impl WorkspaceView {
         }
     }
 
+    /// Capture the header width that stays fixed for one geometry motion.
+    ///
+    /// Existing panes keep their pre-motion width: the header is laid out at that width (and
+    /// clipped by the moving card) for the whole motion, then re-lays out once when the motion
+    /// settles. A pane born by the motion (a split's new leaf) has no pre-motion width, so it takes
+    /// its settled rectangle width from the tree instead: it fades in fully formed and never gains
+    /// chips while expanding. Both paths change in exactly one step.
+    fn freeze_pane_header_widths(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let (body_width, body_height) = self.floating_body_size();
+        let settled = layout_leaf_rects(tab.group.root(), px(body_width), px(body_height));
+        let bounds = self.pane_bounds.borrow();
+        self.pane_header_frozen_widths = tab
+            .panes()
+            .into_iter()
+            .filter_map(|(pane_id, _)| {
+                bounds
+                    .get(&pane_id)
+                    .map(|bounds| bounds.size.width)
+                    .or_else(|| {
+                        settled
+                            .iter()
+                            .find(|(id, _)| *id == pane_id)
+                            .map(|(_, rect)| px(rect.width))
+                    })
+                    .map(|width| (pane_id, width))
+            })
+            .collect();
+    }
+
     fn begin_pane_layout_animation(
         &mut self,
         window: &mut Window,
@@ -9262,6 +9559,8 @@ impl WorkspaceView {
             return;
         }
         self.split_layout_animating = true;
+        self.layout_animation_generation = self.layout_animation_generation.wrapping_add(1);
+        let generation = self.layout_animation_generation;
         for pane in &panes {
             pane.update(cx, |pane, cx| {
                 pane.set_layout_animating(true, defer_pty, cx);
@@ -9271,16 +9570,29 @@ impl WorkspaceView {
             cx.background_executor()
                 .timer(Duration::from_millis(1200))
                 .await;
-            let _ = this.update(cx, WorkspaceView::finish_pane_layout_animation);
+            let _ = this.update(cx, |this, cx| {
+                this.finish_pane_layout_animation(generation, cx);
+            });
         })
         .detach();
     }
 
-    fn finish_pane_layout_animation(&mut self, cx: &mut Context<Self>) {
+    fn finish_pane_layout_animation(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.layout_animation_generation {
+            // A stale fallback from a previous motion; never finish the current one.
+            return;
+        }
         if !self.split_layout_animating {
             return;
         }
+        if self.pane_transition.is_some() {
+            // The 1200 ms fallback must not clear the target widths while the card is still
+            // moving. Snap the morph first; its finish calls back into this function.
+            self.finish_pane_transition(cx);
+            return;
+        }
         self.split_layout_animating = false;
+        self.pane_header_frozen_widths.clear();
         self.finalize_pending_pane_closes(cx);
         let panes: Vec<Entity<PaneView>> = self
             .tabs
@@ -9310,6 +9622,7 @@ impl WorkspaceView {
             if tab.floating.map(|floating| floating.pane_id) == Some(focused) {
                 tab.floating = None;
                 self.floating_drag = None;
+                self.pane_transition = None;
             }
         }
         // A second close while one is still animating would retarget the same axes and resurrect
@@ -9338,7 +9651,8 @@ impl WorkspaceView {
             if let Some(pane) = &pane {
                 pane.update(cx, |pane, _| pane.close_session());
             }
-            self.pane_opacity.remove(&pane_id);
+            self.pane_reveal.remove(&pane_id);
+            self.pane_header_frozen_widths.remove(&pane_id);
             self.pane_controls_opacity.remove(&pane_id);
             self.pane_bounds.borrow_mut().remove(&pane_id);
             self.sync_tab_activity(cx);
@@ -9397,6 +9711,7 @@ impl WorkspaceView {
         // Horizontal close defers PTY geometry to the published target: the survivor wraps once
         // while its card grows. A vertical close leaves the columns unchanged and keeps the live,
         // debounced row reflow, so the composer moves monotonically instead of pinning at settle.
+        self.freeze_pane_header_widths();
         self.begin_pane_layout_animation(window, cx, horizontal);
         if let Some(pane) = &pane {
             pane.update(cx, |pane, cx| pane.set_layout_animating(true, true, cx));
@@ -9437,7 +9752,8 @@ impl WorkspaceView {
                     pane.update(cx, |pane, cx| pane.set_layout_animating(false, false, cx));
                 }
             }
-            self.pane_opacity.remove(&transition.pane_id);
+            self.pane_reveal.remove(&transition.pane_id);
+            self.pane_header_frozen_widths.remove(&transition.pane_id);
             self.pane_controls_opacity.remove(&transition.pane_id);
             self.pane_close_opacity.remove(&transition.pane_id);
             self.pane_bounds.borrow_mut().remove(&transition.pane_id);
@@ -9474,32 +9790,85 @@ impl WorkspaceView {
         if tab.pane_count() <= 1 {
             return;
         }
-        // Maximize and float are mutually exclusive: docking first puts the floating leaf back
-        // into the tiled layout before the maximize springs are seeded.
-        self.dock_floating_pane();
+        if self.pane_transition.is_some() {
+            // A second click during the ~200 ms morph is ignored instead of snapping.
+            return;
+        }
+        // Maximize and float are mutually exclusive. A floating pane zooms as a card and keeps
+        // its restore rectangle; a tiled pane uses the same rectangle transition as float/dock.
+        if tab.floating.is_some() {
+            self.toggle_floating_zoom(window, cx);
+            return;
+        }
+        let focused = tab.group.focused();
+        let restoring = tab.maximized == Some(focused);
+        self.start_maximize_transition(focused, restoring, window, cx);
+    }
+
+    /// Animate a tiled pane between its split rectangle and the whole tab body.
+    ///
+    /// This reuses the float/dock transition: every leaf gets a start and target rectangle and the
+    /// moving pane is painted last. A maximize sets the target state immediately, so the ⤢ icon is
+    /// accent from the click, and the other panes stay behind the growing card until it covers them.
+    fn start_maximize_transition(
+        &mut self,
+        pane_id: PaneId,
+        restoring: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (body_width, body_height) = self.floating_body_size();
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let focused = tab.group.focused();
-        let restoring = tab.maximized == Some(focused);
-        let root = restoring.then(|| tab.group.root().clone());
-        if let Some(root) = root {
-            let mut seeds = Vec::new();
-            seed_restore_springs(&root, focused, &mut seeds);
-            let config = close_config();
-            for (split_id, index, start) in seeds {
-                self.split_motion
-                    .insert((split_id, index), SpringValue::new(start, config));
-            }
-        }
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let tab_id = tab.id;
+        let root = tab.group.root().clone();
+        let tiled: HashMap<PaneId, FloatingRect> =
+            layout_leaf_rects(&root, px(body_width), px(body_height))
+                .into_iter()
+                .collect();
+        let Some(pane_rect) = tiled.get(&pane_id).copied() else {
             return;
         };
-        tab.maximized = if restoring { None } else { Some(focused) };
-        if restoring {
-            self.publish_split_target_widths(self.active_tab, cx);
-            self.begin_pane_layout_animation(window, cx, true);
+        let body_rect = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: body_width,
+            height: body_height,
+        };
+        let (start_rects, target_rects) =
+            maximize_transition_rects(&tiled, pane_id, body_rect, restoring);
+        let widths: HashMap<PaneId, Pixels> = target_rects
+            .iter()
+            .map(|(id, rect)| (*id, px((rect.width - PANE_CARD_BORDER_SPAN).max(1.0))))
+            .collect();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            // The target state drives the icon accent and the settled render; the transition layer
+            // still paints every pane, so the others remain visible while the card expands.
+            tab.maximized = if restoring { None } else { Some(pane_id) };
+            let _ = tab.group.set_focused(pane_id);
         }
+        self.apply_layout_target_widths(self.active_tab, &widths, None, cx);
+        self.begin_pane_layout_animation(window, cx, true);
+        let mut progress = SpringValue::new(0.0, floating_config());
+        progress.set_target(1.0, false);
+        self.pane_transition = Some(PaneTransition {
+            tab_id,
+            pane_id,
+            kind: if restoring {
+                PaneTransitionKind::Restore
+            } else {
+                PaneTransitionKind::Maximize
+            },
+            start_rect: if restoring { body_rect } else { pane_rect },
+            target_rect: if restoring { pane_rect } else { body_rect },
+            target_zoomed: false,
+            start_rects: Rc::new(start_rects),
+            target_rects: Rc::new(target_rects),
+            progress,
+        });
+        self.floating_drag = None;
+        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -13728,6 +14097,7 @@ impl WorkspaceView {
     }
 
     fn render_tab_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.step_pane_transition(window, cx);
         let Some(index) = self.tabs.get(self.active_tab).map(|_| self.active_tab) else {
             return div().into_any_element();
         };
@@ -13743,17 +14113,38 @@ impl WorkspaceView {
         // Maximize and float are mutually exclusive; toggling maximize docks first, so a stale
         // floating entry never competes with the maximized leaf.
         let floating = self.active_floating_pane().filter(|_| maximized.is_none());
-        let body = self.render_split_node(
-            &root,
-            focused,
-            maximized,
-            floating.map(|floating| floating.pane_id),
-            chrome,
-            window,
-            cx,
-        );
-        let floating_card =
-            floating.map(|floating| self.render_floating_pane(floating, focused, window, cx));
+        let zoom = self.config.appearance.zoom;
+        let transition = self.pane_transition.as_ref().map(|transition| {
+            (
+                transition.pane_id,
+                transition.kind,
+                transition.progress.position().clamp(0.0, 1.0),
+                Rc::clone(&transition.start_rects),
+                Rc::clone(&transition.target_rects),
+            )
+        });
+        let (body, floating_card) =
+            if let Some((pane_id, kind, progress, starts, targets)) = transition {
+                (
+                    self.render_pane_transition_body(
+                        pane_id, kind, progress, &starts, &targets, focused, zoom, window, cx,
+                    ),
+                    None,
+                )
+            } else {
+                let body = self.render_split_node(
+                    &root,
+                    focused,
+                    maximized,
+                    floating.map(|floating| floating.pane_id),
+                    chrome,
+                    window,
+                    cx,
+                );
+                let floating_card = floating
+                    .map(|floating| self.render_floating_pane(floating, focused, window, cx));
+                (body, floating_card)
+            };
         if !self.pending_pane_closes.is_empty() {
             window.request_animation_frame();
         }
@@ -13830,6 +14221,7 @@ impl WorkspaceView {
                     pane.clone(),
                     *pane_id == focused,
                     chrome,
+                    None,
                     window,
                     cx,
                 )
@@ -13882,6 +14274,7 @@ impl WorkspaceView {
                     0.0005
                 };
                 if self.split_layout_animating
+                    && self.pane_transition.is_none()
                     && self
                         .split_motion
                         .values()
@@ -13895,7 +14288,7 @@ impl WorkspaceView {
                     // Flush PTY geometry while the divider still has a few pixels to travel.
                     // Flushing exactly on the settled frame made the deferred reflow land after
                     // the motion stopped, which is the visible completion jerk from 148.
-                    self.finish_pane_layout_animation(cx);
+                    self.finish_pane_layout_animation(self.layout_animation_generation, cx);
                 }
                 let mut container = div()
                     .flex()
@@ -13918,6 +14311,10 @@ impl WorkspaceView {
                             && !split_node_is_floating(child, floating)
                     })
                     .count();
+                // A floating leaf is skipped here: the card is painted as an absolute overlay.
+                // During a geometry motion the whole body is painted from interpolated
+                // rectangles instead (see `render_pane_transition_body`), so the tiled path
+                // always runs at its settled geometry and has no per-frame slot special cases.
                 let mut visible_children = 0usize;
                 for (index, child) in children.iter().enumerate() {
                     if maximized.is_some_and(|pane| !split_node_contains(child, pane)) {
@@ -14067,6 +14464,10 @@ impl WorkspaceView {
         pane: Entity<PaneView>,
         active: bool,
         chrome: bool,
+        // Live geometry motion (float/dock/zoom/maximize) passes the card's current width so the
+        // header adapts every frame and its right block can never leave the card. A closing card
+        // keeps its pre-close content size separately.
+        header_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -14076,14 +14477,17 @@ impl WorkspaceView {
             .iter()
             .find(|transition| transition.pane_id == pane_id)
             .copied();
+        // Focus changes are instant, as in the reference: the active pane is at full brightness and
+        // the inactive dim is immediate. Only a freshly split pane has a short birth fade so the
+        // terminal does not pop into an opening slot.
         let target_opacity = if active { 1.0 } else { 0.58 };
-        let opacity = self
-            .pane_opacity
-            .entry(pane_id)
-            .or_insert_with(|| SpringValue::new(target_opacity, focus_config()));
-        opacity.set_target(target_opacity, reduce_motion);
-        let mut moving = opacity.step(reduce_motion);
-        let content_opacity = opacity.position().clamp(0.0, 1.0);
+        let mut moving = false;
+        let reveal = self.pane_reveal.get_mut(&pane_id).map_or(1.0, |reveal| {
+            reveal.set_target(1.0, reduce_motion);
+            moving |= reveal.step(reduce_motion);
+            reveal.position().clamp(0.0, 1.0)
+        });
+        let content_opacity = target_opacity * reveal;
         let mut card_opacity = 1.0;
         if closing.is_some() {
             let close = self
@@ -14107,9 +14511,9 @@ impl WorkspaceView {
         let index = self.active_tab;
         let bounds_map = Rc::clone(&self.pane_bounds);
         let hovered = self.hovered_pane == Some(pane_id);
-        // The right-side header controls are focused-pane chrome: a split dims the pane that
-        // shifts away and a close lights up the survivor. Drive them with a spring instead of a
-        // boolean so the buttons fade in and out with the same focus rhythm as the title.
+        // The terminal dim is instant, but the right-side header chrome keeps its focus fade: the
+        // whole block (git chip, mode label and buttons) fades as one unit. It stays mounted at
+        // zero opacity, so showing it never reflows the title/path and it cannot pop in steps.
         let show_controls = (active || hovered) && closing.is_none();
         let controls_target = if show_controls { 1.0 } else { 0.0 };
         let controls = self
@@ -14127,10 +14531,20 @@ impl WorkspaceView {
         // title is always present and dimmed with the inactive content; the right-side controls
         // stay hidden on an inactive, non-hovered pane and while the card is closing.
         let frozen_size = closing.and_then(|transition| transition.content_size);
-        let frozen_width = closing
-            .filter(|transition| transition.axis.is_horizontal())
-            .and(frozen_size)
-            .map(|size| size.width);
+        let frozen_width = if header_width.is_some() {
+            // A live geometry motion gives the header its current card width, so the fit cascade
+            // and the right block always stay inside the shrinking/growing card.
+            None
+        } else {
+            closing
+                .filter(|transition| transition.axis.is_horizontal())
+                .and(frozen_size)
+                .map(|size| size.width)
+                // A split/close header keeps its pre-motion width for the whole animation and is
+                // clipped by the moving card, then re-lays out once at settle. The terminal content
+                // already reflowed at t=0; this is the Rex contract (content first, chrome last).
+                .or_else(|| self.pane_header_frozen_widths.get(&pane_id).copied())
+        };
         let floating = self
             .active_floating_pane()
             .is_some_and(|floating| floating.pane_id == pane_id);
@@ -14146,6 +14560,7 @@ impl WorkspaceView {
                     content_opacity
                 },
                 frozen_width,
+                header_width,
                 floating,
                 zoom,
                 cx,
@@ -14238,6 +14653,120 @@ impl WorkspaceView {
         .into_any_element()
     }
 
+    /// Paint the tab body during a float, dock, zoom or maximize motion.
+    ///
+    /// Every leaf is rendered at `lerp(start, target, progress)`, so the floating card and the
+    /// tiled survivors move on the same progress with all four edges. This avoids the flex-slot
+    /// approximation, where the card and the neighbour could follow different curves and visibly
+    /// detach from each other. Only the moving pane gets the lifted card chrome; the shadow fades
+    /// with the motion so the last frame is already the normal tiled card.
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_transition_body(
+        &mut self,
+        pane_id: PaneId,
+        kind: PaneTransitionKind,
+        progress: f32,
+        start_rects: &HashMap<PaneId, FloatingRect>,
+        target_rects: &HashMap<PaneId, FloatingRect>,
+        focused: PaneId,
+        zoom: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return div().into_any_element();
+        };
+        let panes = tab.panes();
+        let mut layer = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden();
+        // The moving pane is painted last so it stays above the neighbours while it lands.
+        let mut ordered: Vec<(PaneId, Entity<PaneView>)> = panes
+            .iter()
+            .filter(|(id, _)| *id != pane_id)
+            .cloned()
+            .collect();
+        if let Some(moving) = panes.iter().find(|(id, _)| *id == pane_id) {
+            ordered.push(moving.clone());
+        }
+        for (id, pane) in ordered {
+            let Some(target) = target_rects.get(&id).copied() else {
+                continue;
+            };
+            let start = start_rects.get(&id).copied().unwrap_or(target);
+            let rect = lerp_floating_rect(start, target, progress);
+            let is_moving = id == pane_id;
+            let floating_chrome = is_moving
+                && matches!(
+                    kind,
+                    PaneTransitionKind::Float | PaneTransitionKind::Dock | PaneTransitionKind::Zoom
+                );
+            // The header lives inside the card border(s), so its live width is the rectangle width
+            // minus the border the card actually paints. Passing the outer width would push the
+            // close button a couple of pixels under the clip during the motion.
+            let header_width = px((rect.width
+                - if floating_chrome {
+                    PANE_CARD_BORDER_SPAN + FLOATING_CARD_BORDER_SPAN
+                } else {
+                    PANE_CARD_BORDER_SPAN
+                })
+            .max(1.0));
+            let mut slot = div()
+                .absolute()
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.width))
+                .h(px(rect.height))
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden();
+            if floating_chrome {
+                let lift = match kind {
+                    PaneTransitionKind::Float => Some(progress),
+                    PaneTransitionKind::Dock => Some(1.0 - progress),
+                    // Zoom never leaves the floating state, so the card keeps its shadow.
+                    PaneTransitionKind::Zoom => Some(1.0),
+                    // Maximize/Restore is tiled geometry: the normal card grows over its
+                    // neighbours and needs no floating chrome.
+                    PaneTransitionKind::Maximize | PaneTransitionKind::Restore => None,
+                };
+                if let Some(lift) = lift {
+                    slot = slot
+                        .occlude()
+                        .rounded(px(10.0 * zoom))
+                        .border_1()
+                        .border_color(rgba_opacity(Palette::foreground(), 0.14))
+                        .shadow(vec![
+                            BoxShadow::new(
+                                px(0.0),
+                                px(12.0 * zoom),
+                                hsla(0.0, 0.0, 0.0, 0.62 * lift),
+                            )
+                            .blur_radius(px(32.0 * zoom))
+                            .spread_radius(px(2.0 * zoom)),
+                        ])
+                        .bg(Palette::surface_raised());
+                }
+            }
+            layer = layer.child(slot.child(self.render_pane_card(
+                id,
+                pane,
+                id == focused,
+                true,
+                Some(header_width),
+                window,
+                cx,
+            )));
+        }
+        layer.into_any_element()
+    }
+
     /// Paint the floating pane as a card above the tiled layout.
     ///
     /// The leaf keeps its slot in the split tree (so ids, focus and the pane entity survive a
@@ -14275,7 +14804,7 @@ impl WorkspaceView {
         };
         let zoom = self.config.appearance.zoom;
         let active = pane_id == focused;
-        let card = self.render_pane_card(pane_id, pane, active, true, window, cx);
+        let card = self.render_pane_card(pane_id, pane, active, true, None, window, cx);
         let resize = div()
             .id((
                 "floating-pane-resize",
@@ -14306,9 +14835,19 @@ impl WorkspaceView {
             .top(px(rect.y))
             .w(px(rect.width))
             .h(px(rect.height))
+            // The card is an overlay, not part of the tiled flex row. Occluding it keeps the
+            // background pane from receiving the mouse-down/move that started a header drag,
+            // which otherwise selected text and scrolled the terminal underneath.
+            .occlude()
             .rounded(px(10.0 * zoom))
-            .shadow_lg()
-            .bg(Palette::surface())
+            .border_1()
+            .border_color(rgba_opacity(Palette::foreground(), 0.14))
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(12.0 * zoom), hsla(0.0, 0.0, 0.0, 0.62))
+                    .blur_radius(px(32.0 * zoom))
+                    .spread_radius(px(2.0 * zoom)),
+            ])
+            .bg(Palette::surface_raised())
             .overflow_hidden()
             .child(card)
             .child(resize)
@@ -14324,6 +14863,7 @@ impl WorkspaceView {
         controls_opacity: f32,
         content_opacity: f32,
         frozen_width: Option<Pixels>,
+        header_width: Option<Pixels>,
         floating: bool,
         zoom: f32,
         cx: &mut Context<Self>,
@@ -14376,6 +14916,9 @@ impl WorkspaceView {
         let leaf_status = connection_id
             .as_deref()
             .and_then(|connection_id| self.ssh_connection_status.get(connection_id).copied());
+        // At the filesystem root the directory name and the cwd chip are both `/`. Rendering
+        // both produced the `>_ / /` header; keep one separator.
+        let title_matches_cwd = cwd == title;
         let (title, _) = tail_tab_title(&title, 28);
         // Keep the full cwd: the header's `text_ellipsis_start` trims the front and keeps the
         // visible tail. Pre-truncating the string here removed the ellipsis entirely and made a
@@ -14385,17 +14928,26 @@ impl WorkspaceView {
         // Width cascade. The same thresholds drive active, hovered and inactive headers, so a
         // narrow pane never gains a chip or button on hover and never loses the close button off
         // the right edge. Values are scaled with the interface zoom.
-        let pane_width = frozen_width
-            .or_else(|| {
-                self.pane_bounds
-                    .borrow()
-                    .get(&pane_id)
-                    .map(|bounds| bounds.size.width)
-            })
-            .map_or(0.0, f32::from);
+        // The fit cascade freezes at the pre-motion width for the whole geometry motion, while the
+        // header itself is laid out at the card's live width so its right side stays attached to
+        // the card edge as the card grows. A pane born by a split has no pre-motion width; it is
+        // frozen at its settled width, so it fades in fully formed instead of gaining chips as it
+        // expands. Both paths change in exactly one step, when the motion settles.
+        let live_width = header_width.or_else(|| {
+            self.pane_bounds
+                .borrow()
+                .get(&pane_id)
+                .map(|bounds| bounds.size.width)
+        });
+        let pane_width = frozen_width.or(live_width).map_or(0.0, f32::from);
+        let layout_width = match (frozen_width, live_width) {
+            (Some(frozen), Some(live)) => Some(frozen.max(live)),
+            (Some(frozen), None) => Some(frozen),
+            (None, live) => live,
+        };
         let fit = pane_header_fit(pane_width, zoom);
         let show_prompt = fit.prompt;
-        let show_path = fit.path;
+        let show_path = fit.path && !title_matches_cwd;
         let show_git = fit.git;
         let show_status = fit.status;
         let show_restored = fit.restored && restored_context.is_some();
@@ -14408,11 +14960,15 @@ impl WorkspaceView {
         // the chip until the first prompt reports the directory the shell actually uses.
         let git_badge = git_badge.filter(|_| bootstrap_ready).filter(|_| show_git);
         let running = running && show_status;
-        let maximized = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.maximized == Some(pane_id));
-        let button_opacity = (if active { 0.82 } else { 0.52 }) * controls_opacity;
+        let maximized = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            tab.maximized == Some(pane_id)
+                || tab
+                    .floating
+                    .is_some_and(|floating| floating.pane_id == pane_id && floating.zoomed)
+        });
+        // Focus fading is applied once on the right block; the icons only carry their base
+        // active/inactive weight, so the fade is not squared.
+        let button_opacity = if active { 0.82 } else { 0.52 };
         let icon = |data: &'static [u8],
                     id: (&'static str, usize),
                     action: PaneHeaderAction,
@@ -14450,7 +15006,19 @@ impl WorkspaceView {
                         this.toggle_floating_pane(pane_id, window, cx);
                     }
                     PaneHeaderAction::Maximize => {
-                        this.toggle_maximize_pane(&ToggleMaximizePane, window, cx);
+                        // The icon belongs to this pane; make it the focused one first so a
+                        // maximize from a non-focused header still targets the pane that was
+                        // clicked, like the close button already does.
+                        this.focus_pane_in_tab(index, pane_id, window, cx);
+                        let floats = this.tabs.get(this.active_tab).is_some_and(|tab| {
+                            tab.floating
+                                .is_some_and(|floating| floating.pane_id == pane_id)
+                        });
+                        if floats {
+                            this.toggle_floating_zoom(window, cx);
+                        } else {
+                            this.toggle_maximize_pane(&ToggleMaximizePane, window, cx);
+                        }
                     }
                     PaneHeaderAction::Close => {
                         this.focus_pane_in_tab(index, pane_id, window, cx);
@@ -14465,8 +15033,8 @@ impl WorkspaceView {
             .flex()
             .flex_row()
             .items_center()
-            .when(frozen_width.is_none(), gpui::Styled::w_full)
-            .when_some(frozen_width, gpui::Styled::w)
+            .when(layout_width.is_none(), gpui::Styled::w_full)
+            .when_some(layout_width, gpui::Styled::w)
             .h(px(28.0 * zoom))
             .flex_shrink_0()
             .overflow_hidden()
@@ -14600,16 +15168,20 @@ impl WorkspaceView {
                         )
                     }),
             )
-            .when(controls_opacity > 0.001, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .justify_end()
-                        .when_some(git_badge, |this, badge| {
+            // The entire right block fades as one unit with focus. Keeping it mounted (hidden at
+            // zero opacity) means the git chip, the mode label and the buttons never pop in or out
+            // separately, and focus changes cannot reflow the title/path.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .opacity(controls_opacity)
+                    .when(controls_opacity <= 0.001, gpui::Styled::invisible)
+                    .when_some(git_badge, |this, badge| {
                             this.child(
                                 div()
                                     .id((
@@ -14850,7 +15422,7 @@ impl WorkspaceView {
                                 usize::try_from(pane_id.0).unwrap_or(usize::MAX),
                             ),
                             PaneHeaderAction::Float,
-                            None,
+                            floating.then_some(Palette::accent()),
                             cx,
                         )))
                         .when(show_maximize, |this| this.child(icon(
@@ -14875,8 +15447,7 @@ impl WorkspaceView {
                             None,
                             cx,
                         )),
-                )
-            })
+            )
             .into_any_element()
     }
 
@@ -14960,51 +15531,302 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.get(self.active_tab).is_none() {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.group.pane(pane_id).is_none() {
             return;
         }
-        if self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|tab| tab.floating)
-            .map(|floating| floating.pane_id)
-            == Some(pane_id)
+        if tab
+            .floating
+            .is_some_and(|floating| floating.pane_id == pane_id)
         {
+            self.start_floating_dock(window, cx);
+            return;
+        }
+        // A tab has one floating card. Toggling a different pane settles the old card back into
+        // its existing slot first, then floats the requested leaf.
+        if tab.floating.is_some() {
+            if self.pane_transition.is_some() {
+                self.finish_pane_transition(cx);
+            }
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.floating = None;
             }
             self.floating_drag = None;
-            cx.notify();
+        }
+        self.start_floating_pane(pane_id, window, cx);
+    }
+
+    /// Turn the focused leaf into a floating card: the card starts exactly over the tiled slot
+    /// and morphs to the default rectangle while the slot closes behind it.
+    fn start_floating_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pane_transition.is_some() {
+            self.finish_pane_transition(cx);
+        }
+        let (body_width, body_height) = self.floating_body_size();
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.group.pane(pane_id).is_none() {
             return;
         }
-        let bounds = self
-            .tab_group_bounds
-            .get()
-            .map_or(gpui::size(px(900.0), px(600.0)), |bounds| bounds.size);
-        let max_width = f32::from(bounds.width).max(320.0);
-        let max_height = f32::from(bounds.height).max(200.0);
-        let width = (max_width * 0.68).clamp(320.0, max_width);
-        let height = (max_height * 0.62).clamp(200.0, max_height);
-        let x = ((max_width - width) * 0.5).max(0.0);
-        let y = ((max_height - height) * 0.4).max(0.0);
+        let tab_id = tab.id;
+        let root = tab.group.root().clone();
+        let start_rects: HashMap<PaneId, FloatingRect> =
+            layout_leaf_rects(&root, px(body_width), px(body_height))
+                .into_iter()
+                .collect();
+        let start_rect = start_rects.get(&pane_id).copied().unwrap_or(FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: body_width,
+            height: body_height,
+        });
+        let target_rect = default_floating_rect(body_width, body_height);
+        // The survivors reflow as if the floating leaf were already gone; the floating leaf itself
+        // flies to the card rectangle. Both maps use the one progress, so all four edges of every
+        // pane move together.
+        let mut target_rects: HashMap<PaneId, FloatingRect> =
+            layout_leaf_rects_skipping(&root, px(body_width), px(body_height), Some(pane_id))
+                .into_iter()
+                .collect();
+        target_rects.insert(pane_id, target_rect);
+        // PTY widths come from the same target rectangles the transition paints, so the one reflow
+        // at t = 0 is guaranteed to match the settled visible widths.
+        let widths: HashMap<PaneId, Pixels> = target_rects
+            .iter()
+            .map(|(id, rect)| {
+                let border = if *id == pane_id {
+                    PANE_CARD_BORDER_SPAN + FLOATING_CARD_BORDER_SPAN
+                } else {
+                    PANE_CARD_BORDER_SPAN
+                };
+                (*id, px((rect.width - border).max(1.0)))
+            })
+            .collect();
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.maximized = None;
             let _ = tab.group.set_focused(pane_id);
-        }
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.floating = Some(FloatingPane {
                 pane_id,
-                rect: FloatingRect {
-                    x,
-                    y,
-                    width,
-                    height,
-                },
+                rect: start_rect,
+                zoomed: false,
+                restore_rect: start_rect,
             });
         }
+        self.apply_layout_target_widths(self.active_tab, &widths, None, cx);
+        self.begin_pane_layout_animation(window, cx, true);
+        let mut progress = SpringValue::new(0.0, floating_config());
+        progress.set_target(1.0, false);
+        self.pane_transition = Some(PaneTransition {
+            tab_id,
+            pane_id,
+            kind: PaneTransitionKind::Float,
+            start_rect,
+            target_rect,
+            target_zoomed: false,
+            start_rects: Rc::new(start_rects),
+            target_rects: Rc::new(target_rects),
+            progress,
+        });
         self.floating_drag = None;
-        self.sync_tab_activity(cx);
         self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Dock the floating card at the tiled leaf under its centre. The tree is restructured before
+    /// the first frame so the card can morph into the exact slot it will occupy.
+    fn start_floating_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_transition.is_some() {
+            self.finish_pane_transition(cx);
+        }
+        let (body_width, body_height) = self.floating_body_size();
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(floating) = tab.floating else {
+            return;
+        };
+        let tab_id = tab.id;
+        // Place against what the user actually sees: the floating leaf has no tiled slot, so
+        // measure the tree with that leaf skipped.
+        let leaves = layout_leaf_rects_skipping(
+            tab.group.root(),
+            px(body_width),
+            px(body_height),
+            Some(floating.pane_id),
+        );
+        let mut start_rects: HashMap<PaneId, FloatingRect> = leaves.iter().copied().collect();
+        start_rects.insert(floating.pane_id, floating.rect);
+        let dock_target = floating_dock_target(floating.rect, &leaves);
+        let (target_rects, widths) = if let Some((target, axis, before)) = dock_target {
+            let docked = self.tabs.get_mut(self.active_tab).is_some_and(|tab| {
+                if !tab.group.dock_at(floating.pane_id, target, axis, before) {
+                    return false;
+                }
+                tab.maximized = None;
+                true
+            });
+            if !docked {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.floating = None;
+                }
+                self.pane_transition = None;
+                self.floating_drag = None;
+                cx.notify();
+                return;
+            }
+            let Some(tab) = self.tabs.get(self.active_tab) else {
+                return;
+            };
+            (
+                layout_leaf_rects(tab.group.root(), px(body_width), px(body_height))
+                    .into_iter()
+                    .collect::<HashMap<_, _>>(),
+                target_leaf_content_widths(tab.group.root(), px(body_width)),
+            )
+        } else {
+            // The floating leaf is the only pane: no tree to restructure, the card simply
+            // expands back to the body rectangle.
+            let mut widths = HashMap::new();
+            widths.insert(
+                floating.pane_id,
+                px((body_width - PANE_CARD_BORDER_SPAN).max(1.0)),
+            );
+            (
+                HashMap::from([(
+                    floating.pane_id,
+                    FloatingRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: body_width,
+                        height: body_height,
+                    },
+                )]),
+                widths,
+            )
+        };
+        // The dock restructures the tree, so springs for the old child indices are meaningless.
+        self.split_motion.clear();
+        let Some(target_rect) = target_rects.get(&floating.pane_id).copied() else {
+            return;
+        };
+        let start_rect = floating.rect;
+        self.apply_layout_target_widths(self.active_tab, &widths, None, cx);
+        self.begin_pane_layout_animation(window, cx, true);
+        let mut progress = SpringValue::new(0.0, floating_config());
+        progress.set_target(1.0, false);
+        self.pane_transition = Some(PaneTransition {
+            tab_id,
+            pane_id: floating.pane_id,
+            kind: PaneTransitionKind::Dock,
+            start_rect,
+            target_rect,
+            target_zoomed: false,
+            start_rects: Rc::new(start_rects),
+            target_rects: Rc::new(target_rects),
+            progress,
+        });
+        self.floating_drag = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn floating_body_size(&self) -> (f32, f32) {
+        self.tab_group_bounds
+            .get()
+            .map_or((900.0, 600.0), |bounds| {
+                (
+                    f32::from(bounds.size.width).max(320.0),
+                    f32::from(bounds.size.height).max(200.0),
+                )
+            })
+    }
+
+    /// Advance the geometry morph once per frame.
+    fn step_pane_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut transition) = self.pane_transition.take() else {
+            return;
+        };
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == transition.tab_id) else {
+            return;
+        };
+        // The morph belongs to the tab body that painted it. Settle it if the user switches tabs
+        // mid-flight instead of leaking this geometry into another tab's render.
+        if tab_index != self.active_tab {
+            self.pane_transition = Some(transition);
+            self.finish_pane_transition(cx);
+            return;
+        }
+        let reduce_motion = self.config.appearance.reduced_motion;
+        let moving = transition.progress.step(reduce_motion);
+        let progress = transition.progress.position().clamp(0.0, 1.0);
+        let rect = lerp_floating_rect(transition.start_rect, transition.target_rect, progress);
+        if let Some(floating) = self
+            .tabs
+            .get_mut(tab_index)
+            .and_then(|tab| tab.floating.as_mut())
+            && floating.pane_id == transition.pane_id
+        {
+            floating.rect = rect;
+        }
+        self.pane_transition = Some(transition);
+        if moving {
+            // `SpringValue` already clamps each step to one display frame, so a slow first frame
+            // cannot swallow the motion. Notify the root as well: a child-only invalidation can
+            // otherwise miss a frame while the absolute transition body is rebuilding.
+            window.request_animation_frame();
+            cx.notify();
+        } else {
+            self.finish_pane_transition(cx);
+        }
+    }
+
+    /// Snap the morph to its target and hand geometry back to the normal layout path.
+    fn finish_pane_transition(&mut self, cx: &mut Context<Self>) {
+        let Some(transition) = self.pane_transition.take() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == transition.tab_id) {
+            match transition.kind {
+                PaneTransitionKind::Float => {
+                    tab.floating = Some(FloatingPane {
+                        pane_id: transition.pane_id,
+                        rect: transition.target_rect,
+                        zoomed: false,
+                        restore_rect: transition.target_rect,
+                    });
+                }
+                PaneTransitionKind::Dock => {
+                    tab.floating = None;
+                }
+                PaneTransitionKind::Zoom => {
+                    let restore_rect = if transition.target_zoomed {
+                        transition.start_rect
+                    } else {
+                        tab.floating
+                            .map_or(transition.target_rect, |f| f.restore_rect)
+                    };
+                    tab.floating = Some(FloatingPane {
+                        pane_id: transition.pane_id,
+                        rect: transition.target_rect,
+                        zoomed: transition.target_zoomed,
+                        restore_rect,
+                    });
+                }
+                // The target maximized state was set when the motion started so the icon lit up
+                // on the click; the normal render already matches it on the settle frame.
+                PaneTransitionKind::Maximize | PaneTransitionKind::Restore => {}
+            }
+        }
+        self.floating_drag = None;
+        self.finish_pane_layout_animation(self.layout_animation_generation, cx);
         cx.notify();
     }
 
@@ -15013,7 +15835,83 @@ impl WorkspaceView {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.floating = None;
             self.floating_drag = None;
+            self.pane_transition = None;
         }
+    }
+
+    /// Expand a floating card to the whole tab body (or return it to its floating rectangle).
+    ///
+    /// The card stays a floating pane; only its rectangle changes, so ⤢ never re-parents the leaf
+    /// and the return trip always lands on the same coordinates.
+    fn toggle_floating_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_transition.is_some() {
+            return;
+        }
+        let (body_width, body_height) = self.floating_body_size();
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(floating) = tab.floating else {
+            return;
+        };
+        let tab_id = tab.id;
+        let body_rect = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: body_width,
+            height: body_height,
+        };
+        // Keep other panes on screen behind the card; the card simply grows over them.
+        let root = tab.group.root().clone();
+        let mut start_rects: HashMap<PaneId, FloatingRect> = layout_leaf_rects_skipping(
+            &root,
+            px(body_width),
+            px(body_height),
+            Some(floating.pane_id),
+        )
+        .into_iter()
+        .collect();
+        start_rects.insert(floating.pane_id, floating.rect);
+        let zoomed = !floating.zoomed;
+        let target_rect = if zoomed {
+            body_rect
+        } else {
+            floating.restore_rect
+        };
+        // Light the maximize icon on the click, like the float icon stays lit while the pane
+        // floats; the rectangle catches up over the next ~200 ms.
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(floating) = tab.floating.as_mut()
+        {
+            floating.zoomed = zoomed;
+            if zoomed {
+                floating.restore_rect = floating.rect;
+            }
+        }
+        let mut target_rects = start_rects.clone();
+        target_rects.insert(floating.pane_id, target_rect);
+        let mut widths = HashMap::new();
+        widths.insert(
+            floating.pane_id,
+            px((target_rect.width - PANE_CARD_BORDER_SPAN - FLOATING_CARD_BORDER_SPAN).max(1.0)),
+        );
+        self.apply_layout_target_widths(self.active_tab, &widths, None, cx);
+        self.begin_pane_layout_animation(window, cx, true);
+        let mut progress = SpringValue::new(0.0, floating_config());
+        progress.set_target(1.0, false);
+        self.pane_transition = Some(PaneTransition {
+            tab_id,
+            pane_id: floating.pane_id,
+            kind: PaneTransitionKind::Zoom,
+            start_rect: floating.rect,
+            target_rect,
+            target_zoomed: zoomed,
+            start_rects: Rc::new(start_rects),
+            target_rects: Rc::new(target_rects),
+            progress,
+        });
+        self.floating_drag = None;
+        cx.notify();
     }
 
     fn active_floating_pane(&self) -> Option<FloatingPane> {
@@ -15021,11 +15919,26 @@ impl WorkspaceView {
     }
 
     fn begin_floating_drag(&mut self, pane_id: PaneId, pointer: Point<Pixels>, resizing: bool) {
-        let Some(floating) = self.active_floating_pane() else {
+        if self.pane_transition.is_some() {
+            return;
+        }
+        let Some(mut floating) = self.active_floating_pane() else {
             return;
         };
         if floating.pane_id != pane_id {
             return;
+        }
+        // Dragging or resizing a zoomed card starts from its saved floating rectangle, not from
+        // the full-body zoom rectangle, so the gesture always feels like picking the card up.
+        if floating.zoomed {
+            floating.rect = floating.restore_rect;
+            floating.zoomed = false;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab)
+                && let Some(active) = tab.floating.as_mut()
+            {
+                active.rect = floating.rect;
+                active.zoomed = false;
+            }
         }
         self.floating_drag = Some(FloatingDragState {
             pane_id,
@@ -20384,14 +21297,17 @@ fn floating_from_persisted(state: &PersistedTabState) -> Option<FloatingPane> {
             .iter()
             .position(|pane| pane.pane_key == floating.pane_key)?
     };
+    let rect = FloatingRect {
+        x: floating.x,
+        y: floating.y,
+        width: floating.width,
+        height: floating.height,
+    };
     Some(FloatingPane {
         pane_id: PaneId((index + 1) as u64),
-        rect: FloatingRect {
-            x: floating.x,
-            y: floating.y,
-            width: floating.width,
-            height: floating.height,
-        },
+        rect,
+        zoomed: false,
+        restore_rect: rect,
     })
 }
 
@@ -23791,16 +24707,18 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, PaneId, SettingsSection, SshTabPresence, TabColor,
-        ai_provider_selection_label, closing_divider_factor, displayed_ssh_host_platform,
-        ellipsize_middle, ellipsize_tab_title_with, floating_from_persisted, floating_moved_rect,
-        floating_resized_rect, focused_pane_tab_title, format_bytes, hosts_grid_card_width,
-        hosts_grid_columns, human_bytes, inferred_ssh_host_platform, layout_batch_key,
-        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout,
-        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, side_panel_visible_for_terminal_surface, split_axis_child_widths,
-        split_grow_factors, ssh_host_matches_query, ssh_host_platform_from_remote,
-        ssh_presence_status, tab_slot_width, tail_tab_title, vertical_tab_drop_index,
+        FloatingRect, PaneId, SettingsSection, SplitAxis, SshTabPresence, TabColor,
+        ai_provider_selection_label, closing_divider_factor, default_floating_rect,
+        displayed_ssh_host_platform, ellipsize_middle, ellipsize_tab_title_with,
+        floating_dock_target, floating_from_persisted, floating_moved_rect, floating_resized_rect,
+        focused_pane_tab_title, format_bytes, hosts_grid_card_width, hosts_grid_columns,
+        human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
+        maximize_transition_rects, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
+        persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
+        resolved_ssh_host_platform, settings_section_matches,
+        side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
+        tail_tab_title, vertical_tab_drop_index,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -24653,6 +25571,139 @@ mod tests {
             persisted_split_kind_conflict(&local).is_none(),
             "local leaves may use different working directories"
         );
+    }
+
+    #[test]
+    fn floating_dock_side_follows_the_card_centre() {
+        let leaf = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        let leaves = [(PaneId(1), leaf)];
+        let card = |x: f32, y: f32| FloatingRect {
+            x,
+            y,
+            width: 300.0,
+            height: 200.0,
+        };
+        // Left and right of the horizontal centre band.
+        assert_eq!(
+            floating_dock_target(card(50.0, 200.0), &leaves),
+            Some((PaneId(1), SplitAxis::Horizontal, true))
+        );
+        assert_eq!(
+            floating_dock_target(card(650.0, 200.0), &leaves),
+            Some((PaneId(1), SplitAxis::Horizontal, false))
+        );
+        // The outer vertical quarter docks above and below.
+        assert_eq!(
+            floating_dock_target(card(350.0, -40.0), &leaves),
+            Some((PaneId(1), SplitAxis::Vertical, true))
+        );
+        assert_eq!(
+            floating_dock_target(card(350.0, 420.0), &leaves),
+            Some((PaneId(1), SplitAxis::Vertical, false))
+        );
+    }
+
+    #[test]
+    fn floating_dock_uses_the_nearest_leaf_when_the_centre_is_outside() {
+        let left = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 480.0,
+            height: 600.0,
+        };
+        let right = FloatingRect {
+            x: 517.0,
+            y: 0.0,
+            width: 483.0,
+            height: 600.0,
+        };
+        let leaves = [(PaneId(1), left), (PaneId(2), right)];
+        let card = FloatingRect {
+            x: 1400.0,
+            y: 200.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            floating_dock_target(card, &leaves),
+            Some((PaneId(2), SplitAxis::Horizontal, false))
+        );
+        assert_eq!(floating_dock_target(card, &[]), None);
+    }
+
+    #[test]
+    fn floating_rect_interpolates_both_position_and_size() {
+        let start = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        let end = FloatingRect {
+            x: 200.0,
+            y: 100.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert_eq!(lerp_floating_rect(start, end, 0.0), start);
+        assert_eq!(lerp_floating_rect(start, end, 1.0), end);
+        let mid = lerp_floating_rect(start, end, 0.5);
+        assert_eq!(mid.x, 100.0);
+        assert_eq!(mid.y, 50.0);
+        assert_eq!(mid.width, 700.0);
+        assert_eq!(mid.height, 450.0);
+    }
+
+    #[test]
+    fn maximize_and_restore_swap_only_the_moving_rect() {
+        use std::collections::HashMap;
+        let a = PaneId(1);
+        let b = PaneId(2);
+        let left = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 460.5,
+            height: 600.0,
+        };
+        let right = FloatingRect {
+            x: 477.5,
+            y: 0.0,
+            width: 460.5,
+            height: 600.0,
+        };
+        let body = FloatingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 938.0,
+            height: 600.0,
+        };
+        let tiled = HashMap::from([(a, left), (b, right)]);
+
+        let (start, target) = maximize_transition_rects(&tiled, b, body, false);
+        assert_eq!(start[&a], target[&a], "a static neighbour must not move");
+        assert_eq!(start[&b], right);
+        assert_eq!(target[&b], body);
+
+        let (start, target) = maximize_transition_rects(&tiled, b, body, true);
+        assert_eq!(start[&a], target[&a], "a static neighbour must not move");
+        assert_eq!(start[&b], body);
+        assert_eq!(target[&b], right);
+    }
+
+    #[test]
+    fn default_floating_rect_is_centred_and_inside_the_body() {
+        let rect = default_floating_rect(1000.0, 600.0);
+        assert!((rect.width - 580.0).abs() < 1e-3);
+        assert!((rect.height - 348.0).abs() < 1e-3);
+        assert!((rect.x - 210.0).abs() < 1e-3);
+        assert!((rect.y - 100.8).abs() < 1e-3);
+        assert!(rect.x >= 0.0 && rect.x + rect.width <= 1000.0);
+        assert!(rect.y >= 0.0 && rect.y + rect.height <= 600.0);
     }
 
     #[test]

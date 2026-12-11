@@ -141,6 +141,16 @@ pub fn focus_config() -> SpringConfig {
     SpringConfig::new(520.0, 48.0, 1.0)
 }
 
+/// Floating card morph between the docked slot and the floating rectangle.
+///
+/// The reference transition is roughly 170–220 ms. Critical damping keeps the card from
+/// overshooting the slot on dock; it is slightly softer than `close_config` so a large rectangle
+/// change reads as a morph rather than a snap.
+#[must_use]
+pub fn floating_config() -> SpringConfig {
+    SpringConfig::new(420.0, 41.0, 1.0)
+}
+
 /// Palette open/close: fast and without overshoot.
 #[must_use]
 pub fn overlay_config() -> SpringConfig {
@@ -183,6 +193,22 @@ mod tests {
             spring.position()
         );
         assert!(spring.position() >= 0.0, "close spring overshot below zero");
+    }
+
+    #[test]
+    fn floating_spring_crosses_the_morph_in_about_200_ms() {
+        let mut spring = SpringValue::new(0.0, floating_config());
+        spring.set_target(1.0, false);
+        let mut elapsed = 0.0_f32;
+        while !spring.near_target(0.01) && elapsed < 1.0 {
+            spring.advance(1.0 / 60.0);
+            elapsed += 1.0 / 60.0;
+        }
+        assert!(
+            (0.12..=0.35).contains(&elapsed),
+            "float morph took {elapsed:.3}s, outside the Rex-like 120–350 ms window"
+        );
+        assert!(spring.position() >= 0.0 && spring.position() <= 1.0);
     }
 
     #[test]

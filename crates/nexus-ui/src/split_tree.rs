@@ -300,6 +300,48 @@ impl SplitTree {
         }
     }
 
+    /// Move an existing leaf next to `target`, so a floating pane can dock where the user dropped
+    /// it without creating a new session. The leaf keeps its id and entity; only its tree position
+    /// changes. Returns `false` and leaves the tree untouched when either leaf is missing.
+    ///
+    /// A same-orientation parent gets a sibling slot with equal shares; a different orientation
+    /// wraps the target in a new binary axis. This mirrors `split_at`, but takes the entity from
+    /// the existing leaf instead of a freshly spawned pane.
+    pub fn dock_at(
+        &mut self,
+        pane_id: PaneId,
+        target: PaneId,
+        axis: SplitAxis,
+        before: bool,
+    ) -> bool {
+        if pane_id == target || !contains_leaf(&self.root, target) {
+            return false;
+        }
+        let Some(pane) = self.pane(pane_id).cloned() else {
+            return false;
+        };
+        let backup = self.root.clone();
+        let (removed, _) = remove_leaf(&mut self.root, pane_id);
+        if !removed {
+            self.root = backup;
+            return false;
+        }
+        if !insert_existing_leaf(
+            &mut self.root,
+            target,
+            axis,
+            pane_id,
+            &pane,
+            before,
+            &mut self.next_split_id,
+        ) {
+            self.root = backup;
+            return false;
+        }
+        self.focused = pane_id;
+        true
+    }
+
     /// Start an animated close: keep the leaf, give its slot a zero flex target and re-divide
     /// the surviving siblings equally. The caller animates the split springs, then calls
     /// [`Self::remove`] to collapse the leaf and the axis.
@@ -581,6 +623,100 @@ fn replace_leaf(
             false
         }
     }
+}
+
+fn contains_leaf(node: &SplitNode, pane_id: PaneId) -> bool {
+    match node {
+        SplitNode::Leaf { pane_id: id, .. } => *id == pane_id,
+        SplitNode::Axis { children, .. } => {
+            children.iter().any(|child| contains_leaf(child, pane_id))
+        }
+    }
+}
+
+/// Insert an existing leaf next to `target`.
+///
+/// The direct-parent case with the same orientation mirrors `insert_sibling_leaf` and rebalances
+/// the axis to equal shares; every other case wraps the target leaf in a new binary axis. The
+/// target is guaranteed to exist by `dock_at`, which restores its backup if insertion fails.
+fn insert_existing_leaf(
+    node: &mut SplitNode,
+    target: PaneId,
+    axis: SplitAxis,
+    pane_id: PaneId,
+    pane: &Entity<PaneView>,
+    before: bool,
+    next_split_id: &mut u64,
+) -> bool {
+    if matches!(
+        node,
+        SplitNode::Leaf {
+            pane_id: id,
+            ..
+        } if *id == target
+    ) {
+        let old = std::mem::replace(
+            node,
+            SplitNode::Leaf {
+                pane_id,
+                pane: pane.clone(),
+            },
+        );
+        let split_id = SplitId(*next_split_id);
+        *next_split_id = next_split_id.saturating_add(1);
+        let leaf = SplitNode::Leaf {
+            pane_id,
+            pane: pane.clone(),
+        };
+        let children = if before {
+            vec![leaf, old]
+        } else {
+            vec![old, leaf]
+        };
+        *node = SplitNode::Axis {
+            id: split_id,
+            axis,
+            children,
+            flexes: vec![0.5, 0.5],
+        };
+        return true;
+    }
+    let SplitNode::Axis {
+        axis: node_axis,
+        children,
+        flexes,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    if *node_axis == axis
+        && let Some(index) = children.iter().position(|child| {
+            matches!(
+                child,
+                SplitNode::Leaf {
+                    pane_id: child_id,
+                    ..
+                } if *child_id == target
+            )
+        })
+    {
+        let at = index + usize::from(!before);
+        children.insert(
+            at,
+            SplitNode::Leaf {
+                pane_id,
+                pane: pane.clone(),
+            },
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let equal = 1.0 / children.len() as f32;
+        *flexes = vec![equal; children.len()];
+        return true;
+    }
+    children.iter_mut().any(|child| {
+        insert_existing_leaf(child, target, axis, pane_id, pane, before, next_split_id)
+    })
 }
 
 fn remove_leaf(node: &mut SplitNode, target: PaneId) -> (bool, bool) {

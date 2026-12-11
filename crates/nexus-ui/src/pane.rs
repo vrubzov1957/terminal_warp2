@@ -6710,6 +6710,15 @@ impl PaneView {
         cx.notify();
     }
 
+    /// Settled view width published for an in-flight split/close/float motion.
+    ///
+    /// The header uses the pre-motion width instead (see `pane_header_frozen_widths`), so this
+    /// getter is only for diagnostics that need to know whether a target is active.
+    #[must_use]
+    pub fn layout_target_content_width(&self) -> Option<Pixels> {
+        self.layout_target_content_width
+    }
+
     /// Start or finish a layout animation.
     ///
     /// `defer_pty` keeps PTY geometry on the settled target while the springs move (split open,
@@ -7687,8 +7696,13 @@ impl PaneView {
 
     #[must_use]
     pub fn tab_directory_name(&self) -> String {
-        self.effective_cwd()
-            .file_name()
+        let cwd = self.effective_cwd();
+        // A root has no `file_name()`. Returning the whole root token keeps the header honest
+        // (`/` once, not `shell /`), and the header suppresses the duplicate cwd chip.
+        if cwd.parent().is_none() && cwd.has_root() {
+            return cwd.display().to_string();
+        }
+        cwd.file_name()
             .and_then(|name| name.to_str())
             .filter(|value| !value.trim().is_empty())
             .map_or_else(|| self.title(), ToOwned::to_owned)

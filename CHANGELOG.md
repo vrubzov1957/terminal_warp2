@@ -1,3 +1,38 @@
+# Iteration 164 — one rectangle per pane for float, dock, zoom and maximize
+
+- **Float, Dock and Zoom now morph one rectangle per pane.** The previous float/dock mixed an
+  explicit floating-card lerp with a flex-based slot presence, so the card and the survivor
+  followed different curves; a recording showed the card stretching width-first while still
+  floating. Before the first frame, the exact start and target rectangles of every leaf are
+  computed from the split tree, and the tab body renders each leaf at
+  `lerp(start, target, progress)` while the motion runs. All four edges of every pane, including
+  the survivor and the card, move on the same spring. The normal flex path still renders settled
+  frames, and the transition layer exists only for the roughly 200 ms motion.
+- **Smart dock and the return trip are deterministic.** A dock restructures the tree once, then
+  animates every leaf from the geometry the user saw to the geometry the tree will keep; a left
+  half docks left, a right half docks right, and the final frame matches the next tiled frame.
+  A lone floating pane also animates back to the body instead of snapping.
+- **`⤢` on a floating card zooms the card itself.** The pane stays floating; its rectangle
+  animates to the whole tab body and back to the stored floating rectangle, and the maximize icon
+  is accent while zoomed. The float icon keeps its accent. Dragging or resizing ends the zoom
+  state.
+- **Header controls stay inside the card during live motion.** Float, dock, zoom and maximize pass
+  the card's current rectangle width to the header every frame, so the fit cascade retires the
+  path, git chip and mode label as the card narrows and the close button never leaves the right
+  edge. Only a closing card freezes its pre-close content width. A split still freezes the
+  pre-motion header and re-lays out once at settle.
+- **Maximize and restore animate through the same rectangle transition.** `⤢` on a tiled pane
+  expands it from its split rectangle to the whole tab body and back; the icon is accent from the
+  click and the neighbours stay behind the growing card. A floating `⤢` keeps the card and returns
+  to the stored floating rectangle.
+- **The morph cannot be swallowed by a slow first frame.** `SpringValue` already clamps every
+  integration step to one display frame; the transition loop now also calls `cx.notify()` with
+  `request_animation_frame()` so a heavy event frame cannot skip the repaint.
+- **Focus dim is instant; header chrome still fades.** The terminal output switches between full
+  brightness and the inactive dim in one frame, as in the reference. The right-side header block
+  keeps its focus fade, but the git chip, mode label and buttons are one always-mounted opacity
+  group, so they fade together and focus changes cannot reflow the title or path.
+
 # Iteration 163 — one continuous split-close animation and honest tab ellipsis
 
 - **A horizontal split or close reflows the terminal exactly once, at the start.** The split tree
@@ -75,6 +110,11 @@
   away and a close popped the survivor's buttons in. A per-pane `pane_controls_opacity` spring
   (same `focus_config` as the title) now fades the block to zero and back, and the block stays
   mounted while its opacity is above `0.001`. Hover reveals the same controls through the fade.
+- **The pane header now lays out once per motion.** The header read the live pane width on every
+  spring frame, so the name, path and control chips reflowed during a split even though the
+  terminal content already reflowed once at `t = 0`. The pre-motion view width is frozen at motion
+  start: the header stays at its old layout and is clipped while the card moves, then re-lays out
+  once when the motion settles. Content first, chrome last.
 
 # Iteration 162 — live multi-row progress bars on the Ghostty backend
 

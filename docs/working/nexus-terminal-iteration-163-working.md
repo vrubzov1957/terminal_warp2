@@ -33,6 +33,7 @@
 | 22 | Bound the remote-helper SSH worker | Connect/read/overall timeouts; BatchMode; no TTY; result logged with duration; never on the UI thread | done | §4.9.10 |
 | 23 | Diagnose the second freeze during window recording | App state, capture process and logs correlate; no app deadlock claimed | done | §4.9.11, `tmp/hang-iter163b-005120/` |
 | 24 | Fade pane header controls with focus | Split/close fades the buttons of the pane losing or gaining focus instead of popping the whole block | done | §4.9.12 |
+| 25 | Lay out the pane header once per motion | During split/close/restore the header keeps its pre-motion width and is clipped while the card moves; it re-lays out once at settle (terminal reflows at t=0, header at the end) | done | §4.9.13 |
 
 ## 2. Initial repository state
 
@@ -627,6 +628,24 @@ stays mounted while the spring is above `0.001`, so:
 
 The state is dropped with `pane_opacity` when a close finalizes or a lone leaf closes. No layout or
 PTY contract changes: the header slot keeps its height, only paint opacity animates.
+
+#### 4.9.13 Header layout is one step, like the terminal content (2026-12-11 04:50)
+
+Split motion already reflows the terminal once at `t = 0` and clips the moving card, but the pane
+header still read the live `pane_bounds` width on every spring frame. That re-ran `pane_header_fit`
+and the text ellipsis for the name and path each frame, so chips appeared/disappeared and the path
+rewrapped during the motion instead of changing once.
+
+The header now follows the reference timing: **content first, chrome last.** At motion start
+`freeze_pane_header_widths` snapshots the pre-motion view width of every pane that already painted.
+`render_pane_card` passes that width as the header's frozen width, so the header is laid out once
+at its old size and merely clipped by the moving card for the whole animation — no chips toggle at
+intermediate widths. `finish_pane_layout_animation` drops the snapshot, so the header re-lays out
+once at the settled width. The terminal content reflowed at `t = 0`, the header changes at the end.
+
+A pane created by a split has no pre-motion bounds; it renders at its final width while it fades
+in. Vertical motion publishes no width target because the width does not change, but the frozen
+header is still harmless there.
 
 ## 5. Work plan
 

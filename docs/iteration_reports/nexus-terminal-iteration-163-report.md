@@ -99,6 +99,11 @@ of the new build remains.
     moves focus away and back to full when a close gives focus to a survivor; the block stays
     mounted while the opacity is above `0.001`, so the buttons fade instead of popping. Hover uses
     the same fade. Recorded in working document §4.9.12.
+23. **Lay out the pane header once per motion** — **done** (follow-up correction). The header used
+    the live pane width every spring frame, so the name, path and chips reflowed during a split.
+    The pre-motion view width is frozen at motion start and the header is clipped while the card
+    moves; the snapshot is dropped at settle, so the header re-lays out once at the end while the
+    terminal content reflowed at `t = 0`. Recorded in working document §4.9.13.
 
 ## Changed and new files
 
