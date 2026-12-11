@@ -2,9 +2,9 @@ use crate::{
     LaunchRequest, PaneView, RestoredSessionContext,
     actions::{
         BackgroundSessionsStatus, ClearVisualHistory, ClosePane, CloseSession, CloseTab,
-        DecreaseTextSize, DuplicateTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
-        IncreaseTextSize, MoveTabLeft, MoveTabRight, NewSession, NewTab, NextBlock, NextSession,
-        NextTab, OpenAiPanel, OpenCommandPalette, OpenHistory, OpenHostsManager,
+        CommandSpec, DecreaseTextSize, DuplicateTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
+        FocusPaneUp, IncreaseTextSize, MoveTabLeft, MoveTabRight, NewSession, NewTab, NextBlock,
+        NextSession, NextTab, OpenAiPanel, OpenCommandPalette, OpenHistory, OpenHostsManager,
         OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher, OpenSessionSwitcher,
         OpenSettings, PreviousBlock, PreviousSession, PreviousTab, ReconnectBackgroundSessions,
         RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
@@ -38,7 +38,6 @@ use gpui::{
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::Root;
 use gpui_component::Sizable as _;
-use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_component::spinner::Spinner;
@@ -1731,7 +1730,9 @@ pub struct WorkspaceView {
     settings_window_focus: FocusHandle,
     appearance_subscription: Option<gpui::Subscription>,
     command_palette_open: bool,
-    command_palette: Option<Entity<CommandState>>,
+    command_palette_query: Entity<InputState>,
+    command_palette_index: usize,
+    command_palette_scroll: ScrollHandle,
     palette_opacity: SpringValue,
     tab_opacity: HashMap<TabId, SpringValue>,
     /// Per-tab pill widths. The width target changes when the tab count changes, so the spring
@@ -2967,6 +2968,16 @@ impl WorkspaceView {
             },
         )
         .detach();
+        let command_palette_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search commands…"));
+        cx.subscribe_in(&command_palette_query, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.command_palette_index = 0;
+                this.command_palette_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+        })
+        .detach();
         let archive_capacity = config.session_archive.max_archives;
         let initial_dark = matches!(
             window.appearance(),
@@ -3016,7 +3027,9 @@ impl WorkspaceView {
             settings_window_focus: cx.focus_handle(),
             appearance_subscription: None,
             command_palette_open: false,
-            command_palette: None,
+            command_palette_query,
+            command_palette_index: 0,
+            command_palette_scroll: ScrollHandle::new(),
             palette_opacity: SpringValue::new(0.0, overlay_config()),
             tab_opacity: HashMap::new(),
             tab_widths: HashMap::new(),
@@ -9129,20 +9142,22 @@ impl WorkspaceView {
             return;
         }
         self.command_palette_open = true;
+        self.command_palette_index = 0;
+        self.command_palette_scroll.scroll_to_item(0);
         self.palette_opacity.reset(0.0);
         self.palette_opacity
             .set_target(1.0, self.config.appearance.reduced_motion);
         self.notifications_open = false;
         self.tab_menu = None;
-        if self.command_palette.is_none() {
-            self.command_palette = Some(cx.new(|cx| CommandState::new(window, cx)));
-        }
-        if let Some(palette) = self.command_palette.clone() {
-            palette.update(cx, |palette, cx| {
-                palette.set_query("", window, cx);
-                palette.focus(window, cx);
-            });
-        }
+        self.command_palette_query
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        let focus = self
+            .command_palette_query
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -17050,69 +17065,64 @@ impl WorkspaceView {
             )
     }
 
+    fn filtered_commands(&self, cx: &App) -> Vec<&'static CommandSpec> {
+        let query = self
+            .command_palette_query
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        crate::actions::COMMANDS
+            .iter()
+            .filter(|spec| command_palette_matches(spec, &query))
+            .collect()
+    }
+
+    fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.filtered_commands(cx).len();
+        if len == 0 {
+            self.command_palette_index = 0;
+            return;
+        }
+        let current = self.command_palette_index.min(len - 1);
+        let next = if delta < 0 {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(len - 1)
+        };
+        self.command_palette_index = next;
+        self.command_palette_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn run_command_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.filtered_commands(cx);
+        let Some(spec) = rows.get(self.command_palette_index).copied() else {
+            return;
+        };
+        self.command_palette_open = false;
+        if self.screen == WorkspaceScreen::Terminal {
+            self.focus_active(window, cx);
+        }
+        window.dispatch_action(spec.action(), cx);
+        cx.notify();
+    }
+
+    /// A palette we own: the query is an `InputState`, the rows are plain GPUI elements and the
+    /// filtering is a pure function over the static `COMMANDS` table. The generic
+    /// `gpui-component::Command` widget is intentionally not used here: its row metrics and
+    /// selection chrome are private, so Rex-level fonts, colours and padding could not be matched
+    /// without patching the library.
     fn render_command_palette(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(palette) = self.command_palette.clone() else {
+        if !self.command_palette_open {
             return div().into_any_element();
-        };
-        let workspace = cx.entity();
-        let mut command = Command::new(&palette)
-            .placeholder(format!(
-                "⌕  {}",
-                nexus_i18n::tr("Search commands, tabs and settings…")
-            ))
-            .max_h(px(360.0))
-            .bg(Palette::surface())
-            .text_color(Palette::foreground())
-            .border_color(Palette::border());
-        for spec in crate::actions::COMMANDS {
-            command = command.item(
-                CommandItem::new()
-                    .label(nexus_i18n::tr(spec.label))
-                    .keywords(spec.keywords.iter().copied())
-                    .action(spec.action()),
-            );
         }
-        let workspace_for_confirm = workspace.clone();
-        let workspace_for_cancel = workspace;
-        let command = command
-            .on_confirm(move |_, window, cx| {
-                workspace_for_confirm.update(cx, |this, cx| {
-                    this.command_palette_open = false;
-                    if this.screen == WorkspaceScreen::Terminal {
-                        this.focus_active(window, cx);
-                    }
-                    cx.notify();
-                });
-            })
-            .on_cancel(move |window, cx| {
-                workspace_for_cancel.update(cx, |this, cx| {
-                    this.command_palette_open = false;
-                    if this.screen == WorkspaceScreen::Terminal {
-                        this.focus_active(window, cx);
-                    }
-                    cx.notify();
-                });
-            })
-            // Rex puts a quiet hint strip under the list; without it the palette looked cut
-            // off at the last visible row.
-            .footer(|_, _, _| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(Palette::border())
-                    .px_3()
-                    .py_2()
-                    .text_size(px(10.0))
-                    .text_color(Palette::faint())
-                    .child("↑↓ navigate   ↩ run")
-                    .child("esc close")
-            });
+        let rows = self.filtered_commands(cx);
+        let selected = self.command_palette_index.min(rows.len().saturating_sub(1));
         self.palette_opacity
             .set_target(1.0, self.config.appearance.reduced_motion);
         let moving = self
@@ -17121,6 +17131,60 @@ impl WorkspaceView {
         if moving {
             window.request_animation_frame();
         }
+        let list = div()
+            .id("command-palette-rows")
+            .flex()
+            .flex_col()
+            .max_h(px(360.0))
+            .track_scroll(&self.command_palette_scroll)
+            .overflow_y_scrollbar()
+            .children(rows.iter().copied().enumerate().map(|(index, spec)| {
+                let active = index == selected;
+                let keycap = command_palette_keycap(spec);
+                div()
+                    .id(("command-palette-row", index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(34.0))
+                    .px_3()
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(Palette::accent()).text_color(gpui::white())
+                    })
+                    .when(!active, |this| {
+                        this.hover(|this| this.bg(Palette::surface_muted()))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.command_palette_open = false;
+                        if this.screen == WorkspaceScreen::Terminal {
+                            this.focus_active(window, cx);
+                        }
+                        window.dispatch_action(spec.action(), cx);
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(13.0)).child(nexus_i18n::tr(spec.label)))
+                    .when_some(keycap, |this, keycap| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded_md()
+                                .bg(if active {
+                                    rgba_opacity(gpui::white().into(), 0.18)
+                                } else {
+                                    Palette::background()
+                                })
+                                .text_size(px(10.0))
+                                .text_color(if active {
+                                    gpui::white()
+                                } else {
+                                    Palette::muted().into()
+                                })
+                                .child(keycap),
+                        )
+                    })
+            }));
         div()
             .id("command-palette-layer")
             .absolute()
@@ -17132,6 +17196,11 @@ impl WorkspaceView {
             .opacity(self.palette_opacity.position().clamp(0.0, 1.0))
             .bg(rgba_opacity(Palette::background(), 0.42))
             .occlude()
+            // Text keys are handled by the focused palette input; stop the bubble here so the
+            // workspace's terminal/composer key routing never sees them.
+            .on_key_down(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -17142,8 +17211,11 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .w(px(540.0))
+                    .w(px(460.0))
                     .max_w_full()
+                    .max_h(px(430.0))
+                    .flex()
+                    .flex_col()
                     .rounded_lg()
                     .border_1()
                     .border_color(rgba_opacity(Palette::foreground(), 0.12))
@@ -17153,7 +17225,46 @@ impl WorkspaceView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .child(command),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(36.0))
+                            .flex_shrink_0()
+                            .px_3()
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(Palette::muted())
+                                    .child("⌕"),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.command_palette_query)
+                                        .appearance(false)
+                                        .text_size(px(13.0)),
+                                ),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(Palette::border())
+                            .px_3()
+                            .py_2()
+                            .text_size(px(10.0))
+                            .text_color(Palette::faint())
+                            .child("↑↓ navigate   ↩ run")
+                            .child("esc close"),
+                    ),
             )
             .into_any_element()
     }
@@ -22305,13 +22416,37 @@ impl Render for WorkspaceView {
                     this.close_settings(window, cx);
                     return;
                 }
-                if this.command_palette_open && event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.command_palette_open = false;
-                    if this.screen == WorkspaceScreen::Terminal {
-                        this.focus_active(window, cx);
+                // The palette owns the keyboard while it is open. Capture runs root-first, so
+                // the query input never turns ↑/↓ into cursor movement and Enter never submits
+                // the composer behind the overlay.
+                if this.command_palette_open {
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.command_palette_open = false;
+                            if this.screen == WorkspaceScreen::Terminal {
+                                this.focus_active(window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        "up" => {
+                            cx.stop_propagation();
+                            this.move_command_palette_selection(-1, cx);
+                            return;
+                        }
+                        "down" => {
+                            cx.stop_propagation();
+                            this.move_command_palette_selection(1, cx);
+                            return;
+                        }
+                        "enter" => {
+                            cx.stop_propagation();
+                            this.run_command_palette_selection(window, cx);
+                            return;
+                        }
+                        _ => {}
                     }
-                    cx.notify();
                 }
                 if this.remote_add_open && event.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -23413,6 +23548,30 @@ fn settings_section_icon(section: SettingsSection) -> impl IntoElement {
                 .h(px(14.0))
                 .text_color(gpui::rgba(0xffff_ffff)),
         )
+}
+
+/// Case-insensitive multi-term match over a command's label and keywords.
+///
+/// The table is 44 static entries, so a linear scan per keystroke is instant and keeps the palette
+/// behaviour obvious; no generic matcher or library patch is involved.
+fn command_palette_matches(spec: &CommandSpec, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!("{} {}", spec.label, spec.keywords.join(" ")).to_lowercase();
+    query.split_whitespace().all(|term| haystack.contains(term))
+}
+
+/// The primary keycap for a command, when the action has a rebindable shortcut.
+fn command_palette_keycap(spec: &CommandSpec) -> Option<String> {
+    let action_name = spec.action().name().to_owned();
+    let shortcut = SHORTCUTS
+        .iter()
+        .find(|shortcut| shortcut.action_name() == action_name)?;
+    let runtime = crate::keymap::current();
+    let binding = runtime.primary(shortcut.id, shortcut.context)?;
+    Some(shortcut_display(&binding.sequence.to_gpui()))
 }
 
 fn appearance_mode_row(
@@ -25448,14 +25607,15 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         FloatingRect, PaneId, SettingsSection, SplitAxis, SshTabPresence, TabColor,
-        ai_provider_selection_label, closing_divider_factor, default_floating_rect,
-        displayed_ssh_host_platform, ellipsize_middle, ellipsize_tab_title_with,
-        floating_dock_target, floating_from_persisted, floating_moved_rect, floating_resized_rect,
-        focused_pane_tab_title, format_bytes, hosts_grid_card_width, hosts_grid_columns,
-        human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
-        maximize_transition_rects, pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict,
-        persisted_tab_from_layout, px, remote_path_display, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches, settings_window_enabled_from,
+        ai_provider_selection_label, closing_divider_factor, command_palette_matches,
+        default_floating_rect, displayed_ssh_host_platform, ellipsize_middle,
+        ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
+        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
+        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
+        layout_batch_key, lerp_floating_rect, maximize_transition_rects, pane_header_fit,
+        parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
+        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status, tab_slot_width,
         tail_tab_title, vertical_tab_drop_index,
@@ -25478,6 +25638,19 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn iteration_165_command_palette_matches_labels_keywords_and_terms() {
+        let split = crate::actions::command_for("split-right").expect("split-right command");
+        assert!(command_palette_matches(split, ""));
+        assert!(command_palette_matches(split, "split"));
+        assert!(command_palette_matches(split, "SPLIT"));
+        assert!(command_palette_matches(split, "pane layout"));
+        assert!(!command_palette_matches(split, "theme"));
+        let theme =
+            crate::actions::command_for("toggle-vertical-tabs").expect("vertical tabs command");
+        assert!(command_palette_matches(theme, "vertical"));
+    }
 
     #[test]
     fn iteration_158_settings_window_env_switch() {
