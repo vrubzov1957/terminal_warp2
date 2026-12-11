@@ -61,11 +61,11 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 | H1 | Header dot is hard-coded `Palette::success()` | read `render_pane_header` | confirmed: `workspace.rs` running badge uses `Palette::success()` | confirmed |
 | H2 | Theme rails share a `Scrollable` element id because both are created at the same call site | read `gpui-component` `Scrollable::caller_id` | confirmed: `overflow_x_scrollbar()` uses `Location::caller()`; both rails come from `render_theme_rail` | confirmed |
 | H3 | Classic capture clips to `window.content_mask().bounds`, so the last row paints under the composer | read `render_capture` | confirmed: the paint closure passes window content bounds | confirmed |
-| H4 | Windows block starts at the echoed command row because ConPTY keeps the submit floor | read `begin_block`/`reanchor`; reproduce on Windows | pending | — |
-| H5 | Remote host form loses focus because it is rendered inside the switcher overlay and the click path re-focuses the filter | reproduce in harness | pending | — |
-| H6 | Palette mismatch is mostly width/row height/blue selection | compare `tmp/nex_panel3.png` and `tmp/rex_panel3.png` | pending | — |
+| H4 | Windows block starts at the echoed command row because ConPTY keeps the submit floor | read `begin_block`/`reanchor`; reproduce on Windows | confirmed: PowerShell echoes prompt+command, sometimes wrapped over two rows | fixed in `freeze_surface_output`; Windows integration tests pass |
+| H5 | Remote host form loses focus because it is rendered inside the switcher overlay and the click path re-focuses the filter | reproduce in harness | confirmed: the inline form lost focus and the centred modal did not match Rex | replaced with the anchored popover + deferred focus; visual checks pass |
+| H6 | Palette mismatch is mostly width/row height/blue selection | compare `tmp/nex_panel3.png` and `tmp/rex_panel3.png` | partially confirmed: footer/height/magnifier fixed, row metrics remain theme-driven | recorded as partial (165-I) |
 | H7 | Cmd+T opens the workspace-search path mode, which opens review on Enter instead of inserting | read `open_quick_open` | confirmed | confirmed |
-| H8 | Narrow resize garbage is stale prompt/echo rows folded into a running block extent | compare with 162/163 records; reproduce | pending | — |
+| H8 | Narrow resize garbage is stale prompt/echo rows folded into a running block extent | compare with 162/163 records; reproduce | confirmed: stale rows were folded into the running extent after reflow | fixed by reanchoring the running block at the cursor; regression test passes |
 
 ## 5. Work plan
 
