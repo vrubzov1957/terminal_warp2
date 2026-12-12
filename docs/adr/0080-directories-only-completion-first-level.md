@@ -42,6 +42,10 @@ Two independent rules produced the symptom:
    showed `…\Bin-w32\*.dll` under `cd ne`. `CompletionBatch::fallback_to_files` and the
    `open_files` call are gone: an empty result keeps the compact list and renders one muted
    `No matches` row in a reserved row height.
+6. **The quick-open picker uses the same presentation.** `OverlayKind::Files` (`Cmd+T`/`Ctrl+T`)
+   shares the compact 28 pt row geometry, the inset filter field and the placeholder, so there is
+   one visual language for "pick a path" on both platforms. Only the internal-command and skills
+   lists keep the wider two-line rows.
 
 ## Alternatives
 
