@@ -20,7 +20,7 @@ row heights.
 | 3 | No block element may break the row grid | The SSH startup card (title + banner lines) is an exact number of rows at any font size/zoom | done | `virtual_startup_header_height` = 3 rows, `virtual_startup_line_height` = wrapped rows + one closing row; unit test `iteration_170_startup_card_items_are_whole_rows_at_every_pitch` |
 | 4 | The whole-row viewport survives resize and fractional rows | After a resize to a non-row height the painted span is `count × row`; at row 12.5 the span is still a whole number of rows | done | `tmp/visual-170-I` (resize to 900×703: 47 × 12 px, first `79.0`, bottom `643.0`), `tmp/visual-170-M` (row 12.5: 37 × 12.5, first `79.0`, bottom `541.5`) |
 | 5 | Smooth mode is unchanged | `ScrollMode::Smooth` keeps the pixel offset from the thumb drag and never runs the row snap | done | unit test keeps a 3 px remainder on a smooth handle; `maybe_snap_timeline_rows` returns before snapping outside `Line` |
-| 6 | Gates, docs and packages | `check.sh`, clippy, unit tests, report, CHANGELOG, ADR, macOS and Windows packages | done | `tmp/check-170a.log`, `tmp/clippy-170c.log`, 315 UI tests, report (`check_report.py` OK), packages in section 7 |
+| 6 | Gates, docs and packages | `check.sh`, clippy, unit tests, report, CHANGELOG, ADR, macOS and Windows packages | done | `tmp/check-170b.log`, `tmp/clippy-170c.log`, 315 UI tests, report (`check_report.py` OK), packages in section 7 |
 
 ## 2. Initial repository state
 
@@ -96,18 +96,20 @@ row heights.
 | 2026-12-12 | harness scrollbar drag, before/after | pass | before `tmp/visual-170-H`: first `y=77.5`; after `tmp/visual-170-H3`: `y=79.0`, bottom `547.0` |
 | 2026-12-12 | harness resize to 900×703 | pass | `tmp/visual-170-I`: 47 × 12 px, first `79.0`, bottom `643.0` |
 | 2026-12-12 | harness fractional row (12.5) | pass | `tmp/visual-170-M`: 37 × 12.5, first `79.0`, bottom `541.5` |
-| 2026-12-12 | `./scripts/check.sh` | pass | `tmp/check-170a.log`, `CHECK=0` |
+| 2026-12-12 | `./scripts/check.sh` | pass | `tmp/check-170b.log`, `CHECK=0` |
 | 2026-12-12 | static validation | pass | iteration-170 contracts in `scripts/static-validate.py` |
+| 2026-12-12 | `./scripts/package-macos.sh` at `998ba19` | pass | `PKG=0`, 19 verify checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41.1 MB) |
+| 2026-12-12 | Windows `./scripts/package-windows.sh` at `998ba19` (via SSH) | pass | `WINPKG=0`, 16 verify checks, `dist/Nexus-Terminal-windows-portable.zip` (40.3 MiB), `nexus.exe --version` → `nexus 0.1.159` |
 
 ## 8. Current state
 
 - All six task rows are implemented, tested and visually verified.
-- Both platform packages will be rebuilt from the final code commit; the docs commit that follows
-  does not change package code.
+- Both platform packages are built from `998ba19`; the docs commit that follows does not change
+  package code. Local and Windows trees are at `998ba19` before the docs commit.
 
 ## 9. Change log (this iteration)
 
 - 2026-12-12 — Diagnosed the occasional clip as a scrollbar/auto-scroll sub-row phase and a startup
   card with raw-height chrome; implemented the paint-time row snap, handle quantization, integer
   auto-scroll rows and row-span startup items; verified wheel, trackpad, thumb drag, resize and a
-  fractional row pitch.
+  fractional row pitch. `check.sh` passed, and both packages were built from `998ba19`.
