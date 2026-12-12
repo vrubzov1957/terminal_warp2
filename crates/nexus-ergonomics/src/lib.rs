@@ -337,10 +337,6 @@ pub struct CompletionBatch {
     pub generation: u64,
     pub candidates: Vec<CompletionCandidate>,
     pub complete: bool,
-    /// The context has no completion provider of its own, so the UI may offer the full
-    /// file browser instead. Command positions and commands that take no paths keep this
-    /// false: a file browser there is noise, not a fallback.
-    pub fallback_to_files: bool,
     /// The current argument slot accepts directories only (`cd`, `pushd`). The UI uses this to
     /// keep the list on the first level instead of auto-entering a lone directory.
     pub directories_only: bool,
@@ -1459,14 +1455,12 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             continue;
         }
         let token = token_context(&job.request.buffer, job.request.cursor_byte);
-        // The scan and the UI fallback are two different questions. A directories-only slot still
-        // needs the filesystem scan (it lists directories), but it must never hand the user the
-        // file browser: that surface deep-scans and lists nested files, which is the nested path
-        // the first-level rule exists to remove.
+        // One selector for every slot: the same Fig dictionary, filesystem and presentation as
+        // macOS. There is no second surface to fall back to; an empty list means the prefix
+        // matched nothing at the first level.
         let scan_filesystem = token.wants_filesystem(context.specs.as_slice());
         let directories_only =
             token.argument_policy(context.specs.as_slice()) == ArgumentPolicy::Directories;
-        let fallback_to_files = falls_back_to_files(&token, context.specs.as_slice());
         let mut candidates = Vec::new();
         let mut degraded = Vec::new();
 
@@ -1482,7 +1476,6 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             &job,
             candidates.clone(),
             false,
-            fallback_to_files,
             directories_only,
             degraded.clone(),
         ) {
@@ -1507,32 +1500,14 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         }
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        let _ = send_completion_batch(
-            &job,
-            candidates,
-            true,
-            fallback_to_files,
-            directories_only,
-            degraded,
-        );
+        let _ = send_completion_batch(&job, candidates, true, directories_only, degraded);
     }
-}
-
-/// Whether the UI may fall back to the file browser when completion finds nothing.
-///
-/// A directories-only slot (`cd`, `pushd`) can never accept a file, so the browser is not a
-/// fallback for it: that surface deep-scans and lists nested files, which is exactly the nested
-/// path the first-level completion rule removes. The filesystem scan still runs for these slots;
-/// only the UI fallback is suppressed.
-fn falls_back_to_files(token: &TokenContext, specs: &[StaticCommandSpec]) -> bool {
-    token.wants_filesystem(specs) && token.argument_policy(specs) != ArgumentPolicy::Directories
 }
 
 fn send_completion_batch(
     job: &CompletionJob,
     candidates: Vec<CompletionCandidate>,
     complete: bool,
-    fallback_to_files: bool,
     directories_only: bool,
     degraded: Vec<CompletionSource>,
 ) -> bool {
@@ -1545,7 +1520,6 @@ fn send_completion_batch(
             generation: job.request.generation,
             candidates,
             complete,
-            fallback_to_files,
             directories_only,
             degraded_providers: degraded,
         })
@@ -3821,10 +3795,10 @@ mod tests {
     }
 
     #[test]
-    fn directories_only_slots_never_fall_back_to_the_file_browser() {
+    fn directories_only_slots_scan_directories_without_a_second_surface() {
         // `cd ne` used to reach the deep file browser when no first-level directory matched,
         // which listed `...\\Bin-w32\\*.dll`-style nested paths under a "Files and directories"
-        // header instead of the completion list.
+        // header. There is one selector now: the same provider macOS uses.
         let context = completion_test_context();
         let cd = token_context("cd ne", 5);
         assert!(cd.wants_filesystem(context.specs.as_slice()));
@@ -3832,14 +3806,13 @@ mod tests {
             cd.argument_policy(context.specs.as_slice()),
             ArgumentPolicy::Directories
         );
-        assert!(!falls_back_to_files(&cd, context.specs.as_slice()));
 
         let file_slot = token_context("cat re", 6);
         assert_eq!(
             file_slot.argument_policy(context.specs.as_slice()),
             ArgumentPolicy::Entries
         );
-        assert!(falls_back_to_files(&file_slot, context.specs.as_slice()));
+        assert!(file_slot.wants_filesystem(context.specs.as_slice()));
     }
 
     #[test]

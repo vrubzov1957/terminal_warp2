@@ -12808,21 +12808,7 @@ impl PaneView {
                         let complete = batch.complete;
                         if this
                             .update_in(cx, |this, window, cx| {
-                                let fallback_to_files = this.apply_completion_batch(batch, window, cx);
-                                if fallback_to_files {
-                                    if this.snapshot.cwd_is_remote {
-                                        this.status_message = Some(
-                                            "No remote completion candidates are available in this context"
-                                                .to_owned(),
-                                        );
-                                        this.close_overlay(true, window, cx);
-                                    } else {
-                                        this.overlay.take();
-                                        this.controller.cancel_all();
-                                        clear_input(&this.overlay_query, window, cx);
-                                        this.open_files(&OpenFiles, window, cx);
-                                    }
-                                }
+                                this.apply_completion_batch(batch, window, cx);
                                 cx.notify();
                             })
                             .is_err()
@@ -13007,30 +12993,31 @@ impl PaneView {
         ));
     }
 
-    /// Apply one completion batch. Returns true only for the "Tab produced nothing" case
-    /// that must fall back to the file picker. A Tab-opened menu with exactly one match
-    /// accepts it instead of showing a one-row menu, and accepting a directory reopens
-    /// the menu inside it — the oh-my-zsh descend behaviour, bounded by
-    /// `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3). Directories-only commands
-    /// (`cd `) are the exception: a lone directory stays visible at the first level, because
-    /// auto-entering it makes the completion look like a nested path.
+    /// Apply one completion batch to the single completion selector.
+    ///
+    /// A Tab-opened menu with exactly one match accepts it instead of showing a one-row menu,
+    /// and accepting a directory reopens the menu inside it — the oh-my-zsh descend behaviour,
+    /// bounded by `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3). Directories-only
+    /// commands (`cd `) are the exception: a lone directory stays visible at the first level,
+    /// because auto-entering it makes the completion look like a nested path. There is no
+    /// second surface: an empty batch leaves the same compact list with a "No matches" row
+    /// instead of opening the file browser.
     fn apply_completion_batch(
         &mut self,
         batch: CompletionBatch,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let (complete, fallback_to_files, tab_intent, single_match) = {
+    ) {
+        let (tab_intent, single_match) = {
             let Some(overlay) = self.overlay.as_mut() else {
-                return false;
+                return;
             };
             if overlay.picker.kind != OverlayKind::Completion
                 || batch.generation != overlay.request_generation
             {
-                return false;
+                return;
             }
             let complete = batch.complete;
-            let fallback_to_files = batch.fallback_to_files;
             let directories_only = batch.directories_only;
             overlay
                 .picker
@@ -13059,12 +13046,7 @@ impl PaneView {
                 single_kind,
                 directories_only,
             );
-            (
-                complete,
-                fallback_to_files,
-                overlay.tab_completion,
-                single_match,
-            )
+            (overlay.tab_completion, single_match)
         };
         if single_match {
             let intent = tab_intent.unwrap_or(TabCompletionIntent { descend_depth: 0 });
@@ -13072,14 +13054,7 @@ impl PaneView {
             if accepted_directory && intent.descend_depth < MAX_TAB_COMPLETION_DESCEND_DEPTH {
                 self.reopen_tab_completion_inside_directory(intent.descend_depth + 1, window, cx);
             }
-            return false;
         }
-        complete
-            && fallback_to_files
-            && self
-                .overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.picker.ranked.is_empty())
     }
 
     /// Accept the currently selected completion row. Returns true when an accepted row
