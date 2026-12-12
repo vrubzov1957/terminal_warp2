@@ -20800,8 +20800,10 @@ impl PaneView {
         // the user is typing into, so an empty card with no explanation reads as a broken list.
         // Directories-only commands land here whenever the typed prefix matches no first-level
         // directory, which used to hand the user the deep file browser instead.
-        let completion_placeholder = if overlay.picker.kind == OverlayKind::Completion
-            && overlay.picker.ranked.is_empty()
+        let completion_placeholder = if matches!(
+            overlay.picker.kind,
+            OverlayKind::Completion | OverlayKind::Files
+        ) && overlay.picker.ranked.is_empty()
             && !overlay.picker.loading
         {
             Some("No matches")
@@ -20810,11 +20812,15 @@ impl PaneView {
         };
         let placeholder = workspace_search_placeholder.or(completion_placeholder);
         let empty_minimal = minimal && overlay.picker.ranked.is_empty() && placeholder.is_none();
-        // Tab completion shares the compact single-line geometry of the composer-attached
-        // selectors (Cmd+T quick open, command history): one row per candidate, no header,
-        // footer or two-sided badges. It keeps its own filter input because the completion
-        // candidate text is not the shell draft, so the composer cannot serve as the query.
-        let compact = minimal || overlay.picker.kind == OverlayKind::Completion;
+        // Every selector above the composer shares one compact single-line geometry: one row per
+        // candidate, no header, footer or two-sided badges. Tab completion and the Cmd+T file
+        // picker both keep their own filter input because their candidate text is not the shell
+        // draft, so the composer cannot serve as the query.
+        let compact = minimal
+            || matches!(
+                overlay.picker.kind,
+                OverlayKind::Completion | OverlayKind::Files
+            );
         // The selectors above the composer (Tab completion, Cmd+T quick open, Cmd+R history)
         // read as part of the input surface: same terminal mono family and the same text size
         // as the composer line. Non-compact managers (commands, skills, files) keep the UI size.
