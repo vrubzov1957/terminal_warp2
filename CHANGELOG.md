@@ -1,3 +1,23 @@
+# Iteration 170 — line scrolling keeps the row grid everywhere
+
+- **A scrollbar drag no longer leaves half a row.** Line mode quantized the wheel but the thumb
+  drag, block-footer reveal, selection auto-scroll and anchor restoration wrote raw pixels into the
+  list. A drag could leave the viewport 1.5 px into a row, so the first line was cut at the top and
+  the last at the bottom until the next wheel event. The row snap now runs in the paint pass on
+  every concrete line-mode offset, after layout applied whichever scroll API produced it, so every
+  one of those paths settles on the same grid as the wheel. Smooth mode is untouched.
+- **The thumb drag itself is quantized.** `TimelineScrollbarHandle` carries the row pitch and snaps
+  `offset_in_item` before it reaches `ListState`; the thumb and content can no longer disagree by a
+  sub-row remainder.
+- **Selection auto-scroll moves in whole rows.** The edge ramp multiplied the row by a fractional
+  pointer penetration, so dragging a selection past the viewport edge produced a partial row on
+  every tick. The row count is rounded, and the unit test asserts `step % row == 0`.
+- **The SSH/remote startup card is a whole number of rows.** Its title and banner lines used raw
+  3/2/1 paddings and a 12 px line box, which only matched the grid at the default font size; every
+  block below the card was shifted at any other pitch or zoom. The title is now a three-row band
+  (one row of top gap plus two rows of card) and each banner line is its wrapped rows plus one
+  closing row, all computed from the live terminal row.
+
 # Iteration 169 — word-aware completion, an honest composer grip, remote command truth and a TUI that fills its pane
 
 - **Tab completion knows the word under the caret.** The selector used to open with an empty filter

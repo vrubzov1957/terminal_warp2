@@ -1296,6 +1296,21 @@ fn timeline_row_span(rows: u32, row: Pixels) -> Pixels {
     px(row * rows)
 }
 
+/// Height of the remote/SSH startup card: one row of top gap plus a two-row title band.
+fn virtual_startup_header_height(row: Pixels) -> Pixels {
+    timeline_row_span(3, row)
+}
+
+/// Height of one startup banner line: every wrapped visual row plus one closing row on the
+/// last line. Both are whole terminal rows, so the blocks below the card keep the row grid.
+fn virtual_startup_line_height(visual_rows: usize, is_last: bool, row: Pixels) -> Pixels {
+    let rows = u32::try_from(visual_rows)
+        .unwrap_or(u32::MAX)
+        .max(1)
+        .saturating_add(u32::from(is_last));
+    timeline_row_span(rows, row)
+}
+
 /// Round a scroll offset inside an item down to a whole visual row.
 ///
 /// Item tops are row-aligned now that every virtual item is a whole number of rows, so this is
@@ -2228,6 +2243,9 @@ struct TimelineScrollbarHandle {
     avg_item_height: Rc<Cell<Pixels>>,
     /// Row-pitch-based estimate used before the first frame has painted any item bounds.
     fallback_item_height: Pixels,
+    /// Terminal row pitch. `Some` in line mode: a thumb drag resolves to a sub-row offset like
+    /// any pixel scroll, so it is quantized here before it reaches the list.
+    row_height: Option<Pixels>,
 }
 
 impl TimelineScrollbarHandle {
@@ -2235,11 +2253,13 @@ impl TimelineScrollbarHandle {
         list: &ListState,
         avg_item_height: Rc<Cell<Pixels>>,
         fallback_item_height: Pixels,
+        row_height: Option<Pixels>,
     ) -> Self {
         Self {
             list: list.clone(),
             avg_item_height,
             fallback_item_height: fallback_item_height.max(px(1.0)),
+            row_height: row_height.filter(|row| f32::from(*row) > 0.0),
         }
     }
 
@@ -2292,8 +2312,14 @@ impl ScrollbarHandle for TimelineScrollbarHandle {
         let mut item_ix = (f32::from(target) / f32::from(item_height))
             .floor()
             .max(0.0) as usize;
-        let offset_in_item =
+        let mut offset_in_item =
             clamp_pixels(target - item_height * item_ix as f32, px(0.0), item_height);
+        if let Some(row) = self.row_height {
+            // A thumb drag is a pixel scroll by nature. In line mode its result must land on the
+            // same grid as the wheel, otherwise the drag leaves a partially visible row at the
+            // top and bottom until the next wheel event (the reported occasional clip).
+            offset_in_item = snap_scroll_offset(offset_in_item, row);
+        }
         if item_ix >= item_count {
             item_ix = item_count;
         }
@@ -3655,7 +3681,12 @@ fn timeline_drag_edge_step(
     } else {
         return None;
     };
-    let rows = (penetration / hot * MAX_ROWS).clamp(MIN_ROWS, MAX_ROWS);
+    // Whole rows only: selection auto-scroll drives the same `ListState::scroll_by` as the
+    // wheel, so a fractional row here would leave a partially visible line at the edge until
+    // the user scrolled again. Speed still scales with the pointer's edge penetration.
+    let rows = (penetration / hot * MAX_ROWS)
+        .round()
+        .clamp(MIN_ROWS, MAX_ROWS);
     let step = row_height * rows;
     Some(if toward_top { px(0.0) - step } else { step })
 }
@@ -14513,25 +14544,33 @@ impl PaneView {
         true
     }
 
-    /// Request a row-grid snap after a programmatic scroll. Two passes let the list paint its
-    /// pending tail/reveal offset first, so the visible anchor is measured on the new frame.
+    /// Request one follow-up frame after a programmatic scroll. The row snap itself runs in the
+    /// paint pass on every frame (see `maybe_snap_timeline_rows`), so this only guarantees that a
+    /// scroll written during render is measured and settled even if nothing else requests a frame.
     fn schedule_row_snap(&mut self) {
-        self.row_snap_passes = 2;
+        self.row_snap_passes = 1;
     }
 
-    /// Consume one scheduled snap pass. A tail sentinel is left alone: `FollowMode::Tail` keeps
-    /// the bottom of the last item on the bottom edge, and every virtual item is a whole number
-    /// of rows, so the visible top is already row-aligned. Converting the sentinel to a concrete
-    /// item top (the old behaviour) silently disabled tail following, which froze a running
-    /// command until the user scrolled and made the next wakeup look like a jump.
+    /// Put a concrete (non-tail) line-mode viewport back on the row grid.
+    ///
+    /// Every scroll entry point is snapped here: the wheel, the scrollbar drag, block-footer
+    /// reveal, anchor restoration after a reflow/collapse, selection auto-scroll and a zoom or
+    /// font change. They all write `ListState` through different code paths, and a single
+    /// sub-row write used to leave a half row at the top and bottom until the next wheel event —
+    /// the "sometimes clips a line" report. Running in paint (after layout applied any pending
+    /// scroll) covers the ones achieved by a list API we do not own without duplicating the snap.
+    ///
+    /// A tail sentinel is left alone: `FollowMode::Tail` keeps the bottom of the last item on the
+    /// bottom edge, every virtual item is a whole number of rows and the line-mode list viewport
+    /// is sized to whole rows, so the visible top is already row-aligned. Converting the sentinel
+    /// to a concrete item top (the old behaviour) silently disabled tail following, which froze
+    /// a running command until the user scrolled and made the next wakeup look like a jump.
     fn maybe_snap_timeline_rows(&mut self, cx: &mut Context<Self>) {
-        if self.row_snap_passes == 0 {
-            return;
-        }
-        self.row_snap_passes -= 1;
         if self.row_snap_passes > 0 {
+            self.row_snap_passes -= 1;
+            // The scroll was written this frame; ask for one more so the settled geometry is
+            // painted even when the source action did not notify on its own.
             cx.notify();
-            return;
         }
         if self.config.terminal.scroll_mode != nexus_domain::config::ScrollMode::Line {
             return;
@@ -17148,6 +17187,8 @@ impl PaneView {
                 .avg_item_height
                 .clone(),
             fallback_item_height,
+            (self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line)
+                .then_some(fallback_item_height),
         );
         let virtual_list = list(list_state, move |index, window, cx: &mut App| {
             let (item, output_presentation) = {
@@ -17824,6 +17865,7 @@ impl PaneView {
                                         Palette::muted(),
                                         None,
                                         font_family.clone(),
+                                        None,
                                     )
                                 })),
                         )
@@ -22463,33 +22505,56 @@ fn render_timeline_virtual_item(
     cx: &mut App,
 ) -> AnyElement {
     match item {
-        TimelineVirtualItem::StartupHeader(title) => div()
-            .mx_3()
-            .mt_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(Palette::border())
-            .bg(Palette::surface_muted())
-            .px_3()
-            .pt_2()
-            .pb_1()
-            .text_size(px(9.5))
-            .text_color(Palette::faint())
-            .child(title.clone())
-            .into_any_element(),
-        TimelineVirtualItem::StartupLine { index, line } => {
-            let is_last = index.saturating_add(1) == state.startup_line_count;
+        TimelineVirtualItem::StartupHeader(title) => {
+            // The SSH/remote startup card is a list item like any other: one row of top gap plus
+            // a two-row card makes its height exactly three terminal rows, so every following
+            // block stays on the line-mode row grid.
+            let row = state.row_height.max(px(8.0));
             div()
                 .mx_3()
+                .h(virtual_startup_header_height(row))
+                .pt(row)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(Palette::border())
+                        .bg(Palette::surface_muted())
+                        .px_3()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(9.5))
+                        .line_height(row)
+                        .text_color(Palette::faint())
+                        .child(title.clone()),
+                )
+                .into_any_element()
+        }
+        TimelineVirtualItem::StartupLine { index, line } => {
+            let is_last = index.saturating_add(1) == state.startup_line_count;
+            let row = state.row_height.max(px(8.0));
+            // The bottom air that visually closes the card is one terminal row, and every
+            // wrapped visual row is a terminal row too. Computing the height explicitly keeps
+            // the item a whole number of rows at any font size or zoom, not only at 12 px.
+            let visual_rows = styled_line_hard_wrap_ranges(line, 112).len().max(1);
+            div()
+                .mx_3()
+                .h(virtual_startup_line_height(visual_rows, is_last, row))
                 .bg(Palette::surface_muted())
                 .px_3()
-                .when(is_last, gpui::Styled::pb_3)
                 .child(render_output_line(
                     ("startup-virtual-line", *index),
                     line,
                     Palette::muted(),
                     None,
                     state.font_family.clone(),
+                    Some(row),
                 ))
                 .into_any_element()
         }
@@ -29807,12 +29872,17 @@ fn render_output_line(
     fallback: gpui::Rgba,
     search: Option<&str>,
     font_family: SharedString,
+    // Startup lines are virtual-list items: their height must be a whole number of terminal
+    // rows, otherwise every block below an SSH startup card sits off the row grid and line
+    // scrolling clips rows. `None` keeps the legacy timeline's fixed 12 px band.
+    row_height: Option<Pixels>,
 ) -> impl IntoElement {
     let plain = line.plain_text();
     let matched = search.is_some_and(|query| {
         !query.is_empty() && plain.to_lowercase().contains(&query.to_lowercase())
     });
-    let rows = styled_line_hard_wrap_ranges(line, 112)
+    let line_height = row_height.unwrap_or(px(12.0));
+    let visible_rows = styled_line_hard_wrap_ranges(line, 112)
         .into_iter()
         .filter_map(|range| styled_line_slice(line, range))
         .map(|row| {
@@ -29821,7 +29891,8 @@ fn render_output_line(
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .min_h(px(12.0))
+                .min_h(line_height)
+                .when(row_height.is_some(), |this| this.h(line_height))
                 .children(row.runs.into_iter().map(|run| {
                     let linked = run.hyperlink.is_some();
                     let foreground = if run.style.inverse {
@@ -29861,9 +29932,9 @@ fn render_output_line(
         .min_w_0()
         .font_family(font_family)
         .text_size(px(9.5))
-        .line_height(px(12.0))
+        .line_height(line_height)
         .when(matched, |this| this.bg(Palette::accent_soft()))
-        .children(rows)
+        .children(visible_rows)
 }
 
 #[cfg(test)]
@@ -30925,7 +30996,7 @@ mod tests {
         // bottom and bounce while scrolling (iteration 134).
         let list = ListState::new(100, ListAlignment::Bottom, px(0.0));
         let avg = Rc::new(Cell::new(px(10.0)));
-        let handle = TimelineScrollbarHandle::new(&list, avg.clone(), px(5.0));
+        let handle = TimelineScrollbarHandle::new(&list, avg.clone(), px(5.0), None);
         assert_eq!(handle.content_size().height, px(1000.0));
 
         list.scroll_to(ListOffset {
@@ -30939,13 +31010,35 @@ mod tests {
         let top = list.logical_scroll_top();
         assert_eq!(top.item_ix, 25);
 
+        // Smooth mode keeps the pixel remainder the thumb drag produced.
+        handle.set_offset(point(px(0.0), -px(253.0)));
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(3.0));
+
+        // Line mode quantizes a thumb drag to the same row grid as the wheel: a drag can never
+        // leave a half row at the top or bottom of the timeline.
+        let line = ListState::new(100, ListAlignment::Bottom, px(0.0));
+        let line_handle = TimelineScrollbarHandle::new(
+            &line,
+            Rc::new(Cell::new(px(10.0))),
+            px(5.0),
+            Some(px(12.0)),
+        );
+        line_handle.set_offset(point(px(0.0), -px(253.0)));
+        let top = line.logical_scroll_top();
+        assert_eq!(top.item_ix, 25);
+        assert_eq!(top.offset_in_item, px(0.0));
+        line_handle.set_offset(point(px(0.0), -px(263.0)));
+        let top = line.logical_scroll_top();
+        assert_eq!(top.item_ix, 26);
+        assert_eq!(top.offset_in_item, px(0.0));
+
         // The never-scrolled bottom-aligned list reports the full content offset.
         let tail = ListState::new(100, ListAlignment::Bottom, px(0.0));
-        let tail_handle = TimelineScrollbarHandle::new(&tail, avg, px(5.0));
+        let tail_handle = TimelineScrollbarHandle::new(&tail, avg, px(5.0), None);
         assert_eq!(tail_handle.offset().y, -px(1000.0));
         // …and the fallback row-pitch estimate applies before any frame paints.
         let empty_avg = Rc::new(Cell::new(px(0.0)));
-        let fresh = TimelineScrollbarHandle::new(&list, empty_avg, px(7.0));
+        let fresh = TimelineScrollbarHandle::new(&list, empty_avg, px(7.0), None);
         assert_eq!(fresh.item_height(), px(7.0));
     }
 
@@ -32980,6 +33073,15 @@ mod tests {
         let down = timeline_drag_edge_step(viewport, point(px(50.0), px(395.0)), px(18.0))
             .expect("bottom hot zone");
         assert!(down >= px(18.0));
+        // Every step is a whole number of rows: auto-scroll shares the line-mode grid, so a
+        // fractional penetration must not leave a half row at the viewport edge.
+        for step in [up, up_fast, down] {
+            assert_eq!(
+                f32::from(step) % 18.0,
+                0.0,
+                "step {step:?} is not row-aligned"
+            );
+        }
         // A surface without list geometry (legacy timeline track) never auto-scrolls.
         assert_eq!(
             timeline_drag_edge_step(Bounds::default(), point(px(0.0), px(0.0)), px(18.0)),
@@ -35389,6 +35491,32 @@ mod tests {
         let padding = super::line_mode_list_bottom_padding(container, row, air);
         let list = container - padding;
         assert_eq!(super::capture_whole_row_height(list, row, true), list);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn iteration_170_startup_card_items_are_whole_rows_at_every_pitch() {
+        // The remote startup card sits above every block, so a non-row height there shifts the
+        // whole timeline off the grid. Both item kinds must stay whole rows at fractional
+        // device-pixel pitches and with wrapped banner lines.
+        for row in [px(12.0), px(14.5), px(17.25)] {
+            let pitch = f32::from(row);
+            let header = super::virtual_startup_header_height(row);
+            assert_eq!(f32::from(header) % pitch, 0.0);
+            assert_eq!(f32::from(header), pitch * 3.0);
+            for visual_rows in 1..=4 {
+                for is_last in [false, true] {
+                    let height = super::virtual_startup_line_height(visual_rows, is_last, row);
+                    assert_eq!(
+                        f32::from(height) % pitch,
+                        0.0,
+                        "startup line {visual_rows} rows (last={is_last}) is off the grid"
+                    );
+                    let expected_rows = visual_rows + usize::from(is_last);
+                    assert!((f32::from(height) / pitch - expected_rows as f32).abs() < 1e-4);
+                }
+            }
+        }
     }
 
     #[test]

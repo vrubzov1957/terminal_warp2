@@ -2626,6 +2626,34 @@ def iteration_169_contracts() -> None:
         fail("iteration-169 contract: the shared pane-card corner radius disappeared")
 
 
+def iteration_170_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        # Line mode snaps a concrete viewport on every paint, not only after a scheduled pass.
+        "fn maybe_snap_timeline_rows",
+        "fn schedule_row_snap",
+        "row_snap_passes = 1",
+        "if self.row_snap_passes > 0",
+        # A thumb drag resolves through the same grid as the wheel.
+        "row_height: Option<Pixels>",
+        "offset_in_item = snap_scroll_offset(offset_in_item, row);",
+        "fn timeline_scrollbar_geometry_is_item_index_based",
+        # Selection auto-scroll steps in whole rows.
+        "fn timeline_drag_edge_step",
+        "Whole rows only: selection auto-scroll",
+        # The remote/SSH startup card is a whole number of rows at any pitch.
+        "fn virtual_startup_header_height",
+        "fn virtual_startup_line_height",
+        "fn iteration_170_startup_card_items_are_whole_rows_at_every_pitch",
+    ):
+        if marker not in pane:
+            fail(f"iteration-170 contract: pane marker lost ({marker!r})")
+    if not (
+        ROOT / "docs/adr/0086-line-mode-owns-the-row-grid-at-every-scroll-write.md"
+    ).is_file():
+        fail("iteration-170 contract: ADR-0086 disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2664,6 +2692,7 @@ def main() -> int:
     iteration_165_contracts()
     iteration_168_contracts()
     iteration_169_contracts()
+    iteration_170_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()
