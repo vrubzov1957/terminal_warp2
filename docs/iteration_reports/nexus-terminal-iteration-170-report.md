@@ -163,6 +163,10 @@ none
 
 ## Notes for the next iteration
 
+- Iteration 171 found a follow-up: item boundaries and scroll offsets were on the grid, but the
+  command text and the startup title were centered inside taller bands and therefore sat at
+  half-row offsets. See ADR-0087.
+
 - The managed SSH profile on the available test host (`root@95.182.114.99`) produces no login
   banner, so the startup-card path could not be captured in a live SSH screenshot. Its row spans
   are pinned by `iteration_170_startup_card_items_are_whole_rows_at_every_pitch`.

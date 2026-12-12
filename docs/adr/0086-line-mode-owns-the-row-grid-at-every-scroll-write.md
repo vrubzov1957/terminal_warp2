@@ -86,3 +86,12 @@ Two architectural routes were considered:
   difference; `timeline_drag_edge_step_tracks_viewport_edges_and_ramps_with_penetration` pins the
   integer ramp; `iteration_170_startup_card_items_are_whole_rows_at_every_pitch` pins the startup
   card; the harness evidence in the iteration report pins the visual result.
+
+## Follow-up (iteration 171)
+
+Whole-row items and whole-row scroll offsets were necessary but not sufficient. The block header
+still centered its command text in a `visual_rows + 1` band, and the startup card centered its title
+in a two-row band, so those *text* rows ran at `n + 0.5` rows while the clip edge ran at whole rows.
+A viewport edge could therefore still cut a command or the startup title in half. ADR-0087 puts every
+text line box at a whole-row offset from its item top; the item heights and scroll offsets described
+here are unchanged.
