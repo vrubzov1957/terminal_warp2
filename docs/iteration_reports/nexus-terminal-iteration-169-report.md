@@ -3,6 +3,10 @@
 **Project:** Nexus Terminal · **Date:** 2026-12-12 · **Working document:**
 `docs/working/nexus-terminal-iteration-169-working.md`
 
+**Follow-up (2026-12-13):** Tab completion was reworked into a selector session so Tab never
+mutates the composer before an explicit commit. See
+[the follow-up report](nexus-terminal-iteration-169-completion-followup-report.md) and ADR-0088.
+
 ## Status
 
 **SUCCESS**

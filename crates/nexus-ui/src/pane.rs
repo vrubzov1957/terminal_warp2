@@ -265,25 +265,24 @@ struct OverlayModel {
     workspace_search_root: Option<PathBuf>,
     directory_navigation_root: Option<PathBuf>,
     opening_target: bool,
-    /// Set only when this overlay was opened by Tab. Enables the oh-my-zsh/Warp Tab
-    /// contract: a single match is accepted without showing a one-row menu, and
-    /// accepting a directory automatically reopens the menu inside it. Carried on the
-    /// overlay so it dies with the overlay and can never leak into a Ctrl+Space menu.
-    tab_completion: Option<TabCompletionIntent>,
+    /// Set only when this overlay was opened by Tab. Carries the composer token range and the
+    /// selector's current directory prefix so drill-down never touches the composer until the
+    /// user commits. It dies with the overlay and can never leak into a Ctrl+Space menu.
+    tab_completion: Option<TabCompletionSession>,
 }
 
 #[derive(Clone, Debug)]
-struct TabCompletionIntent {
-    /// Consecutive automatic descents after single-directory accepts. Bounds symlink
-    /// cycles (a directory that links to itself would otherwise descend forever).
-    descend_depth: u8,
-    /// The word written into the filter when the menu opened. An untouched filter keeps the
-    /// oh-my-zsh single-match auto-accept; any edit means the user is narrowing the list.
-    filter: Option<String>,
+struct TabCompletionSession {
+    /// Range in the composer draft that every accepted row replaces.
+    replacement: ByteRange,
+    /// Raw directory prefix of the current selector level (as typed, with its trailing
+    /// separator and any opening quote).
+    dir_prefix: String,
+    /// The level at which the selector opened; Backspace here closes the selector.
+    root_prefix: String,
+    /// True when the current request asked the scanner for dot entries.
+    show_hidden: bool,
 }
-
-/// Upper bound for automatic directory descents started by one Tab press chain.
-const MAX_TAB_COMPLETION_DESCEND_DEPTH: u8 = 8;
 /// Upper bound on blocks a restored archive may put back into a pane (Warp persists 100/session).
 const MAX_RESTORED_BLOCKS_PER_PANE: usize = 100;
 #[cfg(feature = "skills")]
@@ -12851,77 +12850,149 @@ impl PaneView {
     }
 
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_completion_with_trigger(CompletionTrigger::Explicit, None, window, cx);
-    }
-
-    fn open_completion_with_trigger(
-        &mut self,
-        trigger: CompletionTrigger,
-        prefill: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_open_completion_overlay() || !self.config.ergonomics.completion.enabled {
-            return;
-        }
-        if self.overlay.as_ref().is_some_and(|overlay| {
-            overlay.picker.kind == OverlayKind::Completion
-                && self
-                    .completion_open_at
-                    .is_some_and(|opened| opened.elapsed() < Duration::from_millis(50))
-        }) {
+        if !self.can_open_completion_overlay()
+            || !self.config.ergonomics.completion.enabled
+            || self.completion_open_throttled()
+        {
             return;
         }
         self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
         let cursor = input_cursor_byte(input);
-        let cwd = self.effective_cwd().to_path_buf();
-        let request_generation = self.controller.overlay_generation.saturating_add(1);
-        let mut picker = PickerState::new(OverlayKind::Completion, draft.clone(), cursor);
-        if trigger == CompletionTrigger::Tab {
-            picker.set_match_mode(PickerMatchMode::Prefix);
-        }
-        // Tab opened on a live word shows that word in the selector's own filter, so the list
-        // is already narrowed to what the user typed and accepting a row replaces the word.
-        // The request always uses the full draft; the engine's candidate carries the token
-        // replacement range, so the prefill and the accepted range can never disagree.
-        if let Some(filter) = prefill.as_deref() {
-            picker.set_query(filter);
-        }
+        let picker = PickerState::new(OverlayKind::Completion, draft.clone(), cursor);
         self.overlay = Some(OverlayModel {
             picker,
-            request_generation,
+            request_generation: 0,
             cwd_filter: false,
             repository_filter: false,
             workspace_search_mode: None,
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
-            tab_completion: (trigger == CompletionTrigger::Tab).then(|| TabCompletionIntent {
-                descend_depth: 0,
-                filter: prefill.clone(),
-            }),
+            tab_completion: None,
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.completion_open_at = Some(Instant::now());
-        let initial_filter = prefill.unwrap_or_default();
         self.overlay_query.update(cx, |input, cx| {
-            set_input_value(input, &initial_filter, window, cx);
+            set_input_value(input, "", window, cx);
             input.focus(window, cx);
         });
         tracing::debug!(
             target: "nexus::completion",
-            ?trigger,
             focused = self.overlay_query.read(cx).focus_handle(cx).is_focused(window),
             "completion overlay opened and filter focused"
         );
+        self.start_completion_request(draft, cursor, CompletionTrigger::Explicit, window, cx);
+        cx.notify();
+    }
+
+    /// Open the Tab selector with a session that owns the composer token range and the
+    /// selector's directory prefix. The composer is not touched until `accept_picker` commits.
+    fn open_tab_completion(
+        &mut self,
+        anchor: &nexus_ergonomics::CompletionAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_open_completion_overlay()
+            || !self.config.ergonomics.completion.enabled
+            || self.completion_open_throttled()
+        {
+            return;
+        }
+        self.open_block_menu = None;
+        let input = self.composer.read(cx);
+        let draft = input.value().to_string();
+        let cursor = input_cursor_byte(input);
+        let mut picker = PickerState::new(OverlayKind::Completion, draft, cursor);
+        picker.set_match_mode(PickerMatchMode::Prefix);
+        picker.set_query(anchor.filter.clone());
+        let session = TabCompletionSession {
+            replacement: anchor.replacement,
+            dir_prefix: anchor.dir_prefix.clone(),
+            root_prefix: anchor.dir_prefix.clone(),
+            show_hidden: anchor.filter.starts_with('.'),
+        };
+        self.overlay = Some(OverlayModel {
+            picker,
+            request_generation: 0,
+            cwd_filter: false,
+            repository_filter: false,
+            workspace_search_mode: None,
+            workspace_search_root: None,
+            directory_navigation_root: None,
+            opening_target: false,
+            tab_completion: Some(session),
+        });
+        self.controller.transition(ErgonomicsMode::CompletionOpen);
+        self.completion_open_at = Some(Instant::now());
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, &anchor.filter, window, cx);
+            input.focus(window, cx);
+        });
+        tracing::debug!(
+            target: "nexus::completion",
+            filter = %anchor.filter,
+            prefix = %anchor.dir_prefix,
+            focused = self.overlay_query.read(cx).focus_handle(cx).is_focused(window),
+            "tab completion selector opened with a session"
+        );
+        self.refresh_tab_completion_level(window, cx);
+        cx.notify();
+    }
+
+    fn completion_open_throttled(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|overlay| {
+            overlay.picker.kind == OverlayKind::Completion
+                && self
+                    .completion_open_at
+                    .is_some_and(|opened| opened.elapsed() < Duration::from_millis(50))
+        })
+    }
+
+    /// Re-request the current selector level. The composer draft and replacement range stay
+    /// untouched; only the selector's own list is replaced.
+    fn refresh_tab_completion_level(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let Some(session) = overlay.tab_completion.as_ref() else {
+            return;
+        };
+        let original = overlay.picker.original_draft.clone();
+        let Some((draft, cursor)) = tab_completion_request_draft(&original, session) else {
+            self.close_overlay(true, window, cx);
+            return;
+        };
+        self.start_completion_request(draft, cursor, CompletionTrigger::Tab, window, cx);
+    }
+
+    fn start_completion_request(
+        &mut self,
+        draft: String,
+        cursor: usize,
+        trigger: CompletionTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.picker.kind != OverlayKind::Completion {
+            return;
+        }
+        overlay.request_generation = overlay.request_generation.saturating_add(1);
+        overlay.picker.replace_items(Vec::new());
+        overlay.picker.loading = true;
+        let generation = overlay.request_generation;
+        let cwd = self.effective_cwd().to_path_buf();
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("completion", cancellation.clone());
         let request = CompletionRequest {
             request_id: RequestId::new(),
-            generation: request_generation,
+            generation,
             session_id: self.session_id,
             shell_family: self.shell_family(),
             buffer: Arc::from(draft),
@@ -12946,9 +13017,6 @@ impl PaneView {
         };
         match self.services.completion.request(request) {
             Ok(receiver) => {
-                if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.picker.loading = true;
-                }
                 let task = cx.spawn_in(window, async move |this, cx| {
                     while let Ok(batch) = receiver.recv_async().await {
                         let complete = batch.complete;
@@ -12970,7 +13038,6 @@ impl PaneView {
             }
             Err(error) => self.status_message = Some(error.to_string()),
         }
-        cx.notify();
     }
 
     fn can_open_completion_overlay(&self) -> bool {
@@ -13141,125 +13208,119 @@ impl PaneView {
 
     /// Apply one completion batch to the single completion selector.
     ///
-    /// A Tab-opened menu with exactly one match accepts it instead of showing a one-row menu,
-    /// and accepting a directory reopens the menu inside it — the oh-my-zsh descend behaviour,
-    /// bounded by `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3). Directories-only
-    /// commands (`cd `) are the exception: a lone directory stays visible at the first level,
-    /// because auto-entering it makes the completion look like a nested path. There is no
-    /// second surface: an empty batch leaves the same compact list with a "No matches" row
-    /// instead of opening the file browser.
+    /// There is no auto-accept: a Tab-opened selector keeps every row until the user presses
+    /// Enter or clicks. A candidate from a Tab session has its replacement range remapped to the
+    /// composer token held by the session, so drill-down inside the selector never changes the
+    /// composer.
     fn apply_completion_batch(
         &mut self,
         batch: CompletionBatch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) {
-        let (tab_intent, single_match) = {
-            let Some(overlay) = self.overlay.as_mut() else {
-                return;
-            };
-            if overlay.picker.kind != OverlayKind::Completion
-                || batch.generation != overlay.request_generation
-            {
-                return;
-            }
-            let complete = batch.complete;
-            let directories_only = batch.directories_only;
-            overlay
-                .picker
-                .append_items(batch.candidates.into_iter().map(completion_item));
-            overlay.picker.loading = !complete;
-            // Auto-accept only on Tab, only before the user typed their own filter into
-            // the popup, and only with exactly one surviving row. A lone directory for a
-            // directories-only command (`cd `) stays in the list: Tab must not descend into
-            // `AppData\` and turn the first level into a nested path.
-            let single_kind = (overlay.picker.ranked.len() == 1)
-                .then(|| {
-                    overlay
-                        .picker
-                        .ranked
-                        .first()
-                        .and_then(|row| match &row.item.payload {
-                            OverlayPayload::Completion(candidate) => Some(candidate.kind),
-                            _ => None,
-                        })
-                })
-                .flatten();
-            // An untouched prefill is the same situation as an empty filter: the user asked
-            // for "the thing that starts with what I typed". Once they edit the selector's
-            // filter, the menu must stay open so they can see the narrowed list.
-            let pristine_filter = overlay.picker.query.is_empty()
-                || overlay
-                    .tab_completion
-                    .as_ref()
-                    .and_then(|intent| intent.filter.as_deref())
-                    == Some(overlay.picker.query.as_str());
-            let single_match = single_tab_match_is_acceptable(
-                complete,
-                overlay.tab_completion.is_some(),
-                pristine_filter,
-                single_kind,
-                directories_only,
-            );
-            (overlay.tab_completion.clone(), single_match)
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
         };
-        if single_match {
-            let intent = tab_intent.unwrap_or(TabCompletionIntent {
-                descend_depth: 0,
-                filter: None,
-            });
-            let accepted_directory = self.accept_single_tab_completion(window, cx);
-            if accepted_directory && intent.descend_depth < MAX_TAB_COMPLETION_DESCEND_DEPTH {
-                self.reopen_tab_completion_inside_directory(intent.descend_depth + 1, window, cx);
+        if overlay.picker.kind != OverlayKind::Completion
+            || batch.generation != overlay.request_generation
+        {
+            return;
+        }
+        let replacement = overlay
+            .tab_completion
+            .as_ref()
+            .map(|session| session.replacement);
+        let items = batch
+            .candidates
+            .into_iter()
+            .map(|mut candidate| {
+                if let Some(replacement) = replacement {
+                    candidate.replacement = replacement;
+                }
+                completion_item(candidate)
+            })
+            .collect::<Vec<_>>();
+        overlay.picker.append_items(items);
+        overlay.picker.loading = !batch.complete;
+    }
+
+    fn selected_completion_directory(&self) -> Option<String> {
+        let overlay = self.overlay.as_ref()?;
+        if overlay.picker.kind != OverlayKind::Completion || overlay.tab_completion.is_none() {
+            return None;
+        }
+        match overlay.picker.selected().map(|item| &item.payload) {
+            Some(OverlayPayload::Completion(candidate))
+                if candidate.kind == CompletionKind::Directory =>
+            {
+                Some(candidate.insert_text.to_string())
             }
+            _ => None,
         }
     }
 
-    /// Accept the currently selected completion row. Returns true when an accepted row
-    /// was a directory whose insertion ends in a path separator, i.e. when the Tab flow
-    /// should descend into it.
-    fn accept_single_tab_completion(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let accepted_directory = self.overlay.as_ref().is_some_and(|overlay| {
-            matches!(
-                overlay.picker.selected().map(|item| &item.payload),
-                Some(OverlayPayload::Completion(candidate))
-                    if candidate.kind == CompletionKind::Directory
-            )
+    /// Enter the selected directory inside the selector. The composer keeps its original token.
+    fn descend_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(next_prefix) = self.selected_completion_directory() else {
+            return false;
+        };
+        let Some(overlay) = self.overlay.as_mut() else {
+            return false;
+        };
+        let Some(session) = overlay.tab_completion.as_mut() else {
+            return false;
+        };
+        session.dir_prefix = next_prefix;
+        session.show_hidden = false;
+        overlay.picker.set_query("");
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, "", window, cx);
         });
-        self.accept_picker(&PickerAccept, window, cx);
-        if !accepted_directory {
-            return false;
-        }
-        if self.overlay.is_some() {
-            // The accept failed and was rolled back (the overlay was restored). Never
-            // reopen on top of a restored menu.
-            return false;
-        }
-        self.composer
-            .read(cx)
-            .value()
-            .ends_with(std::path::MAIN_SEPARATOR)
+        self.refresh_tab_completion_level(window, cx);
+        cx.notify();
+        true
     }
 
-    /// Reopen Tab completion after a directory accept so the menu lists the directory's
-    /// interior — the "Tab on a directory shows its files" half of item 3.
-    fn reopen_tab_completion_inside_directory(
-        &mut self,
-        descend_depth: u8,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_completion_with_trigger(CompletionTrigger::Tab, None, window, cx);
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.tab_completion = Some(TabCompletionIntent {
-                descend_depth,
-                filter: None,
-            });
+    /// Backspace on an empty filter: return to the parent selector level, or close at the
+    /// session root. The composer is never changed.
+    fn ascend_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.tab_completion.as_ref())
+        else {
+            return;
+        };
+        if session.dir_prefix == session.root_prefix {
+            self.close_overlay(true, window, cx);
+            return;
         }
+        let Some((parent, child)) = parent_path_prefix(&session.dir_prefix) else {
+            self.close_overlay(true, window, cx);
+            return;
+        };
+        let show_hidden = child.starts_with('.');
+        if let Some(overlay) = self.overlay.as_mut()
+            && let Some(session) = overlay.tab_completion.as_mut()
+        {
+            session.dir_prefix = parent;
+            session.show_hidden = show_hidden;
+            overlay.picker.set_query(&child);
+        }
+        self.overlay_query.update(cx, |input, cx| {
+            set_input_value(input, &child, window, cx);
+        });
+        self.refresh_tab_completion_level(window, cx);
+        cx.notify();
+    }
+
+    fn tab_completion_filter_is_empty(&self, cx: &Context<Self>) -> bool {
+        self.overlay_query.read(cx).value().is_empty()
+    }
+
+    fn tab_completion_filter_at_end(&self, cx: &Context<Self>) -> bool {
+        let input = self.overlay_query.read(cx);
+        input_cursor_byte(input) == input.value().len()
     }
 
     fn overlay_query_changed(
@@ -13279,7 +13340,24 @@ impl PaneView {
                 #[cfg(feature = "skills")]
                 self.refresh_skills(&query, cx);
             }
-            OverlayKind::Completion | OverlayKind::Files => {
+            OverlayKind::Completion => {
+                let mut refresh_for_hidden = false;
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.picker.set_query(query.clone());
+                    if let Some(session) = overlay.tab_completion.as_mut() {
+                        let show_hidden = query.starts_with('.');
+                        if session.show_hidden != show_hidden {
+                            session.show_hidden = show_hidden;
+                            refresh_for_hidden = true;
+                        }
+                    }
+                    cx.notify();
+                }
+                if refresh_for_hidden {
+                    self.refresh_tab_completion_level(window, cx);
+                }
+            }
+            OverlayKind::Files => {
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.picker.set_query(query);
                     cx.notify();
@@ -13303,64 +13381,55 @@ impl PaneView {
 
     /// Shared Tab pipeline for the composer. The capture-key handler, the `IndentInline`
     /// capture and the `AcceptSuggestion` action all funnel through here so the three
-    /// dispatch paths cannot diverge (iteration 134, item 3).
+    /// dispatch paths cannot diverge.
     ///
-    /// Ordering: a path/directory token always wins over the Cactus command tip — typing
-    /// `./`, `src/` or a directory name is an explicit request for the file menu, and a
-    /// visible tip must not swallow that keystroke. For ordinary text the tip keeps its
-    /// historical Tab acceptance.
+    /// A token in an argument slot always opens the selector. The Cactus tip is a next-command
+    /// suggestion and must not swallow `cat REa` + Tab; at command position it keeps its
+    /// historical Tab acceptance when the token is not a path or a directory.
     fn handle_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Completion/Cactus operates on the currently displayed preview as an editable
         // draft, so a recalled preview is committed first.
         self.accept_prompt_history_preview();
-        let path_target = self.tab_token_targets_path_or_directory(cx);
-        if !path_target && self.accept_intent_tip(window, cx) {
+        let anchor = self.composer_completion_anchor(cx);
+        let path_target = self.tab_token_targets_path_or_directory(cx, &anchor);
+        if anchor.command_position && !path_target && self.accept_intent_tip(window, cx) {
             return;
         }
-        let filter = self.composer_completion_filter(cx);
-        self.open_completion_with_trigger(CompletionTrigger::Tab, filter, window, cx);
+        self.open_tab_completion(&anchor, window, cx);
     }
 
-    /// The word the caret is inside, from just after the previous whitespace to the caret.
-    ///
-    /// This is exactly the completion engine's replacement range (`nexus_ergonomics::
-    /// token_context`), so the value shown in the selector filter and the text an accepted row
-    /// overwrites are always the same slice. A caret right after a space has an empty word:
-    /// that is a new argument, where Tab keeps the full command/file rules and prefills nothing.
-    fn composer_completion_filter(&self, cx: &Context<Self>) -> Option<String> {
+    fn composer_completion_anchor(&self, cx: &Context<Self>) -> nexus_ergonomics::CompletionAnchor {
         let composer = self.composer.read(cx);
         let text = composer.value();
         let cursor = floor_char_boundary(&text, input_cursor_byte(composer).min(text.len()));
-        completion_filter_word(&text, cursor)
+        nexus_ergonomics::completion_anchor(&text, cursor)
     }
 
-    /// True when the token under the caret is a path reference (`./`, `../`, `~/`,
-    /// anything containing a separator) or names a directory in the local working
-    /// directory. Mirrors `nexus_ergonomics::token_context().path_context` plus one
-    /// local stat for bare directory names; remote cwds have no local filesystem here.
-    fn tab_token_targets_path_or_directory(&self, cx: &Context<Self>) -> bool {
-        let composer = self.composer.read(cx);
-        let text = composer.value();
-        let cursor = input_cursor_byte(composer).min(text.len());
-        let token = text[..cursor]
-            .rsplit(|character: char| {
-                character.is_whitespace()
-                    || matches!(character, '|' | ';' | '&' | '<' | '>' | '(' | ')')
-            })
-            .next()
-            .unwrap_or_default();
-        if token.is_empty() {
-            return false;
-        }
-        if token.contains('/') || token.starts_with('.') || token.starts_with('~') {
+    /// True when the token under the caret is a path reference or names a directory in the
+    /// local working directory. Used only to keep the command tip from swallowing an explicit
+    /// path at command position; remote cwds have no local filesystem here.
+    fn tab_token_targets_path_or_directory(
+        &self,
+        _cx: &Context<Self>,
+        anchor: &nexus_ergonomics::CompletionAnchor,
+    ) -> bool {
+        if anchor.path_context {
             return true;
         }
-        !self.snapshot.cwd_is_remote && self.effective_cwd().join(token).is_dir()
+        if anchor.query.is_empty() || self.snapshot.cwd_is_remote {
+            return false;
+        }
+        self.effective_cwd().join(&anchor.query).is_dir()
     }
 
-    /// Tab inside an open overlay: completion and files menus cycle like zsh's
-    /// menuselect (oh-my-zsh menu-select), history/commands/skills keep Tab as accept.
+    /// Tab inside an open overlay: in a Tab session, a selected directory descends inside the
+    /// selector; otherwise completion and files menus cycle like zsh's menuselect
+    /// (oh-my-zsh menu-select), and history/commands/skills keep Tab as accept.
     fn cycle_or_accept_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_completion_directory().is_some() {
+            self.descend_tab_completion(window, cx);
+            return;
+        }
         let cycles = self.overlay.as_ref().is_some_and(|overlay| {
             matches!(
                 overlay.picker.kind,
@@ -13464,6 +13533,45 @@ impl PaneView {
         self.controller.hide_suggestion();
         self.schedule_intent_tip(IntentTipInvocation::Explicit, window, cx);
         cx.notify();
+    }
+
+    /// Capture keys that belong to the selector itself, before the filter input can consume
+    /// them. Tab/Enter/arrows are keymap actions; Escape, Backspace and Right need the overlay's
+    /// own routing because the filter input is the focused view.
+    fn handle_overlay_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
+        if plain && is_escape_key(key) {
+            cx.stop_propagation();
+            self.cancel_overlay(&CancelOverlay, window, cx);
+            return;
+        }
+        if plain
+            && is_backspace_key(key)
+            && self.tab_completion_filter_is_empty(cx)
+            && self
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.tab_completion.is_some())
+        {
+            cx.stop_propagation();
+            self.ascend_tab_completion(window, cx);
+            return;
+        }
+        if plain
+            && is_right_key(key)
+            && self.tab_completion_filter_at_end(cx)
+            && self.selected_completion_directory().is_some()
+        {
+            cx.stop_propagation();
+            self.descend_tab_completion(window, cx);
+        }
     }
 
     fn cancel_overlay(&mut self, _: &CancelOverlay, window: &mut Window, cx: &mut Context<Self>) {
@@ -19076,8 +19184,18 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) || self.overlay.is_some()
-        {
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt) {
+            return;
+        }
+        if self.overlay.is_some() {
+            // Right on a directory row drills into it inside the selector; when the filter
+            // caret is not at the end, the input keeps its normal cursor movement.
+            if self.tab_completion_filter_at_end(cx)
+                && self.selected_completion_directory().is_some()
+            {
+                cx.stop_propagation();
+                self.descend_tab_completion(window, cx);
+            }
             return;
         }
         if self.accept_prompt_history_preview() {
@@ -19553,6 +19671,17 @@ impl PaneView {
             if self.overlay_exit_boundary(cx) && is_backspace_key(key) {
                 cx.stop_propagation();
                 self.close_overlay(true, window, cx);
+                return;
+            }
+            if is_backspace_key(key)
+                && self.tab_completion_filter_is_empty(cx)
+                && self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.tab_completion.is_some())
+            {
+                cx.stop_propagation();
+                self.ascend_tab_completion(window, cx);
                 return;
             }
             if is_up_key(key) {
@@ -20995,6 +21124,10 @@ impl PaneView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let tab_prefix_label = overlay
+            .tab_completion
+            .as_ref()
+            .and_then(completion_prefix_label);
         // History and workspace search are composer-attached surfaces: compact single-line rows
         // that grow upward from the input. When nothing matches, painting an empty card above
         // the prompt is noise, so the panel collapses to a zero-height key catcher until there is
@@ -21086,6 +21219,7 @@ impl PaneView {
             } else {
                 "NexusOverlay"
             })
+            .capture_key_down(cx.listener(Self::handle_overlay_key_down))
             .on_action(cx.listener(Self::open_history))
             .on_action(cx.listener(Self::open_workspace_search))
             .on_action(cx.listener(Self::open_quick_open))
@@ -21137,8 +21271,7 @@ impl PaneView {
                             } else {
                                 Palette::border()
                             })
-                            .px_1()
-                            .pb_1()
+                            .overflow_hidden()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -21149,11 +21282,52 @@ impl PaneView {
                                 }),
                             )
                             .child(
-                                Input::new(&self.overlay_query)
-                                    .appearance(false)
-                                    .font_family(font_family.clone())
-                                    .h(px(22.0))
-                                    .text_size(px(terminal_font_size)),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(32.0))
+                                    .when_some(tab_prefix_label.clone(), |this, prefix| {
+                                        this.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(32.0))
+                                                .max_w(px(360.0))
+                                                .flex()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .rounded_r_md()
+                                                .bg(Palette::accent())
+                                                .px_2()
+                                                .text_size(px(terminal_font_size))
+                                                .text_color(Palette::background())
+                                                .font_family(font_family.clone())
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(prefix),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(32.0))
+                                            .flex()
+                                            .items_center()
+                                            .px_2()
+                                            .child(
+                                                Input::new(&self.overlay_query)
+                                                    .appearance(false)
+                                                    .font_family(font_family.clone())
+                                                    .h(px(22.0))
+                                                    .flex_1()
+                                                    .text_size(px(terminal_font_size)),
+                                            ),
+                                    ),
                             ),
                     )
                 },
@@ -26471,29 +26645,6 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
     }
 }
 
-/// Whether a one-row Tab result may be accepted without showing the menu.
-///
-/// A directories-only slot (`cd `) must not auto-enter its lone directory: the menu would reopen
-/// inside it and the user would see a nested path instead of the first level. File matches keep
-/// the immediate-accept behaviour, and other commands keep the oh-my-zsh directory descend.
-#[allow(
-    clippy::fn_params_excessive_bools,
-    reason = "the booleans are independent completion-state predicates and read better named at the call site"
-)]
-fn single_tab_match_is_acceptable(
-    complete: bool,
-    tab_completion: bool,
-    pristine_filter: bool,
-    single_kind: Option<CompletionKind>,
-    directories_only: bool,
-) -> bool {
-    complete
-        && tab_completion
-        && pristine_filter
-        && single_kind.is_some()
-        && !(directories_only && single_kind == Some(CompletionKind::Directory))
-}
-
 fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
     let badge = format!("{:?}", candidate.source);
     OverlayItem {
@@ -28878,21 +29029,6 @@ fn set_input_value_with_cursor<M: InputModeKind>(
     );
 }
 
-fn completion_filter_word(text: &str, cursor: usize) -> Option<String> {
-    let cursor = floor_char_boundary(text, cursor.min(text.len()));
-    let start = text[..cursor]
-        .char_indices()
-        .rev()
-        .find_map(|(index, character)| {
-            character
-                .is_whitespace()
-                .then_some(index + character.len_utf8())
-        })
-        .unwrap_or(0);
-    let word = &text[start..cursor];
-    (!word.is_empty()).then(|| word.to_owned())
-}
-
 fn apply_range(buffer: &str, range: ByteRange, replacement: &str) -> Option<String> {
     if range.start > range.end
         || range.end > buffer.len()
@@ -28906,6 +29042,83 @@ fn apply_range(buffer: &str, range: ByteRange, replacement: &str) -> Option<Stri
     value.push_str(replacement);
     value.push_str(&buffer[range.end..]);
     Some(value)
+}
+
+fn is_shell_path_separator(character: char) -> bool {
+    character == '/' || (cfg!(windows) && character == '\\')
+}
+
+/// Build the synthetic draft for a selector level: the original composer token is replaced by
+/// the session's directory prefix (plus a dot when the filter asks for hidden entries). The
+/// cursor sits at the end of that token. The composer itself is never changed.
+fn tab_completion_request_draft(
+    original: &str,
+    session: &TabCompletionSession,
+) -> Option<(String, usize)> {
+    let range = session.replacement;
+    if range.start > range.end
+        || range.end > original.len()
+        || !original.is_char_boundary(range.start)
+        || !original.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let mut token = session.dir_prefix.clone();
+    if session.show_hidden {
+        token.push('.');
+    }
+    let mut draft = String::with_capacity(original.len() + token.len());
+    draft.push_str(&original[..range.start]);
+    draft.push_str(&token);
+    draft.push_str(&original[range.end..]);
+    Some((draft, range.start + token.len()))
+}
+
+/// Parent selector level and the child name to restore in the filter after Backspace.
+/// Accepts both shell separators on Windows; returns `None` at a filesystem root.
+fn parent_path_prefix(raw: &str) -> Option<(String, String)> {
+    #[cfg(windows)]
+    if is_windows_root(raw) {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches(is_shell_path_separator);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((index, separator)) = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, character)| is_shell_path_separator(*character))
+    else {
+        return Some((
+            String::new(),
+            nexus_ergonomics::unquoted_completion_text(trimmed),
+        ));
+    };
+    let parent_end = index + separator.len_utf8();
+    let child = &trimmed[parent_end..];
+    if child.is_empty() {
+        return None;
+    }
+    Some((
+        raw[..parent_end].to_owned(),
+        nexus_ergonomics::unquoted_completion_text(child),
+    ))
+}
+
+#[cfg(windows)]
+fn is_windows_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let drive_root =
+        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let share_root =
+        raw.starts_with("\\\\") && raw[2..].trim_end_matches('\\').matches('\\').count() <= 1;
+    drive_root || share_root
+}
+
+fn completion_prefix_label(session: &TabCompletionSession) -> Option<String> {
+    (!session.dir_prefix.is_empty())
+        .then(|| nexus_ergonomics::unquoted_completion_text(&session.dir_prefix))
 }
 
 fn action_button(
@@ -35655,69 +35868,83 @@ mod tests {
     }
 
     #[test]
-    fn directories_only_tab_keeps_a_lone_directory_on_the_first_level() {
-        // `cd ` must not auto-enter `AppData\` and reopen the menu inside it.
-        assert!(!super::single_tab_match_is_acceptable(
-            true,
-            true,
-            true,
-            Some(super::CompletionKind::Directory),
-            true,
-        )); // The same lone directory is still acceptable for a command that is not directories-only.
-        assert!(super::single_tab_match_is_acceptable(
-            true,
-            true,
-            true,
-            Some(super::CompletionKind::Directory),
-            false,
-        ));
-        // A single file keeps the immediate-accept behaviour.
-        assert!(super::single_tab_match_is_acceptable(
-            true,
-            true,
-            true,
-            Some(super::CompletionKind::File),
-            true,
-        ));
-        // The menu is not auto-accepted when it is incomplete, filtered, or has no row.
-        assert!(!super::single_tab_match_is_acceptable(
-            false,
-            true,
-            true,
-            Some(super::CompletionKind::File),
-            true,
-        ));
-        assert!(!super::single_tab_match_is_acceptable(
-            true,
-            true,
-            false,
-            Some(super::CompletionKind::File),
-            true,
-        ));
-        assert!(!super::single_tab_match_is_acceptable(
-            true, true, true, None, true,
-        ));
+    fn tab_session_request_draft_replaces_only_the_original_token() {
+        let session = |prefix: &str, show_hidden| super::TabCompletionSession {
+            replacement: nexus_domain::ByteRange::new(4, 7),
+            dir_prefix: prefix.to_owned(),
+            root_prefix: String::new(),
+            show_hidden,
+        };
+        assert_eq!(
+            super::tab_completion_request_draft("cat ass", &session("", false)),
+            Some(("cat ".to_owned(), 4))
+        );
+        assert_eq!(
+            super::tab_completion_request_draft("cat ass", &session("assets/", false)),
+            Some(("cat assets/".to_owned(), 11))
+        );
+        assert_eq!(
+            super::tab_completion_request_draft("cat ass", &session("", true)),
+            Some(("cat .".to_owned(), 5))
+        );
+        assert_eq!(
+            super::tab_completion_request_draft("cat ass | grep x", &session("assets/", false)),
+            Some(("cat assets/ | grep x".to_owned(), 11))
+        );
     }
 
     #[test]
-    fn tab_filter_prefill_is_the_word_before_the_caret() {
-        // A live word is offered as the selector filter, and the same range is what an accepted
-        // row replaces (`nexus_ergonomics::token_context`).
+    fn parent_path_prefix_walks_up_to_the_selector_root() {
         assert_eq!(
-            super::completion_filter_word("ls folde", 8),
-            Some("folde".to_owned())
+            super::parent_path_prefix("assets/"),
+            Some((String::new(), "assets".to_owned()))
         );
         assert_eq!(
-            super::completion_filter_word("cd src/fo", 9),
-            Some("src/fo".to_owned())
+            super::parent_path_prefix("src/components/"),
+            Some(("src/".to_owned(), "components".to_owned()))
         );
-        // A caret right after whitespace is a new argument: no prefill, full command/file rules.
-        assert_eq!(super::completion_filter_word("cd ", 3), None);
-        assert_eq!(super::completion_filter_word("", 0), None);
-        // Mid-line editing still looks only left of the caret.
         assert_eq!(
-            super::completion_filter_word("git checkout main", 12),
-            Some("checkout".to_owned())
+            super::parent_path_prefix("~/foo/"),
+            Some(("~/".to_owned(), "foo".to_owned()))
         );
+        assert_eq!(
+            super::parent_path_prefix("\"my folder/"),
+            Some((String::new(), "my folder".to_owned()))
+        );
+        assert_eq!(super::parent_path_prefix("/"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parent_path_prefix_keeps_windows_roots() {
+        assert_eq!(
+            super::parent_path_prefix("C:\\Users\\"),
+            Some(("C:\\".to_owned(), "Users".to_owned()))
+        );
+        assert_eq!(super::parent_path_prefix("C:\\"), None);
+        assert_eq!(super::parent_path_prefix("\\\\server\\share\\"), None);
+    }
+
+    #[test]
+    fn completion_anchor_is_the_selector_prefill() {
+        let anchor = nexus_ergonomics::completion_anchor("ls folde", 8);
+        assert_eq!(anchor.filter, "folde");
+        assert_eq!(anchor.dir_prefix, "");
+        assert_eq!(anchor.replacement, nexus_domain::ByteRange::new(3, 8));
+
+        let anchor = nexus_ergonomics::completion_anchor("cd src/fo", 9);
+        assert_eq!(anchor.dir_prefix, "src/");
+        assert_eq!(anchor.filter, "fo");
+        assert_eq!(anchor.replacement, nexus_domain::ByteRange::new(3, 9));
+
+        let anchor = nexus_ergonomics::completion_anchor("cd ", 3);
+        assert_eq!(anchor.filter, "");
+        assert_eq!(anchor.dir_prefix, "");
+        assert_eq!(anchor.replacement, nexus_domain::ByteRange::new(3, 3));
+
+        // Mid-line editing looks only left of the caret.
+        let anchor = nexus_ergonomics::completion_anchor("git checkout main", 12);
+        assert_eq!(anchor.filter, "checkout");
+        assert_eq!(anchor.replacement, nexus_domain::ByteRange::new(4, 12));
     }
 }

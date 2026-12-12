@@ -2581,11 +2581,12 @@ def iteration_168_contracts() -> None:
 def iteration_169_contracts() -> None:
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
-        # Tab completion prefills the word before the caret from the engine token boundary.
-        "struct TabCompletionIntent",
-        "fn composer_completion_filter",
+        # Tab completion prefills the tail from the engine token boundary; the follow-up below
+        # replaced the single-match intent with a selector session.
+        "struct TabCompletionSession",
+        "fn composer_completion_anchor",
         "fn composer_drag_height",
-        "fn tab_filter_prefill_is_the_word_before_the_caret",
+        "fn completion_anchor_is_the_selector_prefill",
         # The composer grip is pane-local runtime state with the natural height as its floor.
         "composer_manual_height: Option<f32>",
         "fn composer_drag_never_snaps_to_double_the_natural_height",
@@ -2682,6 +2683,74 @@ def iteration_171_contracts() -> None:
         fail("iteration-171 contract: ADR-0087 disappeared")
 
 
+def iteration_169_followup_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        # The selector owns the composer token range and the directory level; the composer is
+        # untouched until accept_picker().
+        "struct TabCompletionSession",
+        "fn open_tab_completion",
+        "fn refresh_tab_completion_level",
+        "fn descend_tab_completion",
+        "fn ascend_tab_completion",
+        "fn handle_overlay_key_down",
+        "fn tab_completion_request_draft",
+        "fn parent_path_prefix",
+        "fn completion_prefix_label",
+        # The filter shows the tail; the directory prefix is an accent chip.
+        "nexus_ergonomics::unquoted_completion_text",
+        "Palette::accent()",
+        # A directory row is a navigation row, not an auto-accepted match.
+        "selected_completion_directory",
+        # Tab no longer auto-inserts or reopens inside a directory.
+        "There is no auto-accept",
+    ):
+        if marker not in pane:
+            fail(f"iteration-169 follow-up contract: pane marker lost ({marker!r})")
+    for forbidden in (
+        "single_tab_match_is_acceptable",
+        "accept_single_tab_completion",
+        "reopen_tab_completion_inside_directory",
+        "TabCompletionIntent",
+        "MAX_TAB_COMPLETION_DESCEND_DEPTH",
+        "batch.directories_only",
+    ):
+        if forbidden in pane:
+            fail(
+                "iteration-169 follow-up contract: removed auto-accept path returned "
+                f"({forbidden!r})"
+            )
+
+    ergonomics = (
+        ROOT / "crates/nexus-ergonomics/src/lib.rs"
+    ).read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        "pub struct CompletionAnchor",
+        "pub fn completion_anchor",
+        "pub fn unquoted_completion_text",
+        "show_hidden: token.query.starts_with('.')",
+        "candidate.display_text = Arc::from(display);",
+    ):
+        if marker not in ergonomics:
+            fail(f"iteration-169 follow-up contract: ergonomics marker lost ({marker!r})")
+
+    intelligence = (
+        ROOT / "crates/nexus-intelligence/src/syntax.rs"
+    ).read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        "pub struct CompletionAnchor",
+        "pub fn completion_anchor",
+        "fn flag_value_range",
+    ):
+        if marker not in intelligence:
+            fail(f"iteration-169 follow-up contract: lexer marker lost ({marker!r})")
+
+    if not (
+        ROOT / "docs/adr/0088-tab-completion-is-a-selector-session.md"
+    ).is_file():
+        fail("iteration-169 follow-up contract: ADR-0088 disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2722,6 +2791,7 @@ def main() -> int:
     iteration_169_contracts()
     iteration_170_contracts()
     iteration_171_contracts()
+    iteration_169_followup_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()

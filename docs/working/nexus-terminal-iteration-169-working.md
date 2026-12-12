@@ -166,3 +166,124 @@
   stops under the 1 px border arc instead of painting a square corner. Clippy and the 314 UI tests
   were re-run and both packages were rebuilt from `5ad85ba`; `check.sh` passed again
   (`tmp/check-169d.log`, `CHECK=0`).
+
+## 10. Follow-up (approved): completion selector session — no premature composer mutation
+
+> Status: approved by the user, implementation in progress. This section is the working memory for
+> the follow-up; re-read it in full after any context compaction and compare it with `git status`.
+
+### 10.1 Task
+
+`cat ass` + Tab in a directory that contains `assets/` currently:
+1. auto-accepts the lone directory match,
+2. replaces `ass` in the composer with `assets/`,
+3. reopens the selector inside `assets/` with an empty filter.
+
+The composer must not change until the user explicitly commits (Enter or click). The selector must
+open with `ass` in its own filter and `assets/` selected. The full 4-stage behaviour from
+`tmp/nex_compose.md` is adopted, with the lightweight keyboard model the user prefers (oh-my-zsh /
+fzf-tab feel; Warp only as engine inspiration, not as a heavy panel).
+
+Approved rules:
+- **Tab never auto-inserts.** Even a lone file, directory or command opens the selector. Enter or a
+  click commits; Esc closes and leaves the composer untouched.
+- **The selector owns the session.** It keeps the original token range, the current directory
+  prefix and the filter. It sends a request for the prefix only and filters locally; typing stays
+  instant. A request is issued only when the directory level changes or the hidden-dot visibility
+  flips.
+- **Directories are navigation rows.** They are shown with a trailing separator; Tab/→ enters the
+  selected directory inside the selector, Backspace on an empty filter returns to the parent, and
+  at the session root Backspace closes. Enter still commits a directory (no new `files` policy —
+  explicitly rejected as extra scope).
+- **One level at a time.** No recursive nested dump. `cat` shows files and folders; entering a
+  folder lists only that folder's children.
+- **Filter is the tail.** For `cat src/co` the filter shows `co`, the directory prefix `src/` is a
+  muted label before the editable filter, and the rows show `components/`. The composer token is
+  still `src/co` and an accepted row replaces that whole token with `src/components/…`.
+- **Path candidates display relative names, insert full paths.** `display_text` = name relative to
+  the scanned directory; `insert_text` + replacement = full path over the original token. The
+  picker therefore filters what the user actually sees (Warp's `fileQuery` idea).
+- **Hidden files only when the filter starts with `.`.** The request carries the dot marker so the
+  scanner includes dotfiles; a filter without a dot does not show them.
+- **Same token model as highlighting.** The shell lexer `nexus_intelligence::command_lexemes` /
+  `command_segments` is reused for operators (`|`, `&&`, `;`), wrappers (`sudo`, `env`, `command`,
+  `time`, …), `VAR=val` and quotes. No third parser.
+- **Tip priority:** at command position (first word) the Cactus tip may still take Tab; in an
+  argument slot (including an empty argument after `cat `) completion wins. This preserves the
+  prediction feature without swallowing `cat REa` + Tab.
+- **Docs:** ADR (new) records the session and supersedes ADR-0080 decision 3 and the 169
+  "untouched prefill auto-accept" rule. This is a follow-up to iteration 169, recorded in its
+  working doc and report.
+
+### 10.2 Code map and steps
+
+| Step | File / area | Change | Acceptance |
+|---|---|---|---|
+| 1 | `crates/nexus-intelligence/src/syntax.rs` | public `CompletionAnchor` + `completion_anchor(buffer, cursor)` built on the existing lexer; `--flag=value` value range; tests | operators, wrappers, assignments, quotes, mid-line cursor; no change to existing semantic consumers |
+| 2 | `crates/nexus-ergonomics/src/lib.rs` | public `CompletionAnchor` for the UI (`replacement`, `query`, `dir_prefix`, `filter`, `path_context`, command words); `token_context` moves onto it; path candidates get relative `display_text` and `show_hidden` from the dot query; remove `CompletionBatch::directories_only` (UI no longer auto-accepts) | `nexus-ergonomics` tests; `sudo cat`, `ls|gr`, `src/co`, `.env`, `~/…` |
+| 3 | `crates/nexus-ui/src/pane.rs` | `TabCompletionSession` replaces `TabCompletionIntent`; request by prefix; drill/ascend; muted prefix label; Tab/→/Backspace/Enter/Esc routing; delete auto-accept/reopen helpers; tests | composer unchanged on open/drill/Esc; Enter commits `assets/<file>`; `cat ass` filter `ass` |
+| 4 | docs | ADR (new), CHANGELOG follow-up entry, this section, report follow-up, static contracts | `check_report.py`, `static-validate.py` |
+| 5 | verification | unit tests, clippy `-D warnings`, `check.sh`, harness screenshots, both platform packages | evidence table below |
+
+### 10.3 Windows edge cases to keep in scope
+
+- `\` is a path separator, not a shell escape, for Windows tokens; `dir_prefix` splitting and
+  parent popping must accept both `/` and `\`.
+- Drive roots (`C:\`), UNC (`\\server\share\`) and quoted paths with spaces must not lose the
+  root or the leading quote when popped; at an absolute root Backspace closes instead of
+  producing an empty prefix.
+- The quoter already owns insertion quoting; display text is unquoted and relative. Do not
+  re-quote relative names.
+- Case-insensitive matching stays in the picker (`normalize`); do not case-fold paths in the
+  engine or key the cache by folded names.
+- Hidden-attribute files are out of scope; the dot rule matches the existing scanner semantics.
+- Remote SSH panes have no filesystem scan; static/flag rows still open instantly and the
+  composer stays untouched.
+
+### 10.4 Deliberately out of scope
+
+- No new `files` policy and no dictionary changes (approved as unnecessary).
+- No Warp-style icons/preview/heavy breadcrumb panel; one muted prefix label only.
+- No recursive nested file dump.
+- No masks, no smooth-scroll changes, no TUI trackpad changes.
+- No `<`/`>` command-boundary change in the shared lexer (would affect highlighting); redirection
+  token boundaries are a possible later follow-up.
+- No remote filesystem scanning.
+
+### 10.5 Verification plan
+
+- `nexus-ui`, `nexus-ergonomics`, `nexus-intelligence` unit tests; clippy `-D warnings`.
+- Harness (`--seed-file` into an isolated HOME, `cd ~` first):
+  - `cat ass` + Tab → composer `cat ass`, filter `ass`, row `assets/`;
+  - Tab again → inside `assets/`, rows `a.txt`, `b.txt`, composer unchanged;
+  - Enter on `b.txt` → `cat assets/b.txt`;
+  - Esc → `cat ass`;
+  - `sudo cat ass`, `cat src/co`, `cat .`, `cd `, `ls|gr`.
+- `./scripts/check.sh` and `python3 scripts/static-validate.py`.
+- macOS and Windows packages from the same commit; no `scp`.
+
+### 10.6 Progress log
+
+- 2026-12-12 — Follow-up approved after recon and a deterministic `cat ass` reproduction; plan
+  recorded before implementation.
+- 2026-12-13 — Implementation complete: public `completion_anchor` on the shell lexer
+  (`nexus-intelligence`), ergonomics prefix/tail split and relative path display, selector session
+  with in-menu descend/ascend, accent prefix chip, overlay Escape/Backspace/Right capture, and the
+  removal of the auto-accept/reopen helpers. ADR-0088 records the decision; the old 169 contract
+  markers were updated to the session test names.
+- 2026-12-13 — Verification: 316 `nexus-ui` tests, 52 `nexus-ergonomics` tests, 46
+  `nexus-intelligence` tests (including the syntax anchors), clippy `-D warnings`; harness runs
+  `tmp/visual-169f-A` (`cat ass` → filter `ass`, composer unchanged), `-B` (Tab enters `assets/`,
+  accent chip, rows `a.txt`/`b.txt`), `-C`/`-G` (Enter commits after `↓`), `-D` (click commits),
+  `-I` (Esc restores), `-J` (Backspace ascends, then edits the restored filter), `-K` (Right
+  enters), `-L` (`cat src/co` → chip `src/`, filter `co`, row `components/`), `-M`
+  (`sudo cat ass`), `-N` (`cat .` shows dotfiles), `-O` (`cd ` lists only directories), `-T`
+  (`cat ` lists files and directories with an empty filter).
+- 2026-12-13 — Final captures on the shipped code: `tmp/visual-169f-final-A` (open), `-B` (drill
+  and Enter → `cat assets/b.txt`), `-C` (Ctrl+Space explicit completion still commits), `-F`
+  (long absolute prefix caps at 360 pt with `…`); the chip uses an inner block text element so the
+  ellipsis finally renders.
+- 2026-12-13 — `./scripts/check.sh` passes (`tmp/check-169f5.log`, `CHECK=0`; 1 080 workspace
+  tests) and `python3 scripts/static-validate.py` passes with the follow-up contract (178 486
+  files); the follow-up report is
+  `docs/iteration_reports/nexus-terminal-iteration-169-completion-followup-report.md`.

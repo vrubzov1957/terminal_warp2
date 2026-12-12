@@ -417,6 +417,77 @@ mod tests {
         assert_eq!(second_commands, vec!["git"]);
         assert_eq!(second_arguments, vec!["status", "--short"]);
     }
+
+    #[test]
+    fn completion_anchor_keeps_the_word_and_effective_command() {
+        let buffer = "cat ass";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(anchor.token, ByteRange::new(4, 7));
+        assert!(!anchor.command_position);
+        assert_eq!(anchor.words, vec![ByteRange::new(0, 3)]);
+
+        let buffer = "cat ";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(anchor.token, ByteRange::new(4, 4));
+        assert!(!anchor.command_position);
+        assert_eq!(anchor.words, vec![ByteRange::new(0, 3)]);
+    }
+
+    #[test]
+    fn completion_anchor_skips_wrappers_assignments_and_operators() {
+        let buffer = "sudo -u root cat ass";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(anchor.token, ByteRange::new(17, 20));
+        assert_eq!(anchor.words, vec![ByteRange::new(13, 16)]);
+
+        let buffer = "env FOO=1 cat ass";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(anchor.token, ByteRange::new(14, 17));
+        assert_eq!(anchor.words, vec![ByteRange::new(10, 13)]);
+
+        // A wrapper without its effective command is still in command position.
+        let buffer = "sudo -u root ";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert!(anchor.command_position);
+        assert!(anchor.words.is_empty());
+
+        let buffer = "ls|gr";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert!(anchor.command_position);
+        assert!(anchor.words.is_empty());
+        assert_eq!(anchor.token, ByteRange::new(3, 5));
+
+        let buffer = "cd foo&&ca";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert!(anchor.command_position);
+        assert!(anchor.words.is_empty());
+        assert_eq!(anchor.token, ByteRange::new(8, 10));
+    }
+
+    #[test]
+    fn completion_anchor_splits_flag_values_and_keeps_quoted_words_whole() {
+        let buffer = "git log --format=js";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(&buffer[anchor.token.start..anchor.token.end], "js");
+        assert_eq!(
+            anchor
+                .words
+                .iter()
+                .map(|range| &buffer[range.start..range.end])
+                .collect::<Vec<_>>(),
+            vec!["git", "log"]
+        );
+
+        let buffer = "cat \"my fol";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(&buffer[anchor.token.start..anchor.token.end], "\"my fol");
+        assert_eq!(anchor.words, vec![ByteRange::new(0, 3)]);
+
+        let buffer = "cat my\\ fol";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(&buffer[anchor.token.start..anchor.token.end], "my\\ fol");
+        assert_eq!(anchor.words, vec![ByteRange::new(0, 3)]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -526,6 +597,127 @@ pub fn command_segments(buffer: &str) -> Vec<CommandSegment> {
         result.push(current);
     }
     result
+}
+
+/// The shell token under the cursor and the effective command invocation before it.
+///
+/// This is the shared completion anchor: `nexus-ergonomics` uses it to build the completion
+/// request, and the UI uses the public wrapper there to keep the selector's replacement range and
+/// filter in agreement with the engine. It is built on the same lexer as command validity and
+/// semantic colouring, so wrappers, assignments, operators and quotes cannot drift between the
+/// two features.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionAnchor {
+    /// Range in the buffer that an accepted completion replaces. Empty at a new argument.
+    pub token: ByteRange,
+    /// Byte ranges of the effective command and its arguments before the token. Wrapper
+    /// commands, their options and `VAR=value` assignments are excluded.
+    pub words: Vec<ByteRange>,
+    /// True when the token starts a new command invocation (start of line or after `|`, `&&`,
+    /// `;`, `(` and the other control operators understood by the lexer).
+    pub command_position: bool,
+}
+
+/// Locate the shell token under `cursor_byte` for completion.
+#[must_use]
+pub fn completion_anchor(buffer: &str, cursor_byte: usize) -> CompletionAnchor {
+    let cursor = clamp_shell_boundary(buffer, cursor_byte);
+    let prefix = &buffer[..cursor];
+    let lexemes = command_lexemes(prefix);
+    let raw_token = lexemes
+        .last()
+        .filter(|lexeme| lexeme.kind == CommandLexemeKind::Word && lexeme.range.end == cursor)
+        .map(|lexeme| lexeme.range);
+    let token_start = raw_token.map_or(cursor, |range| range.start);
+    let before = &buffer[..token_start];
+
+    // A control lexeme immediately before the token (or the start of the line) puts the token in
+    // command position. This also covers the empty token after `ls | ` where `command_segments`
+    // would still return the previous invocation.
+    let control_before = command_lexemes(before)
+        .last()
+        .is_none_or(|lexeme| lexeme.kind == CommandLexemeKind::Control);
+
+    let (words, command_position) = if control_before {
+        (Vec::new(), true)
+    } else {
+        let mut segments = command_segments(before);
+        let segment = segments.pop();
+        let effective = segment.as_ref().and_then(|segment| segment.commands.last());
+        let effective_text = effective.map(|token| &buffer[token.range.start..token.range.end]);
+        if effective.is_none() || effective_text.is_some_and(is_command_wrapper) {
+            // `sudo -u root ` has a wrapper command but no effective command yet; the next word
+            // is still a command, not an argument of `sudo`.
+            (Vec::new(), true)
+        } else {
+            let Some(segment) = segment else {
+                return CompletionAnchor {
+                    token: raw_token.unwrap_or_else(|| ByteRange::new(cursor, cursor)),
+                    words: Vec::new(),
+                    command_position: true,
+                };
+            };
+            let mut words = Vec::with_capacity(segment.arguments.len() + 1);
+            if let Some(command) = segment.commands.last() {
+                words.push(command.range);
+            }
+            words.extend(segment.arguments);
+            (words, false)
+        }
+    };
+
+    // `--format=js`: completion replaces the value, not the option and the `=`.
+    let token = raw_token
+        .and_then(|range| flag_value_range(buffer, range))
+        .unwrap_or_else(|| raw_token.unwrap_or_else(|| ByteRange::new(cursor, cursor)));
+    CompletionAnchor {
+        token,
+        words,
+        command_position,
+    }
+}
+
+fn clamp_shell_boundary(buffer: &str, cursor: usize) -> usize {
+    let mut cursor = cursor.min(buffer.len());
+    while cursor > 0 && !buffer.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    cursor
+}
+
+/// Return the value part of a `--option=value` token, if present and non-empty.
+fn flag_value_range(buffer: &str, range: ByteRange) -> Option<ByteRange> {
+    let raw = &buffer[range.start..range.end];
+    if !raw.starts_with('-') || raw.starts_with("--=") {
+        return None;
+    }
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, character) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '=' => {
+                let start = range.start + offset + character.len_utf8();
+                return (start < range.end).then(|| ByteRange::new(start, range.end));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

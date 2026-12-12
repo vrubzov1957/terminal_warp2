@@ -337,9 +337,6 @@ pub struct CompletionBatch {
     pub generation: u64,
     pub candidates: Vec<CompletionCandidate>,
     pub complete: bool,
-    /// The current argument slot accepts directories only (`cd`, `pushd`). The UI uses this to
-    /// keep the list on the first level instead of auto-entering a lone directory.
-    pub directories_only: bool,
     pub degraded_providers: Vec<CompletionSource>,
 }
 
@@ -1483,13 +1480,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(project_task_candidates(context, &job.request, &token));
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        if !send_completion_batch(
-            &job,
-            candidates.clone(),
-            false,
-            directories_only,
-            degraded.clone(),
-        ) {
+        if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
             continue;
         }
 
@@ -1511,7 +1502,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         }
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        let _ = send_completion_batch(&job, candidates, true, directories_only, degraded);
+        let _ = send_completion_batch(&job, candidates, true, degraded);
     }
 }
 
@@ -1519,7 +1510,6 @@ fn send_completion_batch(
     job: &CompletionJob,
     candidates: Vec<CompletionCandidate>,
     complete: bool,
-    directories_only: bool,
     degraded: Vec<CompletionSource>,
 ) -> bool {
     if job.request.cancellation.is_cancelled() {
@@ -1531,10 +1521,130 @@ fn send_completion_batch(
             generation: job.request.generation,
             candidates,
             complete,
-            directories_only,
             degraded_providers: degraded,
         })
         .is_ok()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompletionAnchor {
+    /// Byte range in the composer draft that an accepted row replaces.
+    pub replacement: ByteRange,
+    /// The token text used for matching, with shell quotes removed and an escaped space
+    /// unescaped. The replacement range still covers the raw token, quotes and all.
+    pub query: String,
+    /// Raw text before the final path component, including a trailing separator and any opening
+    /// quote. Empty when the token has no directory part.
+    pub dir_prefix: String,
+    /// The final path component, with shell quotes removed; this is what the selector's own
+    /// filter shows and edits.
+    pub filter: String,
+    /// True when the token names a filesystem path.
+    pub path_context: bool,
+    /// True when the token starts a new command invocation.
+    pub command_position: bool,
+}
+
+/// Locate the completion token and split it into the directory prefix and the filter tail.
+///
+/// The UI uses this wrapper so the selector's replacement range and filter come from the same
+/// shell lexer as the engine's provider request. `dir_prefix` is kept raw (quoted) for requests;
+/// `filter` is the unquoted tail shown in the selector filter.
+#[must_use]
+pub fn completion_anchor(buffer: &str, cursor_byte: usize) -> CompletionAnchor {
+    let shell = nexus_intelligence::completion_anchor(buffer, cursor_byte);
+    let raw = &buffer[shell.token.start..shell.token.end];
+    let query = unquoted_completion_text(raw);
+    let (dir_prefix, filter) = completion_path_split(raw, &query);
+    let path_context = query.contains('/')
+        || (cfg!(windows) && query.contains('\\'))
+        || query.starts_with('.')
+        || query.starts_with('~');
+    CompletionAnchor {
+        replacement: shell.token,
+        query,
+        dir_prefix,
+        filter,
+        path_context,
+        command_position: shell.command_position,
+    }
+}
+
+/// Remove shell quotes from a token and unescape a backslash-escaped space on Unix.
+///
+/// Windows keeps backslashes verbatim: they are path separators, not escapes. The raw token is
+/// never modified; this value is only used for filesystem lookup and matching.
+#[must_use]
+pub fn unquoted_completion_text(raw: &str) -> String {
+    let mut value = String::with_capacity(raw.len());
+    let mut quote = None;
+    let mut escaped = false;
+    for character in raw.chars() {
+        if escaped {
+            if matches!(character, ' ' | '\\' | '\'' | '"') {
+                value.push(character);
+            } else {
+                value.push('\\');
+                value.push(character);
+            }
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            if cfg!(windows) {
+                value.push(character);
+            } else {
+                escaped = true;
+            }
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else {
+                value.push(character);
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            _ => value.push(character),
+        }
+    }
+    if escaped {
+        value.push('\\');
+    }
+    value
+}
+
+/// Split a raw token at the last unquoted shell path separator.
+///
+/// `~`, `..` and `~/…` are directory references even when they have no trailing separator, so the
+/// selector opens their contents instead of filtering the current directory by those literal
+/// names. A plain `.` stays a filter: it is the hidden-file request, not a directory jump.
+fn completion_path_split(raw: &str, query: &str) -> (String, String) {
+    let mut escaped = false;
+    let mut separator_end = None;
+    for (index, character) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && !cfg!(windows) {
+            escaped = true;
+            continue;
+        }
+        if is_shell_separator(character) {
+            separator_end = Some(index + character.len_utf8());
+        }
+    }
+    if let Some(end) = separator_end {
+        return (raw[..end].to_owned(), unquoted_completion_text(&raw[end..]));
+    }
+    match raw {
+        "~" | ".." => (format!("{raw}{}", std::path::MAIN_SEPARATOR), String::new()),
+        _ => (String::new(), query.to_owned()),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1578,37 +1688,21 @@ impl TokenContext {
 }
 
 fn token_context(buffer: &str, cursor_byte: usize) -> TokenContext {
-    let cursor = clamp_boundary(buffer, cursor_byte);
-    let prefix = &buffer[..cursor];
-    let start = prefix
-        .char_indices()
-        .rev()
-        .find_map(|(index, character)| {
-            character
-                .is_whitespace()
-                .then_some(index + character.len_utf8())
-        })
-        .unwrap_or(0);
-    let query = prefix[start..].to_owned();
-    let before = prefix[..start].trim();
-    let words = before
-        .split_ascii_whitespace()
-        .map(str::to_owned)
+    let anchor = completion_anchor(buffer, cursor_byte);
+    let shell = nexus_intelligence::completion_anchor(buffer, cursor_byte);
+    let words = shell
+        .words
+        .iter()
+        .map(|range| buffer[range.start..range.end].to_owned())
         .collect::<Vec<_>>();
     TokenContext {
-        replacement: ByteRange::new(start, cursor),
-        path_context: query.contains('/')
-            || (cfg!(windows) && query.contains('\\'))
-            || query.starts_with('.')
-            || query.starts_with('~'),
-        command_position: before.is_empty()
-            || before.ends_with('|')
-            || before.ends_with("&&")
-            || before.ends_with(';'),
+        replacement: anchor.replacement,
+        query: anchor.query,
+        command_position: shell.command_position,
+        path_context: anchor.path_context,
         command_word: words.first().cloned(),
         argument_index: words.len(),
         words,
-        query,
     }
 }
 
@@ -2091,6 +2185,10 @@ fn filesystem_candidates(
                 } else {
                     25
                 },
+                // A dot in the typed token is the explicit hidden-file request (the selector
+                // sends a bare `.` when its filter starts with one). The scanner must include
+                // dot entries or `cat .` can never list them.
+                show_hidden: token.query.starts_with('.'),
                 ..FileScanOptions::default()
             },
             cancellation: request.cancellation.clone(),
@@ -2111,7 +2209,16 @@ fn filesystem_candidates(
                         && (!tab_completion || tab_file_candidate_matches(candidate, &typed_prefix))
                 })
                 .map(|candidate| {
-                    candidate_from_file(request.shell_family, token, candidate, &root)
+                    candidate_from_file(
+                        request.shell_family,
+                        token,
+                        candidate,
+                        &root,
+                        matches!(
+                            request.trigger,
+                            CompletionTrigger::Tab | CompletionTrigger::PathContext
+                        ),
+                    )
                 }),
         );
         if batch.complete {
@@ -2126,6 +2233,7 @@ fn candidate_from_file(
     token: &TokenContext,
     candidate: FileCandidate,
     root: &Path,
+    relative_display: bool,
 ) -> CompletionCandidate {
     let unquoted_query = strip_matching_quotes(&token.query);
     let relative = candidate
@@ -2166,7 +2274,19 @@ fn candidate_from_file(
     } else {
         CompletionGroup::Files
     };
-    make_candidate(
+    // Tab completion shows the name relative to the scanned directory, so the selector's filter
+    // matches what the user sees (`co` matches `components/`, not the whole `src/components/`).
+    // Explicit completion keeps the full insertion text as its label for context.
+    let display = if relative_display {
+        let mut display = relative.to_string_lossy().into_owned();
+        if candidate.is_directory && !ends_with_shell_separator(&display) {
+            display.push(std::path::MAIN_SEPARATOR);
+        }
+        display
+    } else {
+        insert.clone()
+    };
+    let mut candidate = make_candidate(
         token.replacement,
         &insert,
         Some(if candidate.is_directory {
@@ -2185,7 +2305,9 @@ fn candidate_from_file(
             directory: candidate.is_directory,
         }),
         &token.query,
-    )
+    );
+    candidate.display_text = Arc::from(display);
+    candidate
 }
 
 fn git_candidates(
@@ -2910,14 +3032,6 @@ fn apply_replacement(buffer: &str, range: ByteRange, insertion: &str) -> Option<
     value.push_str(insertion);
     value.push_str(&buffer[range.end..]);
     Some(value)
-}
-
-fn clamp_boundary(value: &str, cursor: usize) -> usize {
-    let mut cursor = cursor.min(value.len());
-    while cursor > 0 && !value.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    cursor
 }
 
 #[must_use]
@@ -3656,9 +3770,15 @@ mod tests {
             is_directory: false,
             depth: 1,
         };
-        let value =
-            candidate_from_file(ShellFamily::Zsh, &token, candidate, Path::new("/repo/src"));
+        let value = candidate_from_file(
+            ShellFamily::Zsh,
+            &token,
+            candidate,
+            Path::new("/repo/src"),
+            true,
+        );
         assert_eq!(value.insert_text.as_ref(), "./src/utils.rs");
+        assert_eq!(value.display_text.as_ref(), "utils.rs");
     }
 
     #[test]
@@ -3854,6 +3974,80 @@ mod tests {
             ArgumentPolicy::Entries
         );
         assert!(file_slot.wants_filesystem(context.specs.as_slice()));
+    }
+
+    #[test]
+    fn completion_anchor_splits_the_prefix_and_the_selector_filter() {
+        let anchor = completion_anchor("cat ass", 7);
+        assert_eq!(anchor.replacement, ByteRange::new(4, 7));
+        assert_eq!(anchor.query, "ass");
+        assert_eq!(anchor.dir_prefix, "");
+        assert_eq!(anchor.filter, "ass");
+
+        let anchor = completion_anchor("cat src/co", 10);
+        assert_eq!(anchor.replacement, ByteRange::new(4, 10));
+        assert_eq!(anchor.dir_prefix, "src/");
+        assert_eq!(anchor.filter, "co");
+
+        let anchor = completion_anchor("cat .", 5);
+        assert_eq!(anchor.dir_prefix, "");
+        assert_eq!(anchor.filter, ".");
+        assert!(anchor.path_context);
+
+        let separator = std::path::MAIN_SEPARATOR;
+        let anchor = completion_anchor("cat ~", 5);
+        assert_eq!(anchor.dir_prefix, format!("~{separator}"));
+        assert_eq!(anchor.filter, "");
+        let anchor = completion_anchor("cat ..", 6);
+        assert_eq!(anchor.dir_prefix, format!("..{separator}"));
+        assert_eq!(anchor.filter, "");
+    }
+
+    #[test]
+    fn completion_anchor_uses_quotes_and_escapes_for_matching_only() {
+        let buffer = "cat \"my fol";
+        let anchor = completion_anchor(buffer, buffer.len());
+        assert_eq!(
+            &buffer[anchor.replacement.start..anchor.replacement.end],
+            "\"my fol"
+        );
+        assert_eq!(anchor.filter, "my fol");
+
+        #[cfg(unix)]
+        {
+            let buffer = "cat my\\ fol";
+            let anchor = completion_anchor(buffer, buffer.len());
+            assert_eq!(
+                &buffer[anchor.replacement.start..anchor.replacement.end],
+                "my\\ fol"
+            );
+            assert_eq!(anchor.filter, "my fol");
+        }
+    }
+
+    #[test]
+    fn completion_anchor_resolves_wrappers_and_operators_for_the_engine() {
+        let context = completion_test_context();
+        let sudo = token_context("sudo cat ass", 12);
+        assert_eq!(sudo.command_word.as_deref(), Some("cat"));
+        assert_eq!(sudo.argument_index, 1);
+        assert!(sudo.wants_filesystem(context.specs.as_slice()));
+
+        let pipe = token_context("ls|gr", 5);
+        assert!(pipe.command_position);
+        assert!(pipe.command_word.is_none());
+
+        let and = token_context("cd foo&&ca", 10);
+        assert!(and.command_position);
+        assert!(and.command_word.is_none());
+
+        let flag = token_context("git log --format=js", 19);
+        assert_eq!(flag.command_word.as_deref(), Some("git"));
+        assert_eq!(flag.words, vec!["git".to_owned(), "log".to_owned()]);
+        assert_eq!(
+            &"git log --format=js"[flag.replacement.start..flag.replacement.end],
+            "js"
+        );
     }
 
     #[test]

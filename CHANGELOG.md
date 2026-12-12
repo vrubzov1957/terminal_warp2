@@ -1,3 +1,30 @@
+# Iteration 169 follow-up — Tab completion is a selector session
+
+- **Tab no longer changes the composer before you choose.** `cat ass` + Tab used to auto-accept the
+  lone `assets/` match, replace the word with `assets/` and reopen the menu inside it with an empty
+  filter; Esc could not bring `ass` back. Tab now always opens the selector: the composer keeps
+  `cat ass`, the filter shows `ass`, and `assets/` is the selected row. Enter or a click commits;
+  Esc closes and leaves the composer untouched.
+- **Directories are entered inside the selector.** Tab or Right on a directory shows its contents
+  with a muted accent chip for the directory prefix (`assets/`), one level at a time. Backspace on
+  an empty filter returns to the parent with the child name restored as the filter; at the session
+  root it closes. No recursive nested dump and no secondary surface.
+- **The filter matches what is visible.** Path rows show the name relative to the scanned directory
+  (`components/`), while accepting inserts the full typed path (`src/components/`). A request is
+  made once per directory level; typing stays local and instant. Hidden entries are included only
+  when the filter starts with `.`.
+- **Completion and highlighting now share one token model.** The public
+  `nexus_intelligence::completion_anchor` is built on the existing shell lexer, so wrappers
+  (`sudo cat ass`), `VAR=value`, control operators (`ls|gr`), quotes and `--flag=value` agree with
+  command highlighting. Only the value after `=` is replaced.
+- **Windows is kept in scope.** Prefix splitting and the parent walk accept `/` and `\`, preserve
+  drive and UNC roots, and keep backslashes verbatim in the search text. The existing quoter owns
+  insertion quoting.
+- **Deleted the old fast path.** `single_tab_match_is_acceptable`, `accept_single_tab_completion`,
+  `reopen_tab_completion_inside_directory`, `TabCompletionIntent`, the descend-depth bound and
+  `CompletionBatch::directories_only` are gone. The decision and its rejected alternatives are
+  recorded in ADR-0088.
+
 # Iteration 171 — line-mode text rows start on the same grid as the scroll
 
 - **Command rows no longer get cut in half.** Iteration 170 put every *item* on the terminal row
