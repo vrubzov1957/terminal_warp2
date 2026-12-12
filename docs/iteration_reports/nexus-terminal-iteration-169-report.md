@@ -133,8 +133,8 @@ blocking later commands — is fixed as well.
 | `visual_test.py` full-screen TUI, alt-screen | passed | `tmp/visual-169-tui8`: background reaches the pane edges |
 | `visual_test.py` SSH host + connect | passed | `tmp/visual-169-ssh3` (badge), `tmp/visual-169-ssh5` (neutral `hto`) |
 | `visual_test.py` wheel probe | passed | `tmp/visual-169-mouse2`, `-mouse3`, `-mouse4` |
-| `./scripts/package-macos.sh` | PENDING | — |
-| Windows `./scripts/package-windows.sh` (via SSH) | PENDING | — |
+| `./scripts/package-macos.sh` | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41 MB) |
+| Windows `./scripts/package-windows.sh` (via SSH, `main` @ `c47b32e`) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` (40.3 MiB); the bundled `nexus.exe --version` reports `nexus 0.1.159` |
 
 **Pre-existing errors:**
 

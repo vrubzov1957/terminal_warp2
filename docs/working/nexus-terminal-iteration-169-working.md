@@ -1,6 +1,6 @@
 # Working document: iteration 169 — completion prefill, composer height, remote semantics, header OS badge, TUI edges and trackpad scroll
 
-> Document status: in progress (implementation and verification complete; gates, report and packages pending)
+> Document status: complete (all six fixes, gates, report and both platform packages)
 > Started: 2026-12-12 · Last updated: 2026-12-12
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
@@ -15,7 +15,7 @@
 | 4 | SSH pane header gets a small OS badge left of the running/split/close controls | An SSH pane shows the detected platform icon (fallback: server icon) with a platform tooltip; local panes show nothing; the badge follows the existing header fit cascade | done | `tmp/visual-169-ssh3`: a gray Ubuntu badge (the runtime probe reported Ubuntu; the configured value was Linux, so the verified runtime platform won) before `Blocks`, with tooltip `Ubuntu host`; local panes in the same runs render no badge; the mark uses the muted action-icon tint like the neighbouring controls |
 | 5 | Alternate-screen TUI edge backgrounds extend to the pane edges while glyphs stay on the grid | In an alt-screen TUI the top/bottom/left/right padding and the sub-row remainder take the colour of the adjacent edge cells; the primary screen is unchanged | done | `tmp/visual-169-tui8`: a full-screen TUI paints from x=22 to x=1897 px and from the pane header to the composer (pixel probe at y=200/300/900/1080/1100/1120), while the first failing run (`tmp/visual-169-tui4`) still had the 40 px left/right bands; unit test `alternate_screen_edge_backgrounds_extend_to_the_pane_surface` |
 | 6 | Trackpad wheel input reaches TUI programs smoothly, with no dead zone and no 12-row jump | A slow 2–3 mm swipe in a mouse-tracking TUI advances one row at a time; a direction change is immediate; the wheel never falls through to the history list while a TUI owns the wheel | done | `tmp/visual-169-mouse3`: ten 4 px deltas 120 ms apart produce three SGR wheel reports (one per whole row); `tmp/visual-169-mouse4`: three 4 px deltas 500 ms apart produce zero reports (pause reset); `tmp/visual-169-mouse2`: notched up/down/up/down arrive 1:1; unit tests for the accumulator and the claim predicate |
-| 7 | Documentation and verification | Working document, CHANGELOG, ADR(s), report passing `check_report.py`, `check.sh`, both packages | in progress | this document; CHANGELOG, ADR-0083…0085, report (`check_report.py` OK) and `check.sh` (`tmp/check-169c.log`, `CHECK=0`); both packages are the remaining evidence |
+| 7 | Documentation and verification | Working document, CHANGELOG, ADR(s), report passing `check_report.py`, `check.sh`, both packages | done | this document, CHANGELOG, ADR-0083…0085, report (`check_report.py` OK), `check.sh` (`tmp/check-169c.log`, `CHECK=0`), macOS package (`tmp/pkg-macos-169.log`, 19 checks) and Windows package (`tmp/pkg-windows-169.log`, 16 checks) |
 
 ## 2. Initial repository state
 
@@ -74,7 +74,7 @@
 - [x] Step 5 — TUI edge background extension for the alternate screen, with geometry tests.
 - [x] Step 6 — Wheel accumulator and per-row SGR reports; consume the gesture when the TUI claims it; tests.
 - [ ] Step 7 — Gates: `cargo fmt`, clippy, `nexus-ui`/`nexus-ergonomics` tests, `scripts/check.sh`, `static-validate.py`.
-- [ ] Step 8 — Documentation (CHANGELOG, ADR), report, both platform packages.
+- [x] Step 8 — Documentation (CHANGELOG, ADR), report, both platform packages.
 
 ## 6. Decisions, risks, must-not-break
 
@@ -133,8 +133,10 @@
 | 2026-12-12 | `cargo clippy -p nexus-ui -p nexus-ergonomics --all-targets --features nexus-ui/lua-config -- -D warnings` | pass | `tmp/clippy-169.log` |
 | 2026-12-12 | `./scripts/check.sh` (first run) | failed in `nexus-i18n` | pre-existing race: `with_language` had no lock; the crate alone passes 6/6 |
 | 2026-12-12 | `cargo test -p nexus-i18n` three times | pass | 6/6 each; the lock was added to the test helper |
-| 2026-12-12 | `cd ` + Tab harness retry | inconclusive | the window did not become a key window under the compile load (`no on-screen window found`); the whitespace case is pinned by `completion_filter_word("cd ", 3) == None` |
+| 2026-12-12 | `cd\s` + Tab harness retry | observed | the completion opened with an empty prefill and the existing full-rule path auto-accepted the single directory candidate (the cwd path); the prefill stays empty in that branch, pinned by `completion_filter_word("cd ", 3) == None` (`tmp/visual-169-tabspace2`) |
 | 2026-12-12 | `./scripts/check.sh` (third run, with the i18n lock) | pass | `tmp/check-169c.log`, `CHECK=0`; static validation 149 700 files; fmt, check, clippy `-D warnings` and the workspace test suite |
+| 2026-12-12 | `./scripts/package-macos.sh` at `c47b32e` | pass | `PKG=0`, 19 verify checks, `dist/Nexus-Terminal-macos-unsigned.zip` |
+| 2026-12-12 | Windows `./scripts/package-windows.sh` at `c47b32e` (via SSH) | pass | `WINPKG=0`, 16 verify checks, `nexus.exe --version` reports `nexus 0.1.159` |
 
 ## 9. Step log
 
@@ -152,3 +154,6 @@
   reports verified with a mouse-tracking probe TUI.
 - 2026-12-12 — Automation submission now marks `user_command_submitted`; the "Starting shell…"
   regression in harness runs is gone.
+- 2026-12-12 — `check.sh` passed (`tmp/check-169c.log`); committed `c47b32e` and pushed.
+- 2026-12-12 — macOS package and Windows package built from `c47b32e`; both `verify-package`
+  runs passed (19 and 16 checks).
