@@ -487,8 +487,8 @@ mod tests {
     #[test]
     fn plain_ipv4_is_colored_without_touching_other_text() {
         assert_eq!(
-            colorize(b"from 92.118.205.211:22"),
-            b"from \x1b[38;2;203;166;247m92.118.205.211\x1b[39m:22"
+            colorize(b"from 203.0.113.10:22"),
+            b"from \x1b[38;2;203;166;247m203.0.113.10\x1b[39m:22"
         );
     }
 
