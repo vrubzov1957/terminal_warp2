@@ -109,4 +109,48 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 | Windows control experiment `tmp/visual-167-win-closehoriz2` | no-op | The same injected click on the horizontal bar's close button also does nothing, so the method cannot verify native caption buttons |
 | Windows visual `tmp/visual-167-win-rowclick` | passed | An injected click on a vertical row selects that tab, so the injection path itself reaches the app |
 | Windows visual `tmp/visual-167-win-color8` | passed | Ocean tints the vertical icon, no coloured outline |
-| Branch flow | passed | `iteration-167` pushed from macOS, pulled on the Windows checkout, merged into `main` |
+| `git push -u origin iteration-167` then `git merge --ff-only iteration-167` | passed | The branch was pushed from macOS, pulled on the Windows checkout and fast-forwarded into `main` |
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings
+cargo test -p nexus-ui --lib --features lua-config
+cargo test -p nexus-ergonomics
+python3 scripts/static-validate.py
+./scripts/check.sh
+./scripts/package-macos.sh
+# Windows builder (192.168.3.60), Git Bash
+./scripts/package-windows.sh
+# visual harness, macOS and Windows
+python3 scripts/visual_test.py --binary target/debug/nexus-terminal --out tmp/visual-167-mac-cd5 \
+  --wait 9 --input-startup-ms 5000 --input-delay-ms 900 --input 'type:cd\s' --input key:tab \
+  --input 'type:D' --quit-after-ms 13000
+```
+
+## Not done and limitations
+
+- **Native caption button clicks are unverified.** GPUI resolves `WindowControlArea` from its own
+  last mouse-move hit test (`window.mouse_hit_test.ids`). Neither the harness's synthetic clicks nor
+  an injected `mouse_event` populates it, so clicking the band's close button does nothing in the
+  harness. The control experiment on the horizontal bar
+  (`tmp/visual-167-win-closehoriz2`) fails the same way, so this is a harness limit, not evidence
+  that the band is broken. Minimize and maximize were therefore not exercised either.
+- **The fullscreen hide path is not captured.** The band is gated on `!window.is_fullscreen()`, but
+  no capture toggles fullscreen on Windows.
+- **Minimize/maximize glyph hover states are not captured** for the same reason as the clicks.
+- The Windows checkout still holds a `git stash` entry with the stale `scp` copies from before the
+  branch sync; it is superseded and can be dropped.
+
+## Notes for the next iteration
+
+- Use `git fetch` + `git switch` on the Windows builder instead of `scp` for sources. The stale
+  copies were what made the two trees look like they had drifted.
+- If native window controls must be verified by capture, the harness needs a mode that sends a real
+  `WM_NCHITTEST`-aware click (or a `WindowControlArea` override that lets a synthetic click report
+  the area). The current `click:` input bypasses GPUI's platform hit test by design.
+- `CompletionBatch::directories_only` is now part of the completion contract; any new provider must
+  set it or `cd` will regress to auto-descend.
+- The `nexus::completion` debug target stays in the harness log; keep it if a future completion
+  regression needs the same focus/trigger evidence.
