@@ -1,3 +1,23 @@
+# Iteration 168 — honest scroll geometry and a working durable archive
+
+- **The scrollbar no longer lies about a long block.** The ghostty surface counted page evictions
+  twice when it advanced the scrollback trim base, so a 60 000-line `seq` reported 106 952 logical
+  rows. The timeline therefore painted ~1.8× the real line count, the thumb shrank while the block
+  finished and the position jumped. The tracked bottom-row delta is now the only trim authority:
+  the same block reports 60 002 items and the count is stable at completion.
+- **A block longer than the scrollback ring keeps its body.** The ghostty path never streamed rows
+  into the durable store while a command ran, so completion could freeze only the engine tail and
+  the timeline painted the gap as blank rows. A live capture now hands every history row to the
+  store as it scrolls off, in chunks that never exceed half the history ring.
+- **A pre-156D archive no longer disables the durable store.** Version-1 chunks used to turn the
+  whole store off, which silently sent every completed block back to full in-memory retention: a
+  live app with seven panes retained ~1.6 GB while `output.sqlite3` was not even open. The store
+  now migrates legacy chunks in place on first open and logs how many it rewrote, so completed
+  blocks keep a 512-row preview and the rest stays on disk.
+- **The inflating scroll anchors are gone.** With exact absolute row ids the completion path
+  applies a small, correct identity remap instead of a huge delta, so a long log no longer
+  teleports when the running block becomes completed.
+
 # Iteration 167 — Windows completion parity, focusable completion filter and vertical-tab controls
 
 - **Completion filter takes real focus.** The popup's filter row is a focusable field with an

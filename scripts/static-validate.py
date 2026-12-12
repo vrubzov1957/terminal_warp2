@@ -2542,6 +2542,42 @@ def iteration_165_contracts() -> None:
             fail(f"iteration-165 contract: remote failure marker lost ({marker!r})")
 
 
+def iteration_168_contracts() -> None:
+    ghostty = (ROOT / "crates/nexus-session/src/ghostty_surface.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        # The durable capture that keeps a block longer than the engine ring complete.
+        "struct GhosttyLiveCapture",
+        "fn capture_history_rows",
+        "fn capture_progress",
+        # The tracked-row delta is the only trim authority.
+        "trim_base_matches_evicted_rows_for_a_long_stream",
+        "live_capture_archives_the_head_of_a_long_block",
+    ):
+        if marker not in ghostty:
+            fail(f"iteration-168 contract: ghostty marker lost ({marker!r})")
+    store = (ROOT / "crates/nexus-output-store/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "fn migrate_legacy_encoding",
+        "migrate_legacy_encoding(&path)",
+    ):
+        if marker not in store:
+            fail(f"iteration-168 contract: output-store marker lost ({marker!r})")
+    migration_test = (
+        ROOT / "crates/nexus-output-store/tests/legacy_migration.rs"
+    ).read_text(encoding="utf-8", errors="replace")
+    if "fn a_legacy_chunk_does_not_disable_the_store" not in migration_test:
+        fail("iteration-168 contract: the legacy-store migration test disappeared")
+    session = (ROOT / "crates/nexus-session/src/session.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "frame.lines.len().min(192)" not in session:
+        fail("iteration-168 contract: the durable preview grew back past 192 rows")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2578,6 +2614,7 @@ def main() -> int:
     iteration_158_contracts()
     iteration_159_contracts()
     iteration_165_contracts()
+    iteration_168_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()

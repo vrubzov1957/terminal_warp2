@@ -1009,8 +1009,12 @@ fn reflow_visible_pane_owned_records(
 
 const TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT: usize = 1_024;
 const TIMELINE_TERMINAL_PAINT_CACHE_LIMIT: usize = 768;
-const TIMELINE_TERMINAL_SOURCE_CACHE_BYTES: usize = 24 * 1024 * 1024;
-const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+// Per-pane, not process-wide: seven panes at 24 + 16 MiB could hold ~280 MiB of scene copies
+// while the visible window is ~40 rows. One 24-row chunk at 200 columns costs ~230 KiB, so 8 MiB
+// still keeps ~35 chunks (~840 rows) of scroll-back shaping; the durable store pages anything
+// older. The paint budget only mirrors glyph and colour arrays for the same chunks.
+const TIMELINE_TERMINAL_SOURCE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 6 * 1024 * 1024;
 // Lazy stamped LRU queues keep eviction amortized O(1) during long cold scrolls. Stale touch
 // records are compacted periodically so a very hot viewport cannot grow the queues unbounded.
 const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT * 4;

@@ -70,6 +70,9 @@ pub(crate) struct GhosttySurface {
     inner: Arc<Mutex<GhosttySurfaceState>>,
     replies: Arc<Mutex<Vec<Vec<u8>>>>,
     pty_writer: Option<flume::Sender<Vec<u8>>>,
+    /// Test seam: an explicit durable store. The app leaves this unset and uses the process-wide
+    /// store installed by `nexus_output_store::install_default`.
+    output_store: Option<Arc<nexus_output_store::OutputStore>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +116,93 @@ struct ReflowCarryover {
     truncated_before: bool,
 }
 
+/// Streams a running block's rows into the durable output store as they leave the visible grid.
+///
+/// The ghostty engine keeps only `scrollback_lines` rows, so a block longer than the ring used to
+/// lose its whole body: completion could freeze at most the tail, while the timeline still
+/// claimed the full line count and painted blank rows for the gap. Capturing history rows as they
+/// appear mirrors the alacritty `LiveOutputCapture` and makes the store the only owner of the
+/// block's full output.
+struct GhosttyLiveCapture {
+    block_id: BlockId,
+    /// First absolute grid row attributed to the block (the prompt/echo row is excluded).
+    anchor_absolute: i64,
+    /// First absolute grid row not yet handed to the store.
+    next_absolute: i64,
+    /// Logical rows handed to (or buffered for) the store. Kept independent of grid coordinates
+    /// so a re-anchor or resize cannot restart the block's line numbering.
+    next_logical: usize,
+    columns: u16,
+    pending_start: usize,
+    pending: Vec<StyledLine>,
+    store: Arc<nexus_output_store::OutputStore>,
+}
+
+const LIVE_CAPTURE_FLUSH_LINES: usize = 256;
+
+impl GhosttyLiveCapture {
+    fn new(
+        block_id: BlockId,
+        anchor_absolute: i64,
+        columns: u16,
+        store: Arc<nexus_output_store::OutputStore>,
+    ) -> Self {
+        Self {
+            block_id,
+            anchor_absolute,
+            next_absolute: anchor_absolute,
+            next_logical: 0,
+            columns,
+            pending_start: 0,
+            pending: Vec::new(),
+            store,
+        }
+    }
+
+    fn captured_lines(&self) -> usize {
+        self.next_logical
+    }
+
+    fn reanchor(&mut self, anchor_absolute: i64, columns: u16) {
+        if anchor_absolute != self.anchor_absolute {
+            self.flush();
+            self.pending.clear();
+            self.anchor_absolute = anchor_absolute;
+            // Mirror the alacritty capture: the new anchor defines the window. A downward move
+            // (ConPTY submit floor) leaves `next_absolute` ahead of the old rows and the `push`
+            // filter still rejects them; an upward move (Unix `C`) starts capturing the rows the
+            // old anchor had excluded.
+            self.next_absolute = anchor_absolute;
+            self.pending_start = self.next_logical;
+        }
+        self.columns = columns;
+    }
+
+    fn push(&mut self, absolute: i64, line: StyledLine) {
+        if absolute < self.anchor_absolute || absolute < self.next_absolute {
+            return;
+        }
+        if self.pending.is_empty() {
+            self.pending_start = self.next_logical;
+        }
+        self.pending.push(line);
+        self.next_logical = self.next_logical.saturating_add(1);
+        self.next_absolute = absolute.saturating_add(1);
+        if self.pending.len() >= LIVE_CAPTURE_FLUSH_LINES {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.pending);
+        self.store
+            .append_rows(self.block_id, self.pending_start, self.columns, lines);
+    }
+}
+
 struct GhosttySurfaceState {
     vt: GhosttyVt,
     /// Requested line ceiling before the global fair share is applied.
@@ -132,6 +222,8 @@ struct GhosttySurfaceState {
     active_block: Option<BlockId>,
     anchors: HashMap<BlockId, BlockAnchor>,
     carryover: Option<ReflowCarryover>,
+    /// Durable capture for the active block while the output store is enabled.
+    live_capture: Option<GhosttyLiveCapture>,
     row_memo: HashMap<i64, Arc<StyledLine>>,
     damage: TerminalDamageSnapshot,
     /// Palette the memoized rows were materialized with; a theme switch clears the memo.
@@ -146,6 +238,9 @@ struct GhosttySurfaceState {
 
 impl Drop for GhosttySurfaceState {
     fn drop(&mut self) {
+        if let Some(mut capture) = self.live_capture.take() {
+            capture.flush();
+        }
         self.budget.release(self.budget_cells);
         if self.budget.is_global() {
             leave_grid_surface();
@@ -226,6 +321,12 @@ impl GhosttySurfaceState {
 }
 
 impl GhosttySurface {
+    #[cfg(test)]
+    fn with_output_store(mut self, store: Arc<nexus_output_store::OutputStore>) -> Self {
+        self.output_store = Some(store);
+        self
+    }
+
     pub(crate) fn new(
         dimensions: TerminalDimensions,
         line_limit: usize,
@@ -257,6 +358,7 @@ impl GhosttySurface {
         Ok(Self {
             replies,
             pty_writer,
+            output_store: None,
             inner: Arc::new(Mutex::new(GhosttySurfaceState {
                 vt,
                 line_limit,
@@ -270,6 +372,7 @@ impl GhosttySurface {
                 active_block: None,
                 anchors: HashMap::new(),
                 carryover: None,
+                live_capture: None,
                 row_memo: HashMap::new(),
                 damage: TerminalDamageSnapshot::default(),
                 palette,
@@ -373,6 +476,19 @@ impl GhosttySurface {
             .anchors
             .insert(block_id, BlockAnchor::at(anchor_line, false));
         state.carryover = None;
+        state.live_capture = self
+            .output_store
+            .clone()
+            .or_else(|| nexus_output_store::global().cloned())
+            .filter(|store| store.is_enabled())
+            .map(|store| {
+                GhosttyLiveCapture::new(
+                    block_id,
+                    anchor_line,
+                    state.vt.columns(),
+                    Arc::clone(&store),
+                )
+            });
         left_alternate_screen
     }
 
@@ -421,16 +537,26 @@ impl GhosttySurface {
         true
     }
 
-    /// The Ghostty path feeds the archive from engine rows at completion, not from a live capture.
-    /// The receiver is kept for the uniform surface API so the wrapper can dispatch blindly.
-    #[allow(clippy::unused_self)]
-    pub(crate) fn capture_progress(&self, _block_id: BlockId) -> Option<(usize, u16)> {
-        None
+    /// Rows of the active block already handed to the durable store, plus their column geometry.
+    ///
+    /// The capture is flushed first so the completion path can append only the rows the store does
+    /// not have yet: the writer processes `Append` before the `Finish` that follows this call.
+    pub(crate) fn capture_progress(&self, block_id: BlockId) -> Option<(usize, u16)> {
+        let mut state = self.inner.lock();
+        let capture = state.live_capture.as_mut()?;
+        if capture.block_id != block_id {
+            return None;
+        }
+        capture.flush();
+        Some((capture.captured_lines(), capture.columns))
     }
 
     pub(crate) fn finish_block(&self, block_id: BlockId) {
         let mut state = self.inner.lock();
         state.anchors.remove(&block_id);
+        if let Some(mut capture) = state.live_capture.take() {
+            capture.flush();
+        }
         if state.active_block == Some(block_id) {
             state.active_block = None;
         }
@@ -452,6 +578,11 @@ impl GhosttySurface {
             return state.revision;
         }
         state.plan_carryover(max_live_lines);
+        // A reflow rebases every absolute row id, so the capture window cannot survive it. Flush
+        // what was already attributed to the block; the completion path keeps the carry-over.
+        if let Some(mut capture) = state.live_capture.take() {
+            capture.flush();
+        }
         if let Err(error) = state.vt.resize(cols, rows) {
             tracing::warn!(%error, "libghostty-vt resize failed");
             return state.revision;
@@ -748,7 +879,11 @@ impl GhosttySurfaceState {
             return 0;
         }
         let mut scrolled_total = 0usize;
-        for chunk in newline_chunks(bytes, GHOSTTY_WRITE_CHUNK_LINES) {
+        // Never write more rows in one chunk than half the history ring: a chunk that overflows
+        // the ring evicts rows it just wrote, and the durable capture can no longer read them.
+        let chunk_lines = GHOSTTY_WRITE_CHUNK_LINES
+            .min(self.applied_history_limit.max(1).saturating_div(2).max(1));
+        for chunk in newline_chunks(bytes, chunk_lines) {
             if self.vt.alternate_screen() {
                 self.vt.write(chunk);
                 continue;
@@ -761,6 +896,10 @@ impl GhosttySurfaceState {
             let bottom = bottom.min(total_before.saturating_sub(1));
             let tracked = self.vt.track_screen_point(0, bottom).ok();
             let before_y = tracked.as_ref().and_then(GhosttyTrackedRef::screen_point);
+            // Capture the rows that this chunk is about to evict while the engine still has them.
+            // The ring can hold fewer rows than one chunk writes, so a post-write capture alone
+            // silently dropped the head of a fast block.
+            self.capture_history_rows();
             self.vt.write(chunk);
             if self.vt.alternate_screen() {
                 // The chunk switched to the alternate screen (or is still in it): primary
@@ -769,16 +908,25 @@ impl GhosttySurfaceState {
             }
             let history_after = self.vt.scrollback_rows();
             let after_y = tracked.as_ref().and_then(GhosttyTrackedRef::screen_point);
-            let appended = match (before_y, after_y) {
-                (Some((_, before)), Some((_, after))) => before.saturating_sub(after),
-                _ => {
-                    u32::try_from(history_after.saturating_sub(history_before)).unwrap_or(u32::MAX)
-                }
-            };
-            let appended = usize::try_from(appended).unwrap_or(usize::MAX);
-            // `appended` is the tracked-row delta (rows trimmed by the ring) when the point
-            // survived. A scroll also grows the history when the ring is below its cap, so the
-            // two terms together are the real scroll count; the delta alone undercounts it.
+            // The tracked point is the newest content row (the bottom viewport row). It only moves
+            // up when rows are evicted from the front of history, so its delta *is* the evicted
+            // count. History can also shrink by a whole page in the same write, and adding
+            // `history_before - history_after` on top of the tracked delta double-counted every
+            // page eviction: a 60 000-row `seq` advanced the trim base to ~79 000, which inflated
+            // every absolute row id and made the timeline claim ~1.8x the real line count.
+            let (appended, trimmed) =
+                if let (Some((_, before)), Some((_, after))) = (before_y, after_y) {
+                    let moved = usize::try_from(before.saturating_sub(after)).unwrap_or(usize::MAX);
+                    (moved, moved)
+                } else {
+                    // The tracked row itself was evicted (page-granular eviction after a scroll),
+                    // so the tracked delta is unavailable and the history delta is the only
+                    // surviving signal. `appended` keeps its old meaning for the scroll count.
+                    let added = history_after.saturating_sub(history_before);
+                    (added, history_before.saturating_sub(history_after))
+                };
+            // A scroll grows history when the ring is below its cap, so the tracked delta alone
+            // undercounts the scroll; the two terms together are the real scroll count.
             let mut scrolled = history_after
                 .saturating_sub(history_before)
                 .saturating_add(appended);
@@ -788,9 +936,6 @@ impl GhosttySurfaceState {
                 scrolled = 1;
             }
             scrolled_total = scrolled_total.saturating_add(scrolled);
-            let trimmed = history_before
-                .saturating_add(appended)
-                .saturating_sub(history_after);
             if trimmed > 0 {
                 self.trimmed_total = self
                     .trimmed_total
@@ -804,8 +949,42 @@ impl GhosttySurfaceState {
                     self.last_prompt_absolute_line = None;
                 }
             }
+            self.capture_history_rows();
         }
         scrolled_total
+    }
+
+    /// Hand every history row the active block produced since the previous chunk to the durable
+    /// store. History rows are immutable and already off-screen, so capturing them here cannot
+    /// duplicate a row that the live frame may still rewrite.
+    fn capture_history_rows(&mut self) {
+        let Some(mut capture) = self.live_capture.take() else {
+            return;
+        };
+        let trimmed = self.trimmed_total;
+        let history = i64::try_from(self.vt.scrollback_rows()).unwrap_or(i64::MAX);
+        let end = trimmed.saturating_add(history);
+        // A trim outside the capture window (explicit history trim, reflow) can move the retained
+        // start past the next row. Skip the gap instead of stalling on rows the engine no longer
+        // has; the completion path reports the block as truncated when that happened.
+        if capture.next_absolute < trimmed {
+            capture.next_absolute = trimmed;
+        }
+        let start = capture.next_absolute;
+        if start < end {
+            let screen_start = usize::try_from(start - trimmed).unwrap_or(usize::MAX);
+            let screen_end = usize::try_from(end - trimmed)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(1);
+            if let Ok(rows) = self.vt.rows_in_screen_range(screen_start, screen_end) {
+                for (screen_y, row) in rows {
+                    let absolute =
+                        trimmed.saturating_add(i64::try_from(screen_y).unwrap_or(i64::MAX));
+                    capture.push(absolute, styled_line(&row));
+                }
+            }
+        }
+        self.live_capture = Some(capture);
     }
 
     fn cursor_screen_y(&self) -> i64 {
@@ -948,6 +1127,11 @@ impl GhosttySurfaceState {
         };
         self.anchors.insert(block_id, anchor);
         self.active_block = Some(block_id);
+        if let Some(capture) = self.live_capture.as_mut()
+            && capture.block_id == block_id
+        {
+            capture.reanchor(anchor.absolute_line, self.vt.columns());
+        }
     }
 
     fn plan_carryover(&mut self, max_live_lines: usize) {
@@ -1649,6 +1833,112 @@ mod tests {
             lines.last().is_some_and(|line| line == "tail"),
             "tail must stay at the logical end: {lines:?}"
         );
+    }
+
+    #[test]
+    fn trim_base_matches_evicted_rows_for_a_long_stream() {
+        let surface = GhosttySurface::new(dimensions(80, 24), 10_000, usize::MAX, None)
+            .expect("ghostty surface");
+        let block = BlockId::new();
+        surface.begin_block(block);
+        surface.advance(b"\r\n");
+        let mut written = 0usize;
+        for batch in 0..12 {
+            let mut output = String::new();
+            for index in 0..5_000 {
+                let _ = write!(output, "line {}\r\n", batch * 5_000 + index);
+            }
+            written += 5_000;
+            surface.advance(output.as_bytes());
+            let state = surface.inner.lock();
+            println!(
+                "written={written} trimmed={} history={} total_rows={}",
+                state.trimmed_total,
+                state.vt.scrollback_rows(),
+                state.vt.total_rows()
+            );
+        }
+        let state = surface.inner.lock();
+        let trimmed = state.trimmed_total;
+        let history = state.vt.scrollback_rows();
+        drop(state);
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        println!(
+            "final trimmed={trimmed} history={history} frame_start={} frame_total={} len={}",
+            frame.output_start_line,
+            frame.output_total_lines,
+            frame.lines.len()
+        );
+        let grid = surface.grid_stats();
+        let total_rows = grid.history_rows + grid.rows;
+        let accounted = i64::try_from(total_rows).unwrap() + trimmed;
+        let expected = i64::try_from(written).unwrap() + 1;
+        assert!(
+            (accounted - expected).abs() <= 1,
+            "trim base + every retained row must equal the written row count: {accounted} vs {expected}"
+        );
+        assert!(
+            frame.output_total_lines <= written + 2,
+            "the completed frame must not claim more rows than were written: {} vs {}",
+            frame.output_total_lines,
+            written + 2
+        );
+    }
+
+    #[test]
+    fn live_capture_archives_the_head_of_a_long_block() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = nexus_output_store::OutputStore::open(
+            nexus_output_store::OutputStoreConfig::at_path(directory.path().join("output.sqlite3")),
+        );
+        // A tiny history ring keeps only a couple of hundred rows, far less than the block.
+        let surface = GhosttySurface::new(dimensions(80, 10), 200, usize::MAX, None)
+            .expect("ghostty surface")
+            .with_output_store(Arc::clone(&store));
+        let block = BlockId::new();
+        surface.advance(b"$ seq\r\n");
+        surface.begin_block(block);
+        surface.reanchor_block_at_cursor(block);
+        let mut output = String::new();
+        for index in 0..3_000 {
+            let _ = write!(output, "line {index}\r\n");
+        }
+        surface.advance(output.as_bytes());
+        let captured = surface
+            .capture_progress(block)
+            .map_or(0, |(lines, _columns)| lines);
+        assert!(
+            captured > 2_000,
+            "the capture must follow the block past the engine ring, captured {captured}"
+        );
+        let frame = surface.frame_for_completed_block(5_000, None, false);
+        assert!(
+            plain_lines(&frame)
+                .last()
+                .is_some_and(|line| line == "line 2999"),
+            "the tail must stay at the logical end"
+        );
+        surface.finish_block(block);
+        assert!(
+            store.flush_sync(),
+            "the store must commit the captured rows"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(line) = store.line(block, 0) {
+                assert_eq!(
+                    line.plain_text().trim_end(),
+                    "line 0",
+                    "the durable store must serve the first block row"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the store never served the first block row"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

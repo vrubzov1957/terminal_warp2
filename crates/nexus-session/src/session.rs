@@ -1828,6 +1828,10 @@ fn freeze_surface_output(
     if let Some(store) = nexus_output_store::global().filter(|store| store.is_enabled()) {
         let captured_lines = capture.map_or(0, |(lines, _)| lines);
         let total_lines = frame.output_total_lines.max(captured_lines);
+        // The live capture owns the block prefix; the engine ring only decides whether the frame
+        // itself is truncated. When the capture already covers the frame's first row the block is
+        // complete on disk, so it must not be reported as truncated to the timeline.
+        let truncated_before = frame.truncated_before && captured_lines < frame.output_start_line;
         let frame_start = frame.output_start_line;
         let append_from = frame_start.max(captured_lines);
         if append_from < total_lines {
@@ -1838,10 +1842,13 @@ fn freeze_surface_output(
             }
         }
         let meta = block_store_meta(engine, block_id);
-        store.finish_block(meta, total_lines, frame.columns, frame.truncated_before);
-        // Keep the last 512 rows resident for an immediate first paint and for an inexpensive
-        // selection/copy of the visible tail. The rest is paged from SQLite.
-        let preview_len = frame.lines.len().min(512);
+        store.finish_block(meta, total_lines, frame.columns, truncated_before);
+        // Keep a short resident tail for an immediate first paint and an inexpensive
+        // selection/copy of the visible rows. The timeline materializes at most 192 lines of one
+        // block (`effective_materialized_line_limit`), so a larger preview only duplicates rows
+        // that scrolling would page from SQLite anyway. Seven panes × 500 retained blocks made a
+        // 512-row preview the largest avoidable copy in the process.
+        let preview_len = frame.lines.len().min(192);
         let preview_start = total_lines.saturating_sub(preview_len);
         let preview = if preview_len == 0 {
             Vec::new()
@@ -1854,7 +1861,7 @@ fn freeze_surface_output(
             0,
             preview_start,
             total_lines,
-            frame.truncated_before,
+            truncated_before,
             Some(frame.columns),
         );
         return frozen || total_lines > 0;

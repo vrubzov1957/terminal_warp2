@@ -325,10 +325,24 @@ impl OutputStore {
             shared.status.write().enabled = false;
             return Arc::new(Self { shared });
         }
-        if let Some(hint) = legacy_encoding_hint(&path) {
-            shared.status.write().last_error = Some(hint);
-            shared.status.write().enabled = false;
-            return Arc::new(Self { shared });
+        // Version-1 chunks used to disable the whole store, which silently sent every completed
+        // block back to full in-memory retention: seven panes with a 128 MiB frozen-output budget
+        // each grew the app to ~1.6 GB while the archive sat unused. Migrate in place instead;
+        // the operation is transactional, so the GUI and the daemon can race on startup.
+        if legacy_encoding_hint(&path).is_some() {
+            match migrate_legacy_encoding(&path) {
+                Ok(migrated) => warn!(
+                    migrated,
+                    path = %path.display(),
+                    "migrated legacy output-store chunks to the current color encoding"
+                ),
+                Err(error) => {
+                    shared.status.write().last_error =
+                        Some(format!("legacy output-store migration failed: {error}"));
+                    shared.status.write().enabled = false;
+                    return Arc::new(Self { shared });
+                }
+            }
         }
         let quota = config.quota_bytes;
         let max_blocks = config.max_blocks.max(1);
@@ -649,6 +663,60 @@ impl PendingBlock {
 ///
 /// This is the only place the old encoding is detected at runtime. The fix is the one-off
 /// `scripts/migrate-terminal-colors` tool, not an in-app upgrade path.
+/// Rewrite every version-1 chunk with the current color encoding.
+///
+/// Chunks that cannot be decoded or re-encoded are dropped: keeping them would make the next
+/// startup migrate again, and a chunk the current decoder cannot read is not history the timeline
+/// can show anyway. Returns how many chunks were rewritten.
+fn migrate_legacy_encoding(path: &Path) -> rusqlite::Result<usize> {
+    let mut connection = Connection::open(path)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // `output_chunk` is a WITHOUT ROWID table keyed by (block_id, chunk_index).
+    let rows = {
+        let mut statement = transaction.prepare(
+            "SELECT block_id, chunk_index, payload, payload_crc FROM output_chunk WHERE encoding = ?1",
+        )?;
+        statement
+            .query_map([LEGACY_ENCODING_V1], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, u32>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut migrated = 0usize;
+    for (block_id, chunk_index, payload, crc) in rows {
+        let Ok(lines) = decode_legacy_v1(&payload, crc) else {
+            warn!(%block_id, chunk_index, "dropping an output chunk the legacy decoder cannot read");
+            transaction.execute(
+                "DELETE FROM output_chunk WHERE block_id = ?1 AND chunk_index = ?2",
+                rusqlite::params![block_id, chunk_index],
+            )?;
+            continue;
+        };
+        let Ok((payload, crc)) = encode(&lines) else {
+            warn!(%block_id, chunk_index, "dropping an output chunk the current encoder cannot write");
+            transaction.execute(
+                "DELETE FROM output_chunk WHERE block_id = ?1 AND chunk_index = ?2",
+                rusqlite::params![block_id, chunk_index],
+            )?;
+            continue;
+        };
+        transaction.execute(
+            "UPDATE output_chunk SET encoding = ?3, payload = ?4, payload_crc = ?5
+             WHERE block_id = ?1 AND chunk_index = ?2",
+            rusqlite::params![block_id, chunk_index, ENCODING, payload, i64::from(crc)],
+        )?;
+        migrated = migrated.saturating_add(1);
+    }
+    transaction.commit()?;
+    Ok(migrated)
+}
+
 fn legacy_encoding_hint(path: &Path) -> Option<String> {
     if !path.exists() {
         return None;
@@ -1009,8 +1077,11 @@ fn write_chunk(
         ],
     )?;
     connection.execute(
+        // `stored_lines = 0` is the real "first chunk" test: a block whose first chunk starts at
+        // line 0 and one whose first chunk starts at 55 000 must both keep that start, and the old
+        // `stored_from_line = 0` test treated a real 0 start as unset.
         "UPDATE output_block SET stored_lines = stored_lines + ?2,
-             stored_from_line = CASE WHEN stored_from_line = 0 THEN ?3 ELSE MIN(stored_from_line, ?3) END
+             stored_from_line = CASE WHEN stored_lines = 0 THEN ?3 ELSE MIN(stored_from_line, ?3) END
          WHERE block_id = ?1",
         params![
             block_id.to_string(),
