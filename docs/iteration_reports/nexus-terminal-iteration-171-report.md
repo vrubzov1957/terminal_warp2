@@ -142,6 +142,11 @@ none
 
 ## Notes for the next iteration
 
+- The managed SSH test host (`root@95.182.114.99`) still produces no login banner, so the startup
+  title is pinned by the row geometry (`virtual_startup_header_height` = 3 rows, one-row card and
+  `iteration_170_startup_card_items_are_whole_rows_at_every_pitch`), not by a live SSH capture.
+- A live window resize can show a partial row for the single frame before the measured container
+  height reaches the padding calculation; the settled state is whole-row (verified at 900×703).
 - Any future block element that puts text inside a taller band must start the text at a whole-row
   offset. Centering a line in a multi-row band is the failure mode; the startup title is the
   cautionary example.
