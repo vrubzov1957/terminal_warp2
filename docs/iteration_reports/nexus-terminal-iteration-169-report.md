@@ -65,8 +65,9 @@ blocking later commands — is fixed as well.
    border, shared with `render_pane_card`), because GPUI's content mask is a rectangular scissor
    and a square quad painted over the card's rounded bottom corners. Evidence:
    `tmp/visual-169-tui8` (TUI background from x=22 to 1897 px and from the header to the composer),
-   `tmp/visual-169-corners2` (both bottom corners follow the border arc), the pre-switch timeline
-   diagnosis in the working document, and the unit test
+   `tmp/visual-169-corners2` (both bottom corners follow the border arc) and `tmp/visual-169-float`
+   (the same in a floating pane), the pre-switch timeline diagnosis in the working document, and
+   the unit test
    `alternate_screen_edge_backgrounds_extend_to_the_pane_surface`.
 7. **Trackpad wheel — done.** A per-pane `WheelStepAccumulator` keeps the pixel remainder between
    events, emits one SGR wheel report per whole row, resets on a 400 ms pause, a direction change
@@ -136,10 +137,11 @@ blocking later commands — is fixed as well.
 | `visual_test.py` composer drag probes | passed | `tmp/visual-169-height5`, `-height6` |
 | `visual_test.py` full-screen TUI, alt-screen | passed | `tmp/visual-169-tui8`: background reaches the pane edges |
 | `visual_test.py` full-screen TUI, rounded corners | passed | `tmp/visual-169-corners2`: both bottom corners stop at the card's 1 px border arc |
+| `visual_test.py` full-screen TUI in a floating pane | passed | `tmp/visual-169-float`: the floating card's bottom-left background follows its rounded border over the workspace |
 | `visual_test.py` SSH host + connect | passed | `tmp/visual-169-ssh3` (badge), `tmp/visual-169-ssh5` (neutral `hto`) |
 | `visual_test.py` wheel probe | passed | `tmp/visual-169-mouse2`, `-mouse3`, `-mouse4` |
-| `./scripts/package-macos.sh` | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41 MB) |
-| Windows `./scripts/package-windows.sh` (via SSH, `main` @ `c47b32e`) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` (40.3 MiB); the bundled `nexus.exe --version` reports `nexus 0.1.159` |
+| `./scripts/package-macos.sh` (`main` @ `5ad85ba`, corner fix) | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41 MB) |
+| Windows `./scripts/package-windows.sh` (via SSH, `main` @ `5ad85ba`, corner fix) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` (40.3 MiB); the bundled `nexus.exe --version` reports `nexus 0.1.159` |
 
 **Pre-existing errors:**
 

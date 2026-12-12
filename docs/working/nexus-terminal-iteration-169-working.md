@@ -125,6 +125,7 @@
 | 2026-12-12 | `cargo test -p nexus-ergonomics` | pass | 49 tests, including `remote_prefix_never_uses_the_local_executable_path` |
 | 2026-12-12 | harness TUI (`tmp/tui169.py`) after the mode switch | pass | `tmp/visual-169-tui8`: background reaches x=22…1897 px and the header/composer edges; glyphs remain on the grid |
 | 2026-12-12 | harness TUI, corner inspection at 8× | pass | `tmp/visual-169-corners2`: bottom-left and bottom-right backgrounds follow the card's 1 px border arc; no square spill |
+| 2026-12-12 | harness TUI in a floating pane | pass | `tmp/visual-169-float`: the floating card's bottom-left background follows the rounded border over the workspace |
 | 2026-12-12 | SSH host seeded at `root@95.182.114.99`, Hosts manager → connect | pass | pane opens, runtime platform Ubuntu; `tmp/visual-169-ssh3` shows the muted OS badge; `tmp/visual-169-ssh5` shows neutral `hto` |
 | 2026-12-12 | wheel probe (`tmp/mouse169.py`), 10 × 4 px at 120 ms | pass | 3 SGR wheel reports (`tmp/visual-169-mouse3`) |
 | 2026-12-12 | wheel probe, 3 × 4 px at 500 ms | pass | 0 reports (pause reset, `tmp/visual-169-mouse4`) |
@@ -138,8 +139,8 @@
 | 2026-12-12 | `./scripts/check.sh` (third run, with the i18n lock) | pass | `tmp/check-169c.log`, `CHECK=0`; static validation 149 700 files; fmt, check, clippy `-D warnings` and the workspace test suite |
 | 2026-12-12 | `cargo clippy -p nexus-ui --all-targets --features lua-config -- -D warnings` (after the corner change) | pass | `tmp/clippy-169e.log` |
 | 2026-12-12 | `cargo test -p nexus-ui --lib --features lua-config` (after the corner change) | pass | 314 tests |
-| 2026-12-12 | `./scripts/package-macos.sh` at `c47b32e` | pass | `PKG=0`, 19 verify checks, `dist/Nexus-Terminal-macos-unsigned.zip` (pre-corner build) |
-| 2026-12-12 | Windows `./scripts/package-windows.sh` at `c47b32e` (via SSH) | pass | `WINPKG=0`, 16 verify checks, `nexus.exe --version` reports `nexus 0.1.159` |
+| 2026-12-12 | `./scripts/package-macos.sh` at `5ad85ba` | pass | `PKG=0`, 19 verify checks, `dist/Nexus-Terminal-macos-unsigned.zip` (final build with the corner fix) |
+| 2026-12-12 | Windows `./scripts/package-windows.sh` at `5ad85ba` (via SSH) | pass | `WINPKG=0`, 16 verify checks, `nexus.exe --version` reports `nexus 0.1.159` |
 
 ## 9. Step log
 
@@ -158,9 +159,10 @@
 - 2026-12-12 — Automation submission now marks `user_command_submitted`; the "Starting shell…"
   regression in harness runs is gone.
 - 2026-12-12 — `check.sh` passed (`tmp/check-169c.log`); committed `c47b32e` and pushed.
-- 2026-12-12 — macOS package and Windows package built from `c47b32e`; both `verify-package`
+- 2026-12-12 — macOS package and Windows package built from `5ad85ba`; both `verify-package`
   runs passed (19 and 16 checks).
 - 2026-12-12 — Follow-up after the user's corner review: the extended bottom-row background now
   carries the pane card's inner corner radius (shared constant with `render_pane_card`), so it
   stops under the 1 px border arc instead of painting a square corner. Clippy and the 314 UI tests
-  were re-run; both packages are rebuilt from the follow-up commit.
+  were re-run and both packages were rebuilt from `5ad85ba`; `check.sh` passed again
+  (`tmp/check-169d.log`, `CHECK=0`).
