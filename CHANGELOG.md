@@ -28,6 +28,11 @@
   sub-row remainder take the neighbouring cell's colour, while glyphs stay on the grid. The
   extension is clipped to the pane surface and gated on the alternate screen, so the primary screen
   keeps the neutral inset and coloured shell output never bleeds into the chrome.
+- **The extended background follows the pane's rounded bottom corners.** GPUI's `overflow_hidden`
+  is a rectangular scissor, so a square edge quad painted over the card's rounded border at the
+  bottom-left and bottom-right. The first and last bottom-row spans now carry the card's inner
+  corner radius (10 pt × zoom minus the 1 px border, shared with `render_pane_card`), leaving the
+  border stroke visible and the TUI background seamless with the card.
 - **The trackpad gets one wheel row per row, not one per gesture.** A Mac trackpad reports 1–4 px
   deltas at ~120 Hz; rounding each event threw a slow swipe away and let it fall through to the
   history list, while a momentum frame collapsed many rows into one SGR notch. A per-pane

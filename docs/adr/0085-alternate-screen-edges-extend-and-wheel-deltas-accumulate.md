@@ -29,6 +29,14 @@ whole pane, while a full-screen program only knows whole cells.
    left inset and the last column reaches the right inset. Corners follow from both conditions.
    The extension is clipped to the capture surface, so it never paints over the pane header or the
    composer, and glyph origins stay on the grid.
+1b. The bottom-row spans that reach the card's rounded edge carry the pane card's inner corner
+   radius (`PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * zoom - PANE_CARD_BORDER_WIDTH_PX`), on the
+   first column for the bottom-left corner and on the last column for the bottom-right. The
+   capture surface's bottom edge is the card's content edge, so a square background quad there
+   painted over the card's rounded border and read as the TUI leaking out from under the panel.
+   GPUI's `overflow_hidden` content mask is a rectangular scissor, so this is the only corner-aware
+   clip available to a `paint_quad`; the radius is shared with `render_pane_card` instead of being
+   duplicated.
 2. The extension is gated on `alternate_screen`. The primary screen keeps the neutral inset, so
    coloured shell output never bleeds into the chrome.
 3. A per-pane `WheelStepAccumulator` keeps the pixel remainder between events, emits one SGR wheel
@@ -40,8 +48,12 @@ whole pane, while a full-screen program only knows whole cells.
 
 ## Consequences
 
-- A TUI whose cells reach the edges paints edge to edge like Rex; a TUI that does not paint its
-  last columns keeps the corresponding neutral band, because only the cells it owns extend.
+- A TUI whose cells reach the edges paints edge to edge like Rex and follows the card's rounded
+  bottom corners; a TUI that does not paint its last columns keeps the corresponding neutral band,
+  because only the cells it owns extend.
+- The corner radius is applied only to the bottom edge. The pane header occupies the card's top
+  edge, so the capture surface's top is a straight line and rounding it would cut notches into the
+  header seam.
 - A slow swipe advances one row per cell height instead of being swallowed; a direction change is
   immediate; a notched wheel keeps one row per notch.
 - Tests: `alternate_screen_edge_backgrounds_extend_to_the_pane_surface`,

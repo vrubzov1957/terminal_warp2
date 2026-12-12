@@ -21,6 +21,7 @@ use crate::{
     terminal_batch::TerminalPaintBatchCounter,
     terminal_glyph_presentation, terminal_text_presentation_candidate,
     theme::{Palette, terminal_color},
+    workspace::{PANE_CARD_BORDER_WIDTH_PX, PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX},
 };
 use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
@@ -1069,6 +1070,15 @@ fn capture_surface_insets(ui_zoom: f32) -> (Pixels, Pixels) {
         px(CAPTURE_SURFACE_INSET_X_AT_100_PCT_PX * ui_zoom),
         px(CAPTURE_SURFACE_INSET_Y_AT_100_PCT_PX * ui_zoom),
     )
+}
+
+/// Inner corner radius of the pane card for the extended bottom-row background.
+///
+/// The capture surface's bottom edge is the card's content edge, and the 1 px border sits outside
+/// it. A square background quad there paints over the card's rounded corner, which reads as the
+/// TUI leaking out from under the panel; following the inner radius keeps it under the stroke.
+fn capture_bottom_corner_radius(ui_zoom: f32) -> Pixels {
+    px((PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * ui_zoom - PANE_CARD_BORDER_WIDTH_PX).max(0.0))
 }
 
 /// The capture surface (pane content area) that a grid inset by `inset_x`/`inset_y` lives in.
@@ -15349,6 +15359,10 @@ impl PaneView {
         // fill the capture surface's padding and sub-row remainder. The primary screen keeps the
         // neutral inset so coloured shell output never bleeds into the chrome.
         let extend_edges = self.effective_terminal_modes().alternate_screen;
+        // In capture modes the grid is the pane body's last element, so its bottom edge is the
+        // card's rounded content edge. The primary screen never extends and passes `None`.
+        let bottom_corner_radius =
+            extend_edges.then(|| capture_bottom_corner_radius(self.config.appearance.zoom));
         let paint_layer = scene.map(|scene| {
             let state = self.capture_render_state(cx);
             let telemetry = Arc::clone(&self.render_phase_telemetry);
@@ -15370,6 +15384,7 @@ impl PaneView {
                     let edge_extend = extend_edges.then(|| TerminalSceneEdgeExtend {
                         panel: capture_edge_panel_bounds(bounds, inset_x, inset_y),
                         columns,
+                        bottom_corner_radius,
                     });
                     let paint_stats = paint_terminal_scene_chunk_at_bounds(
                         &scene.chunk,
@@ -24089,6 +24104,9 @@ impl TerminalViewportPaintStats {
 struct TerminalSceneEdgeExtend {
     panel: gpui::Bounds<Pixels>,
     columns: u16,
+    /// `Some` when the surface's bottom edge is the rounded pane card edge. Only then do the
+    /// bottom-row corner spans get the card's inner radius.
+    bottom_corner_radius: Option<Pixels>,
 }
 
 /// Background quad for one merged span, optionally extended into the pane surface.
@@ -24127,6 +24145,29 @@ fn terminal_scene_background_quad(
         point(start, top),
         size((end - start).max(px(0.0)), (bottom - top).max(px(0.0))),
     )
+}
+
+/// Corner radii for one extended span. Only a span that reaches the rounded bottom edge carries
+/// the card radius, and only on the side it actually reached: the first column rounds the
+/// bottom-left corner, the last column the bottom-right. Interior spans stay square.
+fn terminal_edge_quad_corners(
+    span: TerminalBackgroundSpan,
+    rows: u16,
+    edge: TerminalSceneEdgeExtend,
+) -> gpui::Corners<Pixels> {
+    let mut corners = gpui::Corners::default();
+    let Some(radius) = edge.bottom_corner_radius else {
+        return corners;
+    };
+    if span.row.saturating_add(1) >= rows {
+        if span.start_column == 0 {
+            corners.bottom_left = radius;
+        }
+        if span.end_column >= edge.columns {
+            corners.bottom_right = radius;
+        }
+    }
+    corners
 }
 
 #[allow(
@@ -24229,7 +24270,7 @@ fn paint_terminal_scene_chunk_at_bounds(
                 let left = scene_bounds.origin.x + chunk.cell_width * f32::from(span.start_column);
                 let width =
                     chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
-                window.paint_quad(fill(
+                let mut quad = fill(
                     terminal_scene_background_quad(
                         *span,
                         row_top,
@@ -24240,7 +24281,12 @@ fn paint_terminal_scene_chunk_at_bounds(
                         chunk.source.visual_row_count,
                     ),
                     color,
-                ));
+                );
+                if let Some(edge) = edge_extend {
+                    quad.corner_radii =
+                        terminal_edge_quad_corners(*span, chunk.source.visual_row_count, edge);
+                }
+                window.paint_quad(quad);
             }
 
             let selection_color: Hsla = rgba_opacity_local(Palette::accent(), 0.30).into();
@@ -31660,7 +31706,11 @@ mod tests {
         let panel = super::capture_edge_panel_bounds(grid, px(12.0), px(8.0));
         assert_eq!(panel.origin, point(px(0.0), px(0.0)));
         assert_eq!(panel.size, size(px(124.0), px(66.0)));
-        let edge = super::TerminalSceneEdgeExtend { panel, columns: 10 };
+        let edge = super::TerminalSceneEdgeExtend {
+            panel,
+            columns: 10,
+            bottom_corner_radius: Some(px(9.0)),
+        };
         let span = |row, start_column, end_column| super::TerminalBackgroundSpan {
             row,
             start_column,
@@ -31719,6 +31769,28 @@ mod tests {
         );
         assert_eq!(quad.origin, point(px(12.0), px(8.0)));
         assert_eq!(quad.size, size(px(100.0), px(10.0)));
+
+        // Only the bottom-row spans that reach the card's rounded edge carry the inner radius.
+        let bottom_left = super::terminal_edge_quad_corners(span(3, 0, 4), 4, edge);
+        assert_eq!(bottom_left.bottom_left, px(9.0));
+        assert_eq!(bottom_left.bottom_right, px(0.0));
+        assert_eq!(bottom_left.top_left, px(0.0));
+        let bottom_right = super::terminal_edge_quad_corners(span(3, 6, 10), 4, edge);
+        assert_eq!(bottom_right.bottom_left, px(0.0));
+        assert_eq!(bottom_right.bottom_right, px(9.0));
+        let bottom_full = super::terminal_edge_quad_corners(span(3, 0, 10), 4, edge);
+        assert_eq!(bottom_full.bottom_left, px(9.0));
+        assert_eq!(bottom_full.bottom_right, px(9.0));
+        // An interior row has square corners even when it touches both side edges.
+        let interior = super::terminal_edge_quad_corners(span(1, 0, 10), 4, edge);
+        assert_eq!(interior, gpui::Corners::default());
+        // Without the rounded-bottom target nothing rounds.
+        let square = super::TerminalSceneEdgeExtend {
+            bottom_corner_radius: None,
+            ..edge
+        };
+        let unrounded = super::terminal_edge_quad_corners(span(3, 0, 10), 4, square);
+        assert_eq!(unrounded, gpui::Corners::default());
     }
 
     #[test]

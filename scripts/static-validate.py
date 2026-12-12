@@ -2591,6 +2591,8 @@ def iteration_169_contracts() -> None:
         "fn composer_drag_never_snaps_to_double_the_natural_height",
         # Alternate-screen edge backgrounds extend to the capture surface.
         "struct TerminalSceneEdgeExtend",
+        "bottom_corner_radius",
+        "fn terminal_edge_quad_corners",
         "fn alternate_screen_edge_backgrounds_extend_to_the_pane_surface",
         # The wheel is accumulated per pane and consumed while a TUI owns it.
         "fn forward_wheel_to_foreground",
@@ -2620,6 +2622,8 @@ def iteration_169_contracts() -> None:
     )
     if '"pane-ssh-platform"' not in workspace:
         fail("iteration-169 contract: the SSH header platform badge disappeared")
+    if "PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX" not in workspace:
+        fail("iteration-169 contract: the shared pane-card corner radius disappeared")
 
 
 def main() -> int:

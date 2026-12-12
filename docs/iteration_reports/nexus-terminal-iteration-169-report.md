@@ -60,9 +60,13 @@ blocking later commands — is fixed as well.
    surface: row 0 to the top inset, the last row to the bottom (including the sub-row remainder),
    column 0 to the left inset and the last column to the right inset, with corners covered by both
    conditions. Glyphs stay on the grid. The extension is clipped to the capture surface and gated
-   on `alternate_screen`, so the primary screen keeps its neutral inset. Evidence:
+   on `alternate_screen`, so the primary screen keeps its neutral inset. The bottom-row spans that
+   reach the card edge also carry the pane card's inner corner radius (10 pt × zoom minus the 1 px
+   border, shared with `render_pane_card`), because GPUI's content mask is a rectangular scissor
+   and a square quad painted over the card's rounded bottom corners. Evidence:
    `tmp/visual-169-tui8` (TUI background from x=22 to 1897 px and from the header to the composer),
-   the pre-switch timeline diagnosis in the working document, and the unit test
+   `tmp/visual-169-corners2` (both bottom corners follow the border arc), the pre-switch timeline
+   diagnosis in the working document, and the unit test
    `alternate_screen_edge_backgrounds_extend_to_the_pane_surface`.
 7. **Trackpad wheel — done.** A per-pane `WheelStepAccumulator` keeps the pixel remainder between
    events, emits one SGR wheel report per whole row, resets on a 400 ms pause, a direction change
@@ -86,7 +90,7 @@ blocking later commands — is fixed as well.
 |---|---|---|
 | `crates/nexus-ui/src/pane.rs` | modified | Completion prefill and `TabCompletionIntent`; pane-local composer height and natural reset; capture edge extension; wheel routing consumed before a whole row; automation submission marks `user_command_submitted`; unit tests |
 | `crates/nexus-ui/src/terminal_mouse.rs` | modified | `WheelStepAccumulator` with pause/direction/horizontal reset and a ten-row clamp; per-row SGR reports; tests |
-| `crates/nexus-ui/src/workspace.rs` | modified | SSH header platform resolution and the muted OS badge with tooltip |
+| `crates/nexus-ui/src/workspace.rs` | modified | SSH header platform resolution and the muted OS badge with tooltip; the pane card corner radius is a shared constant for the capture edge background |
 | `crates/nexus-ergonomics/src/lib.rs` | modified | `local_catalog_authoritative` gate; remote prefix test |
 | `scripts/static-validate.py` | modified | Iteration-169 contract markers |
 | `CHANGELOG.md` | modified | Iteration-169 entry |
@@ -131,6 +135,7 @@ blocking later commands — is fixed as well.
 | `visual_test.py` completion flow (`cd folde` + Tab, click/Enter) | passed | `tmp/visual-169-completion`, `-click`, `-enter` |
 | `visual_test.py` composer drag probes | passed | `tmp/visual-169-height5`, `-height6` |
 | `visual_test.py` full-screen TUI, alt-screen | passed | `tmp/visual-169-tui8`: background reaches the pane edges |
+| `visual_test.py` full-screen TUI, rounded corners | passed | `tmp/visual-169-corners2`: both bottom corners stop at the card's 1 px border arc |
 | `visual_test.py` SSH host + connect | passed | `tmp/visual-169-ssh3` (badge), `tmp/visual-169-ssh5` (neutral `hto`) |
 | `visual_test.py` wheel probe | passed | `tmp/visual-169-mouse2`, `-mouse3`, `-mouse4` |
 | `./scripts/package-macos.sh` | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41 MB) |

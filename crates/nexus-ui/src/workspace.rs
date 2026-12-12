@@ -2099,6 +2099,13 @@ fn background_sessions_status_notice() -> String {
     }
 }
 
+/// The pane card's corner radius at 100% zoom. `render_pane_card` draws a 1 px border inside it,
+/// so the terminal surface's extended background must follow the inner radius to stay under the
+/// stroke instead of painting a square corner over the card's rounding.
+pub(crate) const PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX: f32 = 10.0;
+/// The card border is one physical pixel at every zoom, so it is subtracted unscaled.
+pub(crate) const PANE_CARD_BORDER_WIDTH_PX: f32 = 1.0;
+
 impl WorkspaceView {
     fn session_index_of(&self, id: SessionId) -> Option<usize> {
         self.sessions.iter().position(|session| session.id == id)
@@ -15740,7 +15747,7 @@ impl WorkspaceView {
             );
         if chrome {
             card = card
-                .rounded(px(10.0 * zoom))
+                .rounded(px(PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * zoom))
                 .border_1()
                 .border_color(if active {
                     Palette::active_border()
@@ -15876,7 +15883,7 @@ impl WorkspaceView {
                 if let Some(lift) = lift {
                     slot = slot
                         .occlude()
-                        .rounded(px(10.0 * zoom))
+                        .rounded(px(PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * zoom))
                         .border_1()
                         .border_color(rgba_opacity(Palette::foreground(), 0.14))
                         .shadow(vec![
@@ -15976,7 +15983,7 @@ impl WorkspaceView {
             // background pane from receiving the mouse-down/move that started a header drag,
             // which otherwise selected text and scrolled the terminal underneath.
             .occlude()
-            .rounded(px(10.0 * zoom))
+            .rounded(px(PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * zoom))
             .border_1()
             .border_color(rgba_opacity(Palette::foreground(), 0.14))
             .shadow(vec![
