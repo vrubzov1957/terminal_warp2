@@ -1,3 +1,19 @@
+# Repository hygiene — no machine-specific values in tracked files
+
+- **Local paths, hosts and test addresses were removed from the repository.** Absolute home
+  directories, the Windows bench checkout path, its SSH user, the LAN address and the public test
+  server IP are replaced with neutral placeholders (`$HOME/...`, `D:/dev/terminal_warp2`,
+  `203.0.113.10`). Historical reports keep their meaning but no longer point at a real machine.
+- **The Windows bench is configured locally.** `scripts/windows-check.sh` now requires
+  `NEXUS_WIN_HOST` and `NEXUS_WIN_USER` and reads an optional, git-ignored
+  `scripts/dev-env.local.sh`. Copy `scripts/dev-env.example.sh` once per machine; each iteration can
+  supply its own host and paths without committing them.
+- **Test fixtures use neutral accounts and folders.** `/Users/example`, `C:\Users\example` and
+  `Desktop/subtitles` replace the personal home, Windows account and document folder. The Cyrillic
+  history regression still exercises metafied bytes, now against a neutral folder name.
+- **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
+  reference project and a local Warp checkout instead of concrete directories.
+
 # Iteration 169 follow-up — Tab completion is a selector session
 
 - **Tab no longer changes the composer before you choose.** `cat ass` + Tab used to auto-accept the
@@ -736,7 +752,7 @@
 - **A file-backed address book shared by CLI and GUI.** `nexus hosts add|list|remove|check`, and `--server`/`-S` accepts a host label, `ssh://user@host`, `unix:///path` or a socket path. `hosts check` reports reachability and the remote version. The same `hosts.json` feeds the app.
 - **Remote sessions in the app.** The session switcher lists `Remote` hosts under `This Mac`; "Add Remote Host…" opens an inline address field (`ssh://me@host, user@host, or /sock`) with the same parser as the CLI. Selecting a host creates a session with `SessionEndpoint::RemoteDaemon`, a remote pane and a normal tab; splits inherit the remote backend. A dormant remote tab restores by `pane_key`, so relaunching the app reattaches the remote PTY instead of spawning a duplicate. `https://` is recognised and refused with "TLS listeners are not available in iteration 157".
 - **Drops reconnect, failures are visible.** A dropped remote tunnel does not close the shell: the pane retries three times (immediately, after 1 s, after 3 s) and reattaches the same `pane_key`, preserving the view. A neutral bottom-right toast shows `Reconnecting to <host>` with the attempt count; it disappears when the tunnel returns. After the last attempt the same surface turns danger-tinted with the error, `Retry` and close. An unreachable or failed host never silently becomes a local shell.
-- **CLI works with the GUI closed.** `nexus -S nexus157 status|ls|capture|send --submit|wait|events` runs against the remote daemon. The daemon socket is discovered with `nexus-daemon --print-endpoint`; the installer records the stable path in `~/.config/nexus/remote-endpoint`.
+- **CLI works with the GUI closed.** `nexus -S nexus-remote status|ls|capture|send --submit|wait|events` runs against the remote daemon. The daemon socket is discovered with `nexus-daemon --print-endpoint`; the installer records the stable path in `~/.config/nexus/remote-endpoint`.
 - **Packaging and tests.** `scripts/build-linux-helper.sh` builds the static helper and `SHA256SUMS`; `package-macos.sh` copies `Resources/linux/<arch>/nexus-daemon` so an installed app can install a remote host. `cargo test -p nexus-client --test remote_ssh` (opt-in `NEXUS_REMOTE_TEST_ENDPOINT`) proves detach, reconnect, `pane_key` reuse and capture over SSH. The visual harness gained `--seed-remote-host`.
 - **Deferred:** indefinite reconnect/jitter (three attempts then manual `Retry`), `aarch64` helper verification, remote checksum enforcement after upload, TLS/`https://`, Windows server, and the 50 ms RTT budget. Remote layout mutation remains **156C**.
 

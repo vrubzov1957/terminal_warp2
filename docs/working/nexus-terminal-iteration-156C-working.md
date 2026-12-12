@@ -278,7 +278,7 @@ slips.
 | `cargo test -p nexus-daemon --test daemon_client` | 5 passed (reattach, idle exit, layout restart, control status/shutdown, protocol-2 replacement) |
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui -p nexus-app --all-targets -- -D warnings` | clean |
 | `cargo test --workspace` | 889 passed / 78 suites / 0 failed |
-| Protocol-3 remote helper | built 6.8 MB x86_64 musl (`68ec5248…`), installed on `root@203.0.113.10`; `-S nexus157 status` reports `protocol: 3`; remote pane e2e passed |
+| Protocol-3 remote helper | built 6.8 MB x86_64 musl (`68ec5248…`), installed on `root@203.0.113.10`; `-S nexus-remote status` reports `protocol: 3`; remote pane e2e passed |
 
 ### Operational note
 

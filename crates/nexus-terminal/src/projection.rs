@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn submitted_block_preserves_utf8_command_exactly() {
         let mut engine = engine();
-        let raw = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        let raw = "uv run summaries /Users/example/Desktop/subtitles/ --label=тест-😀";
         engine.submit_command(&command(raw));
         let snapshot = engine.snapshot();
         let block = snapshot.blocks.last().expect("submitted block");

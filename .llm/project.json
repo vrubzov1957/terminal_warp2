@@ -9,9 +9,9 @@
     "alacritty_terminal"
   ],
   "current_path": "/workspace/projects/nexus-terminal/current",
-  "local_checkout_path": "/Users/user/Dev/terminal_warp2",
+  "local_checkout_path": ".",
   "candidate_path": "/workspace/projects/nexus-terminal/iteration-142-work",
-  "source": "Working tree at /Users/user/Dev/terminal_warp2 (git HEAD 27b1a17). Iteration 142 input: the client's in-place working tree, no archive. The migration reference was the sibling project /Users/user/Dev/inkvault_obsidian1 at its last commit (iteration 111), which had already moved the same pinned GPUI to `gpui-pre` 0.3.9, plus the upstream Warp sources under /Users/user/Dev/warp for architectural questions only (no code copied; Warp is AGPL).",
+  "source": "Working tree at the repository root (git HEAD 27b1a17). Iteration 142 input: the client's in-place working tree, no archive. The migration reference was a sibling reference project at its last commit (iteration 111), which had already moved the same pinned GPUI to `gpui-pre` 0.3.9, plus upstream Warp sources in a local checkout for architectural questions only (no code copied; Warp is AGPL).",
   "iteration": 142,
   "iteration_scope": {
     "done_this_iteration": [

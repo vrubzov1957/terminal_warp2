@@ -161,12 +161,12 @@ inside its strip.
 |---|---|---|---|
 | 2026-12-12 | `cargo test -p nexus-ui --lib --features lua-config` | 308 passed | includes the tint matrix, tab-width tests and the line-mode viewport quantization test |
 | 2026-12-12 | `cargo test -p nexus-client --lib` | 20 passed | proxy destination parsing included |
-| 2026-12-12 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
+| 2026-12-12 | `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@203.0.113.10 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
 | 2026-12-12 | `scripts/static-validate.py` | passed | 197418 files; manifest `c1878e754050` |
 | 2026-12-12 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
 | 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
 | 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-166-settle-macos.log`; `dist/Nexus-Terminal-macos-unsigned.zip` |
-| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | checkout `9356e97`; `tmp/package-166-settle-windows.log`; `verify-package` 16 checks |
+| 2026-12-12 | `just package-windows` on `windows-bench` | passed | checkout `9356e97`; `tmp/package-166-settle-windows.log`; `verify-package` 16 checks |
 | 2026-12-12 | visual `tmp/visual-166-many15` | pass | 12 tabs, active tab fully visible, `+` next to the right icons |
 | 2026-12-12 | visual `tmp/visual-166-wheel3` | pass | `+500` scrolls to the start, `-500` returns to the end with the active tab visible |
 | 2026-12-12 | visual `tmp/visual-166-middle` | pass | middle insertion after clicking an early tab scrolls the new active tab fully into view |

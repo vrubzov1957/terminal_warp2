@@ -249,8 +249,8 @@ Lifecycle details:
 
 ### Windows runtime check
 
-The window was also built and driven on the Windows machine (`D:\Xeon\dev\terminal_warp2`,
-`192.168.3.60`). Because an SSH login is in session 0, the harness itself was started in the
+The window was also built and driven on the Windows machine (`D:\dev\terminal_warp2`,
+`windows-bench`). Because an SSH login is in session 0, the harness itself was started in the
 interactive console session with `PsExec -i 1`. The first run exposed two Windows-only defects,
 both fixed here: `get_title` is macOS-only (so window identity moved to handle ids) and
 `appears_transparent` hides the native caption on Windows (so the Settings titlebar now reuses

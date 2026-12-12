@@ -192,7 +192,7 @@ NEXUS_LIBGHOSTTY_VT=1 ./scripts/cargo-nexus.sh build -p nexus-app \
 # completion prefill evidence
 python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
   --out tmp/visual-169-completion \
-  --command 'cd /Users/user/Dev/terminal_warp2/tmp/complete169' \
+  --command 'cd $HOME/Dev/terminal_warp2/tmp/complete169' \
   --command-startup-ms 4000 --input 'type:cd folde' --input 'key:tab' \
   --input-startup-ms 7000 --input-delay-ms 1200 --wait 11 --quit-after-ms 13000 --keep-home
 
@@ -204,7 +204,7 @@ python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
 # SSH header + remote semantics
 python3 scripts/visual_test.py --binary target/debug/nexus-terminal \
   --out tmp/visual-169-ssh3 \
-  --seed-ssh-host 'linux=root@95.182.114.99#linux' --action open-hosts \
+  --seed-ssh-host 'linux=root@203.0.113.10#linux' --action open-hosts \
   --action-startup-ms 5000 --input-startup-ms 8000 --input 'click:210,158' \
   --wait 14 --quit-after-ms 23000 --keep-home
 

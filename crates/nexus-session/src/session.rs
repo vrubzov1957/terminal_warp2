@@ -2873,7 +2873,7 @@ mod tests {
 
     #[test]
     fn submission_transport_preserves_utf8_bytes() {
-        let command = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        let command = "uv run summaries /Users/example/Desktop/subtitles/ --label=тест-😀";
         let mut expected = command.as_bytes().to_vec();
         expected.push(b'\r');
         assert_eq!(encode_command(command, false, false, false), expected);

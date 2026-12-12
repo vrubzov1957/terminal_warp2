@@ -84,7 +84,7 @@ seeded, against 1694 MB for the running release app.
 
 ### Reference implementations
 
-- **Warp** (`/Users/user/Dev/warp`, `crates/warp_terminal/src/model/blockgrid.rs`,
+- **Warp** (`$HOME/Dev/warp`, `crates/warp_terminal/src/model/blockgrid.rs`,
   `grid/grid_storage.rs`): a block owns one bounded `GridStorage` (`max_scroll_limit`) and a
   summary; finished blocks truncate unused rows and report `num_lines_truncated` with an explicit
   `...(truncated)...` marker instead of keeping a second text copy.

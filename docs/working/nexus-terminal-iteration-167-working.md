@@ -28,7 +28,7 @@
 - Previous iteration: 166 closed the vertical rail parity and one-axis drag work on `main`; its
   report is `docs/iteration_reports/nexus-terminal-iteration-166-report.md`.
 - `scripts/visual_test.py` remains the visual harness. The Windows builder is
-  `user@192.168.3.60`, repository `D:\Xeon\dev\terminal_warp2`.
+  `$NEXUS_WIN_USER@$NEXUS_WIN_HOST`, repository `D:\dev\terminal_warp2`.
 
 ## 3. Code map
 
@@ -127,7 +127,7 @@
 | 2026-12-12 | `python3 scripts/static-validate.py` | passed | 208996 files; workspace manifest `c1878e754050` |
 | 2026-12-12 | `scripts/check.sh` | passed | `tmp/check-167.log` |
 | 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-167-macos.log` |
-| 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-167-windows.log` |
+| 2026-12-12 | `just package-windows` on `windows-bench` | passed | `tmp/package-167-windows.log` |
 | 2026-12-12 | `python3 scripts/visual_test.py … tmp/visual-167-mac-cd5` | passed | Final macOS code state: caret in the filter, live `D` filter, no auto-descend |
 | 2026-12-12 | Windows visual `tmp/visual-167-win-cdlist` | passed | Empty prefix match keeps the compact list and shows `No matches`; the file browser no longer opens |
 | 2026-12-12 | macOS `tmp/visual-167-mac-cd6` + Windows `tmp/visual-167-win-cdparity2` | passed | `cd D` renders the same compact selector on both platforms |

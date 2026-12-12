@@ -18,16 +18,21 @@ set -euo pipefail
 #   --force         discard tracked changes on the bench before switching
 #   --no-sync       skip fetch/switch; run at whatever the bench has checked out
 #
-# Environment:
-#   NEXUS_WIN_HOST   default 192.168.3.60
-#   NEXUS_WIN_USER   default user
-#   NEXUS_WIN_REPO   default /d/Xeon/dev/terminal_warp2 (Git Bash path)
-#   NEXUS_WIN_BASH   default C:/Program Files/Git/bin/bash.exe
+# Environment (or an untracked scripts/dev-env.local.sh):
+#   NEXUS_WIN_HOST   required; SSH host or IP of the Windows bench
+#   NEXUS_WIN_USER   required; SSH user on the bench
+#   NEXUS_WIN_REPO   Git Bash path of the checkout (default /d/dev/terminal_warp2)
+#   NEXUS_WIN_BASH   Git Bash executable on the bench
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST="${NEXUS_WIN_HOST:-192.168.3.60}"
-WIN_USER="${NEXUS_WIN_USER:-user}"
-REPO="${NEXUS_WIN_REPO:-/d/Xeon/dev/terminal_warp2}"
+DEV_ENV="${NEXUS_DEV_ENV:-$ROOT/scripts/dev-env.local.sh}"
+if [[ -f "$DEV_ENV" ]]; then
+  # shellcheck disable=SC1090
+  . "$DEV_ENV"
+fi
+HOST="${NEXUS_WIN_HOST:-}"
+WIN_USER="${NEXUS_WIN_USER:-}"
+REPO="${NEXUS_WIN_REPO:-/d/dev/terminal_warp2}"
 WIN_BASH="${NEXUS_WIN_BASH:-C:/Program Files/Git/bin/bash.exe}"
 
 MODE="corpus"
@@ -50,6 +55,12 @@ case "$MODE" in
   corpus | app | package | all) ;;
   *) echo "[windows-check] --mode must be corpus, app or all" >&2; exit 2 ;;
 esac
+if [[ -z "$HOST" || -z "$WIN_USER" ]]; then
+  echo "[windows-check] FAIL: set NEXUS_WIN_HOST and NEXUS_WIN_USER" >&2
+  echo "[windows-check] Copy scripts/dev-env.example.sh to scripts/dev-env.local.sh and fill it in," >&2
+  echo "[windows-check] or export both variables for this run." >&2
+  exit 2
+fi
 
 cd "$ROOT"
 SHA="$(git rev-parse --verify "$REF^{commit}")"

@@ -146,7 +146,7 @@ for deterministic timeouts.
 
 ## 9. Remote Windows → Linux: verified
 
-The test host is the Windows bench (`D:\Xeon\dev\terminal_warp2`) with Ubuntu 22.04 under WSL2
+The test host is the Windows bench (`D:\dev\terminal_warp2`) with Ubuntu 22.04 under WSL2
 (`172.24.244.10`, sshd on port 22). The Windows SSH config uses `wsl-nexus` as the host alias and
 a dedicated key. The helper is the Linux x86_64 `nexus-daemon`, installed with
 `nexus server install ssh://wsl-nexus`; the user service runs with `--idle-timeout 0`.
@@ -208,9 +208,9 @@ rejects a crate that hardcodes its version or a plist that loses the placeholder
 
 ## 12. macOS client → real Linux server
 
-A second remote target was verified: the macOS client to `root@95.182.114.99` (Ubuntu 24.04,
+A second remote target was verified: the macOS client to `root@203.0.113.10` (Ubuntu 24.04,
 systemd user session). The static x86_64 musl helper was installed with
-`nexus server install ssh://root@95.182.114.99 --daemon-binary dist/linux-helper/x86_64/nexus-daemon`.
+`nexus server install ssh://root@203.0.113.10 --daemon-binary dist/linux-helper/x86_64/nexus-daemon`.
 
 - `nexus -S prod-linux status --json` → `0.1.159`, protocol 4, remote endpoint
   `/root/.local/state/nexus-daemon.sock`;
@@ -223,7 +223,7 @@ The first `ping` attempt exited 1 because `ping` is not installed on that minima
 tick script confirmed the transport and the pane, not a Nexus defect.
 
 The remote helper and the user service are removed after the test so the server is left clean;
-`nexus server install ssh://root@95.182.114.99` recreates them when needed.
+`nexus server install ssh://root@203.0.113.10` recreates them when needed.
 
 ## 13. Packaging: optional payloads follow the compiled features
 

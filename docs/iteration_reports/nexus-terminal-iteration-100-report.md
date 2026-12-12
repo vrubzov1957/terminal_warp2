@@ -115,7 +115,7 @@ Dynamic AutoGrow `max_rows` по-прежнему ограничивает compo
 
 ### 10. UTF-8 cursor restoration защищен
 
-Programmatic helper устанавливает cursor через byte offset, предварительно приводя его к допустимой UTF-8 char boundary. Добавлены/сохранены regressions с `Валом` и emoji, включая Escape/Down restore исходного cursor.
+Programmatic helper устанавливает cursor через byte offset, предварительно приводя его к допустимой UTF-8 char boundary. Добавлены/сохранены regressions с `Документы` и emoji, включая Escape/Down restore исходного cursor.
 
 ### 11. Build graph iteration 99 сохранен
 
@@ -287,7 +287,7 @@ just run-semantic-paint-trace
    - vertical arrows работают как native multiline editor navigation.
 
 7. **Escape restore**
-   - в исходном UTF-8 draft поставить caret не в конец, например `echo 🦀 Валом`;
+   - в исходном UTF-8 draft поставить caret не в конец, например `echo 🦀 Документы`;
    - `Up` открыть history;
    - `Escape`;
    - должен вернуться исходный draft и тот же logical cursor.
@@ -297,7 +297,7 @@ just run-semantic-paint-trace
    - `Up` не должен открывать history и ломать selection.
 
 9. **Semantic/UTF-8 regression**
-   - повторить существующие semantic cases (`freeb`, `freebuff`, `uv run ... /Users/.../Валом/...`);
+   - повторить существующие semantic cases (`freeb`, `freebuff`, `uv run ... /Users/.../Документы/...`);
    - проверить Nexus DB и `~/.zsh_history` на byte-exact UTF-8.
 
 ## Известные ограничения

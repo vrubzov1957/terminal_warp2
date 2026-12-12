@@ -105,7 +105,7 @@ check(
     'plain command and argument tokens are excluded from async path validation',
     'semantic_path_candidates_do_not_include_plain_command_or_argument_tokens' in ergonomics
     and 'assert_eq!(tokens.len(), 1);' in ergonomics
-    and '/Users/user/Desktop/subtitles/' in ergonomics,
+    and '/Users/example/Desktop/subtitles/' in ergonomics,
 )
 check(
     'known command prefix is green only while its token remains live',

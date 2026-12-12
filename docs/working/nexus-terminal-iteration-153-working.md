@@ -307,7 +307,7 @@ release ships `ghostty-vt.dll` + `ghostty-vt.lib`; that import library is plain 
 - `scripts/prepare-libghostty-vt.sh` now stages `lib/ghostty-vt.lib` + `bin/ghostty-vt.dll`;
   `nexus-vt-ghostty/build.rs` links `dylib=ghostty-vt` on Windows and `scripts/cargo-nexus.sh` puts
   `bin` on `PATH` for test binaries.
-- Local MSVC bench (`D:\Xeon\dev\terminal_warp2`, Rust 1.99.1 + VS 2022): 5 unit tests and 2
+- Local MSVC bench (`D:\dev\terminal_warp2`, Rust 1.99.1 + VS 2022): 5 unit tests and 2
   conformance tests pass in 6 s warm; `nexus-app` with `vt-ghostty` builds in 7m21s (`--mode app`)
   and `nexus-terminal.exe` imports `ghostty-vt.dll`. Packaging must copy that DLL next to the
   executable; there is no Windows packaging script yet.

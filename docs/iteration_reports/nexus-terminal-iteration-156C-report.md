@@ -223,7 +223,7 @@ covers it.
 | `cargo clippy -p nexus-domain -p nexus-activity -p nexus-ipc -p nexus-daemon -p nexus-client -p nexus-cli -p nexus-ui --all-targets` | passed | No warnings in touched code; only pre-existing manifest `unused_dependencies` notices. |
 | `cargo test --workspace` | passed | 903 tests / 78 suites, 0 failed (baseline 889 plus the 156C-2 tests and the two deadlock regressions). |
 | `scripts/static-validate.py` | passed | Static contract checks. |
-| Protocol-3 helper rebuild + install on `root@203.0.113.10` | passed | 6.8 MB musl helper (`68ec5248…`), `-S nexus157 status` → `protocol: 3`, remote pane detach/reattach e2e passed. |
+| Protocol-3 helper rebuild + install on `root@203.0.113.10` | passed | 6.8 MB musl helper (`68ec5248…`), `-S nexus-remote status` → `protocol: 3`, remote pane detach/reattach e2e passed. |
 | GUI visual run (`NEXUS_SESSION_BACKEND=daemon`) | passed | Real window: GUI split/new-tab plus CLI `split`/`run`/`new` produced six unique panes, daemon and GUI topology matched, and relaunch restored the same layout with the same daemon PID. Screenshots in `/tmp/nexus-156c2-visual`. |
 
 **Pre-existing errors:** none found in the touched crates on the base commit.

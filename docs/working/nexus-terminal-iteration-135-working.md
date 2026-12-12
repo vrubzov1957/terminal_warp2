@@ -24,13 +24,13 @@ compile errors → `just check` green → report at `docs/iteration_reports/nexu
 ## 2. Context and baseline
 
 - Project: `nexus-terminal` (`.llm/project.json`), Rust + GPUI 0.2.2 + gpui-component 0.5.1, a Warp analog.
-- Working tree: `D:\Xeon\dev\terminal_warp2`, HEAD at recon time — `738a48b feat(ui, ergonomics): block copy, drag auto-scroll, tab completion and ctrl+c` (iteration 134 landed).
+- Working tree: `D:\dev\terminal_warp2`, HEAD at recon time — `738a48b feat(ui, ergonomics): block copy, drag auto-scroll, tab completion and ctrl+c` (iteration 134 landed).
 - Iteration 134 reported (`docs/iteration_reports/nexus-terminal-iteration-134-report.md`); next report is **135**.
 - `docs/working/` exists (created by 134); this file is the second entry.
 - Host: **Windows 10/11, `just` = npm package `rust-just` 1.57.0**
   (`C:\nvm4w\nodejs\just.ps1` → `node_modules/rust-just/lib/index.mjs`), shell of that `just`
-  is `sh` from `C:\Users\User\scoop\shims\sh.exe` (Git Bash; `cygpath` and `pwd -W` exist, **`zsh` absent**).
-- Reference pattern for the PATH fix: `D:\Xeon\dev\nekoray_tui4_rust`
+  is `sh` from `C:\Users\example\scoop\shims\sh.exe` (Git Bash; `cygpath` and `pwd -W` exist, **`zsh` absent**).
+- Reference pattern for the PATH fix: `nekoray`
   (`set shell := ["sh", "scripts/lib/just-shell.sh"]` + `scripts/lib/toolchain.sh`).
 - Toolchain: `rust-toolchain.toml` pins **1.97.1** (installed during this session;
   `cargo 1.97.1`, `clippy 0.1.97`). Parallel `rustup` runs collide on `bin\cargo-clippy.exe`
@@ -74,7 +74,7 @@ started (by editor/task runner) before that → recipe lines inherit a PATH with
 ### 3.2 `os error 3` reading the generated cargo config
 
 Git Bash/MSYS rewrites **argument** paths (`--config /d/x.toml` is fine), but **not** paths written
-*inside* a generated file: cargo read `/d/Xeon/...` drive-relative → `D:\d\Xeon\...`.
+*inside* a generated file: cargo read `/d/dev/...` drive-relative → `D:\d\dev\...`.
 
 - `scripts/cargo-nexus.sh` now runs `PATCHED_SOURCE`, `PATCH_LOCKFILE` and the `--config`
   argument itself through `nexus_native_path` before writing/executing them.
@@ -268,7 +268,7 @@ So the fix is housekeeping (`#[cfg(unix)]` on the helpers / `allow(dead_code)`),
 
 ## 6. References
 
-- `D:\Xeon\dev\nekoray_tui4_rust` — working Windows `just` bootstrap to copy from.
+- `nekoray` — working Windows `just` bootstrap to copy from.
 - `~/.cargo/registry/src/.../signal-hook-0.3.18/src/lib.rs:352,389` — Windows cfg gates.
 - `~/.cargo/registry/src/.../windows-sys-0.61.2/src/Windows/Win32/System/Diagnostics/ToolHelp/mod.rs` —
   `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `PROCESSENTRY32W`, `TH32CS_SNAPPROCESS`.
@@ -298,7 +298,7 @@ So the fix is housekeeping (`#[cfg(unix)]` on the helpers / `allow(dead_code)`),
 
 1. **`cargo: command not found`** in `just` recipes — PATH of the launching process predates the
    rustup install. Fixed with `scripts/lib/toolchain.sh` + `set shell` in the `Justfile`.
-2. **`os error 3`, `D:\d\Xeon\...`** — MSYS rewrites path *arguments* but not paths *written inside*
+2. **`os error 3`, `D:\d\dev\...`** — MSYS rewrites path *arguments* but not paths *written inside*
    the generated `--config` file. Fixed with `nexus_native_path()`.
 3. **rustup conflict while installing 1.97.1** — two parallel `rustup` invocations fought over
    `bin\cargo-clippy.exe` and rolled the install back; had to run rustup sequentially.

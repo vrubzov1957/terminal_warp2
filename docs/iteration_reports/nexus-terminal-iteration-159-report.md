@@ -237,7 +237,7 @@ After the hosts/autocomplete changes were committed at `ee2fbb5`:
   “New host” button and the compact 372 pt drawer.
 - Autocomplete: a seeded `sleep 20sleep 20` row is not offered for `sleep 20` or `sleep`; a clean
   `sleep 20` row still suggests ` 20`.
-- SSH: macOS → Windows classic SSH shows the banner, `C:\Users\User>` and the static grey `Classic`
+- SSH: macOS → Windows classic SSH shows the banner, `C:\Users\example>` and the static grey `Classic`
   badge; macOS → Linux enhanced shows `false` → red `exit 1` and clean multi-line blocks.
 - Windows GUI at `ee2fbb5`: five consecutive runs with `echo one`, `echo two`, a two-line
   `Write-Output`, a five-row loop and `Get-ChildItem` keep clean separators with no duplicate

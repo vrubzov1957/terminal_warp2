@@ -1113,7 +1113,7 @@ Also fixed the Windows-only clippy gate: `nexus-output-store`'s non-Unix `secure
 
 The second Windows run exposed the *head* half of the same ConPTY ordering: the trusted C can
 arrive before the echoed command row, so the boundary anchored on the prompt row and late echo
-damage lowered the block floor onto `PS C:\Users\User> Write-Output …`. Two guards now keep it
+damage lowered the block floor onto `PS C:\Users\example> Write-Output …`. Two guards now keep it
 out:
 
 - `anchor_block_at_cursor_locked` floors the confirmed C row at the `begin_block` anchor (the row
@@ -1246,7 +1246,7 @@ fails, and the pane falls back to a live classic shell. Unit tests:
 `bash_probe_accepts_linux_uname`.
 
 Live evidence: `/tmp/nexus-visual-159-ssh-win2/output.png` and
-`/tmp/nexus-visual-159-classic-badge/classic.png` show the Windows banner and `C:\Users\User>`
+`/tmp/nexus-visual-159-classic-badge/classic.png` show the Windows banner and `C:\Users\example>`
 prompt in a Classic pane, with no injected-command error.
 
 ### 18.6 Enhanced Linux exit codes and signals
@@ -1432,7 +1432,7 @@ This section is the resume point if the context is handed to another session.
   `/tmp/nexus-visual-159g-suggest*`.
 - Git chip no longer shows the false one-file badge; the dirty badge reflects the actual worktree.
 - Hosts inventory and editor screenshots: `/tmp/nexus-visual-159g-hostsui3/{hosts,editor}.png`.
-- macOS → Windows classic SSH: banner, `C:\Users\User>` prompt and static grey `Classic` badge;
+- macOS → Windows classic SSH: banner, `C:\Users\example>` prompt and static grey `Classic` badge;
   `/tmp/nexus-visual-159g-winssh/result.png`. The typed command was sent before the pane was ready,
   so it did not execute; this is a harness timing limitation, not a connection failure.
 

@@ -28,8 +28,8 @@ row heights.
   sync, both trees clean.
 - User-supplied material: the senior review in the request (architecture options A/B and the
   5-minute check list). No new files on disk.
-- Remote SSH host `root@95.182.114.99` is available with the local `~/.ssh` keys; the Windows
-  builder is `user@192.168.3.60` (`D:\Xeon\dev\terminal_warp2`).
+- Remote SSH host `root@203.0.113.10` is available with the local `~/.ssh` keys; the Windows
+  builder is `$NEXUS_WIN_USER@$NEXUS_WIN_HOST` (`D:\dev\terminal_warp2`).
 
 ## 3. Code map
 

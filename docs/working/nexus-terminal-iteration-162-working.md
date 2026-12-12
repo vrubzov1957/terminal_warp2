@@ -570,7 +570,7 @@ of eight commands were enough to capture both shapes:
 |---|---|---|---|---|---|---|
 | r1 first `pwd` (old) | 2 | none | 3 | 2 | 3 | start 3, end 2 → **0 lines** |
 | r2 first `pwd` (old) | 2 | 0 | 1 | 2 | 1 | first `❯ pwd`, then the path |
-| clean run (new) | 2 | 0 | 1 | 2 | 2 | first `/Users/user/Dev/terminal_warp2` |
+| clean run (new) | 2 | 0 | 1 | 2 | 2 | first `$HOME/Dev/terminal_warp2` |
 
 Mechanism:
 

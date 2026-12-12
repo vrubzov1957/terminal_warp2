@@ -3267,11 +3267,11 @@ mod tests {
     #[test]
     fn semantic_path_candidates_do_not_include_plain_command_or_argument_tokens() {
         let snapshot = semantic_test_snapshot(
-            "uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral",
+            "uv run summaries /Users/example/Desktop/subtitles/ --modes default#mistral",
         );
         let tokens = likely_path_decorations(&snapshot);
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].raw, "/Users/user/Desktop/subtitles/");
+        assert_eq!(tokens[0].raw, "/Users/example/Desktop/subtitles/");
     }
 
     #[test]
@@ -3326,7 +3326,7 @@ mod tests {
     #[test]
     fn semantic_snapshot_matches_uv_acceptance_contract() {
         let broker = semantic_test_broker(&["uv"]);
-        let text = "uv run summaries /Users/user/Desktop/subtitles/ --modes default#mistral";
+        let text = "uv run summaries /Users/example/Desktop/subtitles/ --modes default#mistral";
         let snapshot = broker.semantic_decorations_for_environment(
             &semantic_test_snapshot(text),
             Some("semantic-test"),
@@ -3343,7 +3343,7 @@ mod tests {
         assert!(semantic.contains(&("run", InputSemanticKind::Subcommand)));
         assert!(semantic.contains(&("summaries", InputSemanticKind::PlainText)));
         assert!(semantic.contains(&(
-            "/Users/user/Desktop/subtitles/",
+            "/Users/example/Desktop/subtitles/",
             InputSemanticKind::PlainText,
         )));
         assert!(semantic.contains(&("--modes", InputSemanticKind::PlainText)));

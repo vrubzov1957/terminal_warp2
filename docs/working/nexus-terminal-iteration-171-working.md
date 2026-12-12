@@ -27,7 +27,7 @@ without touching the TUI trackpad path.
 - `main` at `b265513` (iteration 170), local tree clean.
 - The user's recordings are `tmp/nex_lines_ah1.mov` (15.2 s) and `tmp/rex_lines_ah1.mov` (6.3 s).
   Frames were extracted into `tmp/al1/` for measurement (29 px text pitch = 14.5 pt at 2x).
-- Windows builder `user@192.168.3.60` (`D:\Xeon\dev\terminal_warp2`) remains available.
+- Windows builder `$NEXUS_WIN_USER@$NEXUS_WIN_HOST` (`D:\dev\terminal_warp2`) remains available.
 
 ## 3. Code map
 

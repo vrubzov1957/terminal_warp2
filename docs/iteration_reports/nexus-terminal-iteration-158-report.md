@@ -84,7 +84,7 @@ of this change.
 
 ## Windows check
 
-The same commits were pulled on `192.168.3.60` (`D:\Xeon\dev\terminal_warp2`) and verified
+The same commits were pulled on `windows-bench` (`D:\dev\terminal_warp2`) and verified
 there. A plain `cargo` invocation uses a stale patched
 `target/nexus-third-party/alacritty_terminal-0.25.1` on that machine, so every command goes through
 `./scripts/cargo-nexus.sh`, which re-runs the patch preparation first.

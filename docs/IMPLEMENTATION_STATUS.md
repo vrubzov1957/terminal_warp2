@@ -112,7 +112,7 @@ Native Rust/Clippy/zsh gates still require the target Mac because the packaging 
 - Kept Up/Down inside the editor whenever the draft spans multiple wrapped visual rows; session-local prompt history only intercepts vertical movement for a truly single-visual-row draft.
 - Added a short exact semantic-path validation cache so continuing to type after an already-validated path does not repeat filesystem work and a second semantic publication on every unrelated keypress.
 - Isolated per-frame semantic paint evidence on a dedicated explicit TRACE target and made the local patched-dependency stamp depend on the Nexus patcher itself, preventing stale DEBUG-instrumented prepared copies.
-- Audited the command path as Rust `String` → raw UTF-8 PTY bytes / SQLite text and added byte-exact Cyrillic+emoji regressions across command preparation, submission transport, block projection and SQLite history. The supplied iteration-96 trace contains correct `Валом`; the older corruption cause remains unproven.
+- Audited the command path as Rust `String` → raw UTF-8 PTY bytes / SQLite text and added byte-exact Cyrillic+emoji regressions across command preparation, submission transport, block projection and SQLite history. The supplied iteration-96 trace contains correct `Документы`; the older corruption cause remains unproven.
 - Native Rust/macOS gates remain required before promotion because the packaging host has no Rust toolchain, `zsh`, `just`, or macOS GPUI runtime.
 
 # Iteration 96 status — semantic input stability / performance repair (2026-08-11)

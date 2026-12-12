@@ -342,7 +342,7 @@ Key measurements:
    thread.
 5. **The unfreeze correlates with the remote-helper SSH attempt ending.** At `21:18:00` the
    `nexus-helper-updater` thread logged
-   `remote helper update deferred host=nexus157 detail=… ssh to root@95.182.114.99 failed: daemon
+   `remote helper update deferred host=nexus-remote detail=… ssh to root@203.0.113.10 failed: daemon
    unavailable: the Nexus daemon helper is not installed…`. The SSH attempt was started at process
    startup and had no visible deadline; the failure and the moment the UI became responsive are the
    same few seconds.
@@ -896,7 +896,7 @@ and a frame timestamp. Then compare the last animated frame with the next one.
 | 2026-12-10 23:52 | `./scripts/package-macos.sh` | passed | `PACKAGE_EXIT=0`; build 0.1.159 (330); 19 verifier checks; no Cactus prompt |
 | 2026-12-11 00:15 | `sample 67144 5` / `sample 67161 5`, `lsof`, `ps -M`, data-tree copy | captured | Build 332 freeze at ~00:15; main thread idle in `nextEventMatchingMask`, daemon reader idle, no mutex wait; artifacts in `tmp/hang-ah4-001513/` |
 | 2026-12-11 00:16 | `CGWindowListCopyWindowInfo`, `lsappinfo` | captured | Main window 72096, layer 0, onscreen, 960×601; full record is a normal `Foreground` app |
-| 2026-12-11 00:18 | app/daemon log correlation | captured | Unfreeze coincides with `remote helper update … ssh root@95.182.114.99 failed` at `21:18:00`; daemon log shows reflows 60/128/59/85/69 at `21:12:03–21:12:21` |
+| 2026-12-11 00:18 | app/daemon log correlation | captured | Unfreeze coincides with `remote helper update … ssh root@203.0.113.10 failed` at `21:18:00`; daemon log shows reflows 60/128/59/85/69 at `21:12:03–21:12:21` |
 | 2026-12-11 00:25 | document update | done | §4.9 records symptoms, evidence, hypotheses and the target-reflow / non-blocking-IPC design |
 | 2026-12-11 01:05 | `cargo clippy -p nexus-ui -p nexus-daemon -p nexus-client -p nexus-app --all-targets` | passed | No warnings after the target reflow, background layout mirror, daemon worker pool, helper bounds and heartbeat |
 | 2026-12-11 01:15 | `cargo test -p nexus-ui --lib` | passed | 287 tests, including the two new `split_axis_child_widths_*` tests |

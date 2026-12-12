@@ -9,6 +9,9 @@
 *.patch.rej
 .env
 
+# Local machine targets (Windows bench host/user/path); see scripts/dev-env.example.sh.
+/scripts/dev-env.local.sh
+
 *.trace
 .idea/
 .vscode/

@@ -2345,7 +2345,7 @@ def shell_syntax() -> None:
     # CreateProcess search order reaches System32 first, i.e. the WSL launcher, which cannot read
     # the `D:/...` paths below. `which` yields Git-for-Windows bash there; on macOS/Linux it is the
     # system bash, so behavior is unchanged. `as_posix()` likewise keeps the path readable on
-    # Windows (a backslash path collapses to `D:Xeon...`).
+    # Windows (a backslash path collapses to `D:dev...`).
     bash = shutil.which("bash") or "bash"
     for path in bash_files:
         result = subprocess.run(

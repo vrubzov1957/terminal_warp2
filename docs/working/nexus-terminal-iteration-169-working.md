@@ -21,9 +21,9 @@
 
 - Branch and commit at start: `main` at `caa4c3c` (iteration 168), both machines in sync.
 - Uncommitted changes at start: none (`git status` clean).
-- Windows builder: `user@192.168.3.60`, repo `D:\Xeon\dev\terminal_warp2`; Linux server
-  `root@95.182.114.99` is available for the SSH smoke check. Warp sources:
-  `/Users/user/Dev/warp`.
+- Windows builder: `$NEXUS_WIN_USER@$NEXUS_WIN_HOST`, repo `D:\dev\terminal_warp2`; Linux server
+  `root@203.0.113.10` is available for the SSH smoke check. Warp sources:
+  `$HOME/Dev/warp`.
 - User-supplied material: `tmp/nex_sides.md` (TUI edge recipe), `tmp/nex_track.md` (trackpad
   recipe), `tmp/nex_inp_double.png` (doubled composer), `tmp/nex_tui_edges1.png` (Nexus TUI
   padding), `tmp/nex_track1.mov` (trackpad recording), `tmp/rex_tui_edges1.png` (Rex
@@ -126,7 +126,7 @@
 | 2026-12-12 | harness TUI (`tmp/tui169.py`) after the mode switch | pass | `tmp/visual-169-tui8`: background reaches x=22…1897 px and the header/composer edges; glyphs remain on the grid |
 | 2026-12-12 | harness TUI, corner inspection at 8× | pass | `tmp/visual-169-corners2`: bottom-left and bottom-right backgrounds follow the card's 1 px border arc; no square spill |
 | 2026-12-12 | harness TUI in a floating pane | pass | `tmp/visual-169-float`: the floating card's bottom-left background follows the rounded border over the workspace |
-| 2026-12-12 | SSH host seeded at `root@95.182.114.99`, Hosts manager → connect | pass | pane opens, runtime platform Ubuntu; `tmp/visual-169-ssh3` shows the muted OS badge; `tmp/visual-169-ssh5` shows neutral `hto` |
+| 2026-12-12 | SSH host seeded at `root@203.0.113.10`, Hosts manager → connect | pass | pane opens, runtime platform Ubuntu; `tmp/visual-169-ssh3` shows the muted OS badge; `tmp/visual-169-ssh5` shows neutral `hto` |
 | 2026-12-12 | wheel probe (`tmp/mouse169.py`), 10 × 4 px at 120 ms | pass | 3 SGR wheel reports (`tmp/visual-169-mouse3`) |
 | 2026-12-12 | wheel probe, 3 × 4 px at 500 ms | pass | 0 reports (pause reset, `tmp/visual-169-mouse4`) |
 | 2026-12-12 | wheel probe, notched up/down/up/down | pass | four reports in order (`tmp/visual-169-mouse2`) |

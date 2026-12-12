@@ -21,8 +21,8 @@ screenshots live in `tmp/`: `head_run_color.png`, `nex_line_cut.png` + `rex_line
 | 4 | Classic capture in Line scroll mode must hide the partial bottom row (Rex behaviour) | In `ScrollMode::Line` the capture scene is clipped to whole rows; Smooth keeps pixel rows | 165-D | done (code + unit test; visual via the narrow capture) | capture paint clips to the surface bounds and floors the bottom to whole rows in `ScrollMode::Line` (`clip_to_whole_rows`); `iteration_165_capture_clips_to_whole_rows_only_in_line_mode`; `tmp/visual-165-c/narrow.png` |
 | 5 | Windows sometimes shows the raw command as the first output row | A completed ConPTY block never begins with the echoed command; first 1–2 real rows are not lost | 165-E | done (code; Windows type-check + tests) | `freeze_surface_output` drops exactly one leading echoed command row on ConPTY surfaces; `terminal.boundary_clamps_to_submit_floor()` getter added |
 | 6 | Remote host add/connect is unusable: the address field does not focus; Rex uses a separate internal dialog | `Add Remote Host…` keeps the session switcher visible, highlights that row, and opens a focused endpoint field beside the switcher (Rex layout, not a centred modal); typing works, Enter adds/connects, Esc returns to the switcher | 165-F | done (code + visual; Enter-add verified) | `render_remote_add_dialog` is now an anchored popover beside the switcher (`remote-add-popover`), row gets the accent fill, label field removed (label derived from the endpoint), endpoint focused via `window.defer`; evidence `tmp/visual-165-v` (popover), `tmp/visual-165-y` (Esc keeps switcher), `tmp/visual-165-z` (typed), `tmp/visual-165-ao` (`accept remote add`, host added) |
-| 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Server unavailable` / `Check the connection to the server and try again.` (host-agnostic: the same alert serves daemon-backed sessions and plain SSH tabs); daemon-missing alert: `Nexus daemon is not installed` / `The server is reachable, but the daemon is not running. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@95.182.114.99` |
-| 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `95.182.114.99`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code + live check) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane; `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@95.182.114.99` (`reused == true`) |
+| 7 | Connection alert does not distinguish "host unreachable" from "daemon missing"; install command must be copyable | Two distinct statuses/messages; the daemon-missing alert shows `nexus server install ssh://…` with a one-click copy control; alerts stay short (no raw SSH/daemon details) | 165-G | done (code + live check) | `RemoteFailureKind`/`RemoteFailure` + `DaemonError::RemoteFailure`; unreachable alert: `Server unavailable` / `Check the connection to the server and try again.` (host-agnostic: the same alert serves daemon-backed sessions and plain SSH tabs); daemon-missing alert: `Nexus daemon is not installed` / `The server is reachable, but the daemon is not running. Run the command below.` plus a grey command pill with an embedded SVG copy icon. Live: `tmp/visual-165-daemon11` (daemon missing), `tmp/visual-165-unreach` (unreachable); `pbpaste` after clicking the pill returned `nexus server install ssh://root@203.0.113.10` |
+| 8 | Verify that a remote session opened in one window is picked up by a second terminal/window (iteration 157) | Live check against `203.0.113.10`: a second attach reuses the same remote pane instead of spawning a new PTY, or the limitation is recorded | 165-H | done (code + live check) | opening a host that already has a live remote tab calls `switch_session` instead of spawning a new pane; `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@203.0.113.10` (`reused == true`) |
 | 9 | Cmd+P palette is crooked; must match Rex | Palette geometry, row height, selection colour and footer match `tmp/rex_panel3.png` closely | 165-I | done (code + unit test + visual) | local palette: 460 pt panel, 40 pt rows, full-width `Palette::accent()` selection, keycaps, `↑↓ navigate   ↩ run` footer, magnifier in the query row; `tmp/visual-165-rows2-full` (full list, 40 pt rows), `tmp/visual-165-rows2-few` (filtered list, same 40 pt rows), `tmp/visual-165-q-split` (filter), `tmp/visual-165-lua13` (Esc) |
 | 10 | Cmd+T quick open finds nothing; it must filter first-level entries of the current directory and insert the chosen name on Enter | Typing filters the current directory's entries; Enter inserts the selected name into the prompt without executing | 165-J | done (code + visual) | `open_quick_open` routes to `open_files`. Visual: `tmp/visual-165-g`/`-i`/`-k` — unfiltered list is the cwd's first-level entries, typing `Cargo.toml` narrows it, Enter inserts `Cargo.toml` into the prompt. Deeper paths may also match after typing (recursive scan ranks them after the top-level hits); this is the pre-existing `OpenFiles` behaviour, not a new regression. |
 | 11 | Remove the Settings button from the main window top-right | No sliders/Settings button in the top bar; `Cmd+,` and the menu still open Settings | 165-K | done (code) | top-bar sliders button removed; static contract rejects `id("open-settings")` and `sliders.svg` |
@@ -40,8 +40,8 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 - `repo_recon.py`: Rust/GPUI workspace, `nexus-ui` 26k-line `workspace.rs` and 35k-line `pane.rs`,
   ADR series through `0076`, working docs through 164.
 - Reference material: Rex 1.0.1 installed on this Mac, Nexus installed, `tmp/REX_CLI_RESEARCH.md`,
-  live test host `root@95.182.114.99` (daemon install/uninstall allowed), Windows builder
-  `user@192.168.3.60` with repo at `D:\Xeon\dev\terminal_warp2`.
+  live test host `root@203.0.113.10` (daemon install/uninstall allowed), Windows builder
+  `$NEXUS_WIN_USER@$NEXUS_WIN_HOST` with repo at `D:\dev\terminal_warp2`.
 
 ## 3. Code map
 
@@ -191,7 +191,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
   - Temporary debug logs are currently in `workspace.rs` (`iteration-165 debug: workspace key
     capture`, `session switcher panel mouse down`, `add remote row click`, `accept remote add`,
     `remote add input event`). They must be removed before commit; they are not part of the feature.
-  - Live remote checks: daemon installed on `95.182.114.99` (0.3.0, protocol 4), `nexus server status`
+  - Live remote checks: daemon installed on `203.0.113.10` (0.3.0, protocol 4), `nexus server status`
     alive, and `remote_pane_survives_detach_and_reattaches` passes with `NEXUS_REMOTE_TEST_ENDPOINT`.
     The GUI daemon-missing toast (uninstall → connect → copy command → reinstall) is still pending.
   - Windows gates (check/tests + echoed-command + reflow) are still pending.
@@ -215,8 +215,8 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
     "Copy" text button), so Retry is the only standalone action in the toast.
   - Evidence: `tmp/visual-165-daemon11/app-captures/app-0026.png` (daemon missing),
     `tmp/visual-165-unreach/app-captures/app-0023.png` (unreachable). Clicking the pill copied the
-    full `nexus server install ssh://root@95.182.114.99` string (verified with `pbpaste`).
-  - Daemon reinstalled on `95.182.114.99` (0.1.159, protocol 4) after the check.
+    full `nexus server install ssh://root@203.0.113.10` string (verified with `pbpaste`).
+  - Daemon reinstalled on `203.0.113.10` (0.1.159, protocol 4) after the check.
 
 - 2026-12-11 21:30 — Alert wording finalised and the Windows branch flow.
   - Per user feedback, the unreachable title no longer embeds the host label ("Can't reach bad" read
@@ -226,13 +226,13 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
   - Evidence: `tmp/visual-165-unreach2/app-captures/app-0024.png` (Server unavailable),
     `tmp/visual-165-daemon12/app-captures/app-0027.png` (daemon missing).
   - Windows flow: iteration changes were committed to `iteration-165` and pushed to GitHub; the
-    builder at `192.168.3.60` reset, fetched and checked out the same branch. `cargo check -p
+    builder at `windows-bench` reset, fetched and checked out the same branch. `cargo check -p
     nexus-app` with `./scripts/cargo-nexus.sh` (which materializes the Windows-only patched
     `portable-pty`) passes on Windows.
 
 - 2026-12-11 22:05 — Windows test caught an incomplete echo-row drop.
   - `windows_powershell_one_line_output_never_leaks_the_next_prompt` failed on round 1: the frozen
-    block began with `PS C:\Users\User> Write-Output 'one-line-1'`, then the real output. PowerShell
+    block began with `PS C:\Users\example> Write-Output 'one-line-1'`, then the real output. PowerShell
     echoes the prompt *and* the command on the submit row, so the exact `row == command` comparison
     in `freeze_surface_output` never matched.
   - Fix: on ConPTY, drop the first retained row when it equals the command **or ends with** the
@@ -241,7 +241,7 @@ Markers: `[ ]` not started · `[~]` partial (state what remains) · `[x]` done
   - Rerunning the Windows one-line test and the full local gate.
 
 - 2026-12-11 22:20 — The full Windows suite showed the echo can wrap over two rows.
-  - Round 2 produced `PS C:\Users\User>` on one row and `Write-Output 'one-line-2'` on the next;
+  - Round 2 produced `PS C:\Users\example>` on one row and `Write-Output 'one-line-2'` on the next;
     the first-row `ends_with(command)` check could not match either row alone.
   - Fix: rebuild the leading rows (tight and space-joined), and drop all rows up to the one where
     the reconstructed text ends with the command, provided the remaining prefix is empty or ends

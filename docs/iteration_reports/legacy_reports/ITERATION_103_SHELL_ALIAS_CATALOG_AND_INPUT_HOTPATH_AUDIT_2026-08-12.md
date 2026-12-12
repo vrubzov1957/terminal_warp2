@@ -6,7 +6,7 @@ Iteration 103 starts from the user-accepted iteration-102 source tree and uses `
 
 ## Runtime evidence
 
-The log demonstrates that the semantic renderer and ordinary executable catalog are otherwise healthy. `docker`, `curl`, `pmset`, `uv`, `grep`, etc. become `KnownExecutable` and render as `CommandExact`; known second-token subcommands such as `run`/`system` receive the existing turquoise role; an existing `/Users/.../Валом/subtitles/` is positively validated as `ExistingDirectory` and rendered pale green.
+The log demonstrates that the semantic renderer and ordinary executable catalog are otherwise healthy. `docker`, `curl`, `pmset`, `uv`, `grep`, etc. become `KnownExecutable` and render as `CommandExact`; known second-token subcommands such as `run`/`system` receive the existing turquoise role; an existing `/Users/.../Документы/subtitles/` is positively validated as `ExistingDirectory` and rendered pale green.
 
 `github-backup`, however, is repeatedly classified as definitive `Missing` and painted red. This is upstream of rendering: the renderer is faithfully painting the state it receives. The domain resolver already has `KnownAlias`, and historical regression coverage explicitly expects `github-backup -> KnownAlias -> CommandExact`.
 

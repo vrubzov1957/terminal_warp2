@@ -157,7 +157,7 @@ for message in ('gpui input semantic paint pass', 'gpui input semantic paint ran
 check(
     'command preparation has exact UTF-8 regression coverage',
     'prepared_command_preserves_utf8_payload_byte_for_byte' in domain_command
-    and '/Валом/subtitles/' in domain_command
+    and '/Desktop/subtitles/' in domain_command
     and 'raw.as_bytes()' in domain_command,
 )
 check(
@@ -170,7 +170,7 @@ check(
 check(
     'semantic block projection preserves the same UTF-8 command string',
     'submitted_block_preserves_utf8_command_exactly' in projection
-    and '/Валом/subtitles/' in projection
+    and '/Desktop/subtitles/' in projection
     and 'assert_eq!(block.command.as_bytes(), raw.as_bytes());' in projection,
 )
 check(

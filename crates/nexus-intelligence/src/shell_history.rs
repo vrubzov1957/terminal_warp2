@@ -777,9 +777,9 @@ mod tests {
     fn decodes_zsh_metafied_cyrillic_before_utf8() {
         // `В` is UTF-8 D0 92. zsh stores the 0x92 byte as Meta (0x83), 0x92 ^ 0x20
         // (0xB2). Lossy UTF-8 decoding of D0 83 B2 produces exactly the observed `Ѓ�`.
-        let mut bytes = b": 1720000000:0;uv run /Users/user/Desktop/".to_vec();
+        let mut bytes = b": 1720000000:0;uv run /Users/example/Desktop/".to_vec();
         bytes.extend_from_slice(&[0xD0, ZSH_META_BYTE, 0xB2]);
-        bytes.extend_from_slice("алом/subtitles/".as_bytes());
+        bytes.extend_from_slice("идео/subtitles/".as_bytes());
         bytes.push(b'\n');
 
         let entries =
@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0].command,
-            "uv run /Users/user/Desktop/Валом/subtitles/"
+            "uv run /Users/example/Desktop/Видео/subtitles/"
         );
         assert!(!entries[0].command.contains('�'));
     }

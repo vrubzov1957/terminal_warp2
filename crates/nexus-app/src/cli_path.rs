@@ -97,13 +97,13 @@ mod tests {
             "/Applications/Nexus Terminal.app/Contents/MacOS/nexus-terminal"
         )));
         assert!(should_install(Path::new(
-            "/Users/user/Applications/Nexus Terminal.app/Contents/MacOS/nexus-terminal"
+            "/Users/example/Applications/Nexus Terminal.app/Contents/MacOS/nexus-terminal"
         )));
         assert!(!should_install(Path::new(
             "/tmp/Nexus Debug.app/Contents/MacOS/nexus-terminal"
         )));
         assert!(!should_install(Path::new(
-            "/Users/user/Dev/terminal_warp2/target/debug/nexus-terminal"
+            "/Users/example/Dev/terminal_warp2/target/debug/nexus-terminal"
         )));
     }
 

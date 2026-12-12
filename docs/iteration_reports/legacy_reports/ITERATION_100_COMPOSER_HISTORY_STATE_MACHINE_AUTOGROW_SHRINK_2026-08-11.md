@@ -106,7 +106,7 @@ An empty draft therefore returns to the one-row minimum. The full composer still
 8. While previewing history, click in the middle. Preview becomes editable and caret lands at the click.
 9. While previewing history, press Right. Preview is accepted unchanged. For a single-line accepted command, the next Up searches history using that accepted command as the new full prefix.
 10. While previewing history, press Escape. Original draft and exact cursor return.
-11. Repeat cursor restore with `echo 🦀 Валом` and cursor inside the Cyrillic suffix.
+11. Repeat cursor restore with `echo 🦀 Документы` and cursor inside the Cyrillic suffix.
 12. Grow beyond the 50% window cap and verify wheel scroll plus caret auto-reveal remain native and stable.
 13. Resize the window and change terminal font size while multiline; max rows and internal scroll must reflow without losing history state unless the text itself changes.
 

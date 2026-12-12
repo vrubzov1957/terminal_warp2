@@ -313,7 +313,7 @@ Additional delivered checks:
 - [x] Add-remote dialog accepts `ssh://`, `user@host`, `unix://` and a socket path; `https://` gets a
       clear "TLS not available in 157" error.
 - [x] Bottom-right danger toast with endpoint/detail, Retry and close, matching the Rex reference.
-- [x] GUI remote tab and restore: session `nexus157`, cwd `/root`, survives app relaunch.
+- [x] GUI remote tab and restore: session `nexus-remote`, cwd `/root`, survives app relaunch.
 - [x] Remote `send --submit` and `capture` verified from the CLI against the installed host.
 
 ## 8. Risks
@@ -336,15 +336,15 @@ scripts/build-linux-helper.sh
 # dist/linux-helper/x86_64/nexus-daemon + SHA256SUMS
 
 # install over the user's ssh (no apt, no root)
-target/debug/nexus server install ssh://root@203.0.113.10 --label nexus157 --json
+target/debug/nexus server install ssh://root@203.0.113.10 --label nexus-remote --json
 
 # host inventory and transport
 target/debug/nexus hosts list
 target/debug/nexus hosts check
-target/debug/nexus -S nexus157 status --json
+target/debug/nexus -S nexus-remote status --json
 target/debug/nexus -S ssh://root@203.0.113.10 ls --json
-target/debug/nexus -S nexus157 send --submit -p PANE_KEY 'echo remote-cli-ok'
-target/debug/nexus -S nexus157 capture -p PANE_KEY --trim
+target/debug/nexus -S nexus-remote send --submit -p PANE_KEY 'echo remote-cli-ok'
+target/debug/nexus -S nexus-remote capture -p PANE_KEY --trim
 
 # opt-in remote pane lifecycle (detach -> new connection -> same pane_key)
 NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@203.0.113.10 \
@@ -352,7 +352,7 @@ NEXUS_REMOTE_TEST_ENDPOINT=ssh://root@203.0.113.10 \
 
 # GUI: switcher, add form, remote tab, relaunch restore, failure toast
 scripts/visual-test.sh --out /tmp/nexus-visual-157 \
-  --seed-ssh ~/.ssh --seed-remote-host 'nexus157=ssh://root@203.0.113.10' \
+  --seed-ssh ~/.ssh --seed-remote-host 'nexus-remote=ssh://root@203.0.113.10' \
   --input click:85,32 --input click:120,178 --wait 16 --relaunch --relaunch-wait 14
 ```
 
@@ -389,20 +389,20 @@ scripts/visual-test.sh --out /tmp/nexus-visual-157 \
   `dist/linux-helper/SHA256SUMS` (x86_64 = `93f6d7da…`).
 - Install result: `installed: true`, `arch: x86_64`, `version: 0.3.0`, `protocol: 2`,
   `linger: on`, `remote_endpoint: /root/.local/state/nexus-daemon.sock`.
-- `nexus -S nexus157 status --json` → `protocol: 2`, `idle_timeout_secs: 0`.
+- `nexus -S nexus-remote status --json` → `protocol: 2`, `idle_timeout_secs: 0`.
 - `nexus hosts check` → `reachable`, `nexus 0.3.0`.
 - `send --submit` + `capture` → `remote-cli-ok` appeared on the remote screen.
 - `remote_ssh` test: detach, reconnect, `reused == true`, screen retained.
-- GUI visual runs: switcher shows `Remote / nexus157`; add form renders; clicking the host creates
-  session `nexus157` and a remote tab with cwd `/root`; relaunch restores the tab; an unreachable
+- GUI visual runs: switcher shows `Remote / nexus-remote`; add form renders; clicking the host creates
+  session `nexus-remote` and a remote tab with cwd `/root`; relaunch restores the tab; an unreachable
   host shows the danger toast with Retry.
 - Reconnect success (`/tmp/nexus-visual-157n`, `-157p`): killed the forward after the second
-  attach; frames show the neutral bottom-right `Reconnecting to nexus157 · Attempt 1 of 3` card,
+  attach; frames show the neutral bottom-right `Reconnecting to nexus-remote · Attempt 1 of 3` card,
   the log records a fresh tunnel and a third attach with the same remote session id, and the card
   disappears on success.
 - Reconnect failure (`/tmp/nexus-visual-157o`, `-157q`): killing every forward for the whole
   window exhausts the three attempts; the same card becomes danger-tinted
-  `Couldn't reconnect to nexus157` with the ssh error, `Retry` and close.
+  `Couldn't reconnect to nexus-remote` with the ssh error, `Retry` and close.
 - Visual observations: the remote tab is in the native composer mode and its output area is empty
   until a command runs (same as a local native tab); the remote daemon pane title updates to
   `root@remote-host: ~`.

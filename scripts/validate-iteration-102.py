@@ -81,13 +81,13 @@ check(
     ]
     and sum(right-left for left, right, _ in sample) == 68,
 )
-warp_prefix = 'uv run summaries  /Users/user/Desktop/Валом/subtitles/ --modes'.encode('utf-8')
+warp_prefix = 'uv run summaries  /Users/example/Desktop/subtitles/ --modes'.encode('utf-8')
 old_sparse_bytes = (2 - 0) + (6 - 3) + (59 - 18)
 check(
-    'old sparse-run failure reproduces the exact screenshot cutoff at Вало',
+    'old sparse-run failure reproduces the exact screenshot cutoff',
     old_sparse_bytes == 46
     and warp_prefix[:old_sparse_bytes].decode('utf-8')
-        == 'uv run summaries  /Users/user/Desktop/Вало',
+        == 'uv run summaries  /Users/example/Desktop/subti',
 )
 check(
     'CodeEditor syntax diagnostic merge remains intact',

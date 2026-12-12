@@ -194,7 +194,7 @@ Rules:
 | Output codec | v2 round-trips indexed + truecolor; v1 decodes only through `decode_legacy_v1` |
 | Migration fixture (real local copy) | 2 524 `nexus-binary-deflate/1` chunks → `/2`; SQLite `integrity_check` ok; backup written |
 | Migration JSON | old `{r,g,b}` objects are detected and rewritten; tagged objects untouched; real local `open-sessions.json` had no old objects (already default-compacted) |
-| Protocol-4 remote helper | built 6.9 MB x86_64 musl (`00b31af5…`), installed on `root@203.0.113.10`; `-S nexus157 status` reports `protocol: 4`; remote pane detach/reattach e2e passed |
+| Protocol-4 remote helper | built 6.9 MB x86_64 musl (`00b31af5…`), installed on `root@203.0.113.10`; `-S nexus-remote status` reports `protocol: 4`; remote pane detach/reattach e2e passed |
 | Unmigrated store | `OutputStore::open` disables the store with a message naming `scripts/migrate-terminal-colors`; topology load returns `LegacyColorEncoding` |
 | Theme registry | 41/41 Rex themes ported; 0 ANSI mismatches; 3 local legacy extras (`nexus-eva-dim`, `horizon`, `horizon-bright`) |
 | Visual theme switch (`scripts/visual-test.sh` with `printf` 16/256/truecolor) | Horizon run: background `#1C1E26`, ANSI 1 `#E95678`; Legacy run: background `#2A3B4D`, ANSI 1 `#D97D8B`; xterm 196 `#FF0000` and truecolor `#0CC85A` unchanged in both. This is the paint-time repaint gate. |

@@ -1472,13 +1472,13 @@ mod tests {
         // first real output row is therefore above the submit anchor.
         surface.advance(b"\x1b[1A\xe2\x9d\xaf pwd\r\n");
         surface.confirm_active_block_output_boundary_at_cursor();
-        surface.advance(b"/Users/user\r\n");
+        surface.advance(b"/Users/example\r\n");
         surface.note_prompt_row_at_cursor();
         let frame = surface.frame_for_completed_block(5_000, None, false);
         let lines = plain_lines(&frame);
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("/Users/user"),
+            Some("/Users/example"),
             "{lines:?}"
         );
     }
@@ -1495,13 +1495,13 @@ mod tests {
         // second row. The confirmed `C` boundary is below that chrome, on the output row.
         surface.advance(b"\r\n\xe2\x9d\xaf pwd\r\n");
         surface.confirm_active_block_output_boundary_at_cursor();
-        surface.advance(b"/Users/user\r\n");
+        surface.advance(b"/Users/example\r\n");
         surface.note_prompt_row_at_cursor();
         let frame = surface.frame_for_completed_block(5_000, None, false);
         let lines = plain_lines(&frame);
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("/Users/user"),
+            Some("/Users/example"),
             "{lines:?}"
         );
         assert!(

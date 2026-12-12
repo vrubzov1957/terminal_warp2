@@ -191,7 +191,7 @@ mod windows_tests {
     fn windows_endpoint_is_a_short_af_unix_path() {
         // `sockaddr_un` on Windows is limited to 108 bytes; the per-user temp directory plus the
         // hash must stay comfortably below it even for a long isolated profile.
-        let long = Path::new(r"C:\Users\User\AppData\Local\Temp\nexus-visual-with-a-long-home");
+        let long = Path::new(r"C:\Users\example\AppData\Local\Temp\nexus-visual-with-a-long-home");
         let paths = DaemonPaths::under(long);
         assert!(
             paths.endpoint.len() < 100,

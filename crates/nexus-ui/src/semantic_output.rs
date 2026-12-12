@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn segmenter_validates_addresses_and_boundaries() {
-        let segments = ipv4_segments("from 95.182.114.99:22 to 10.0.0.1");
+        let segments = ipv4_segments("from 203.0.113.10:22 to 10.0.0.1");
         assert_eq!(segments.iter().filter(|(_, ip)| *ip).count(), 2);
         assert!(!ipv4_segments("version 1.2.3.4.5")[0].1);
         assert_eq!(ipv4_ranges("α 10.0.0.1")[0], 3..11);

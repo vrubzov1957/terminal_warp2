@@ -68,7 +68,7 @@ starts).
    (verified with `pbpaste`).
 8. **Remote session reuse** — **done**. Opening a host that already has a live remote tab switches
    to that session instead of spawning a new PTY. The live test
-   `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@95.182.114.99`
+   `remote_pane_survives_detach_and_reattaches` passes against `ssh://root@203.0.113.10`
    (`reused == true`).
 9. **Command palette** — **done**. The palette is a local GPUI implementation: 460 pt panel, 40 pt
    rows (fixed height in both the full and the filtered list), full-width accent selection, keycaps,

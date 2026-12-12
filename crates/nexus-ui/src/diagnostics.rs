@@ -449,7 +449,7 @@ Physical footprint (peak):  3.1G
     fn thread_rows_are_counted_from_real_ps_output() {
         let sample = "\
 USER   PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
-user 56792 s000    0.0 S    31T   0:00.00   0:00.00 /Users/user/.cache/gitstatus/gitstatusd-darwin-arm64 -G v1.5.4
+user 56792 s000    0.0 S    31T   0:00.00   0:00.00 /Users/example/.cache/gitstatus/gitstatusd-darwin-arm64 -G v1.5.4
      56792         0.0 S    31T   0:00.00   0:00.00 
      56792         0.0 S    31T   0:00.00   0:00.00 
      56792         0.0 S    31T   0:00.00   0:00.00 

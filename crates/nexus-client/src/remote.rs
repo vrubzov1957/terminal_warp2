@@ -1437,7 +1437,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(looks_like_endpoint(
-                r"C:\Users\User\AppData\Local\Temp\nexus\d.sock"
+                r"C:\Users\example\AppData\Local\Temp\nexus\d.sock"
             ));
             assert!(looks_like_endpoint(r"\\server\share\nexus\d.sock"));
         }

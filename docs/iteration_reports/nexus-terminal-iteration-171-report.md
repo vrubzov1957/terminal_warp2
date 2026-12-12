@@ -142,7 +142,7 @@ none
 
 ## Notes for the next iteration
 
-- The managed SSH test host (`root@95.182.114.99`) still produces no login banner, so the startup
+- The managed SSH test host (`root@203.0.113.10`) still produces no login banner, so the startup
   title is pinned by the row geometry (`virtual_startup_header_height` = 3 rows, one-row card and
   `iteration_170_startup_card_items_are_whole_rows_at_every_pitch`), not by a live SSH capture.
 - A live window resize can show a partial row for the single frame before the measured container

@@ -22,7 +22,7 @@ The supplied trace shows that semantic classification itself is no longer the so
 
 The pane/timeline renderer metrics are comparatively small in the same trace: render average is about 0.142 ms, render maximum about 0.244 ms, and terminal direct-paint average about 0.120 ms. Therefore this iteration does not rewrite the terminal renderer. It removes the high-confidence semantic/input-path overhead instead.
 
-The trace also contains the expected Cyrillic path fragment `Валом` 99 times and contains no `Ѓ�алом` or replacement-character form. Current evidence therefore does not reproduce the historical corruption.
+The trace also contains the expected Cyrillic path fragment `Документы` 99 times and contains no `Ѓ�алом` or replacement-character form. Current evidence therefore does not reproduce the historical corruption.
 
 ## Semantic hot-path changes
 
@@ -111,14 +111,14 @@ BlockRecord command String
 
 No lossy conversion is present on command text in this chain. Existing `to_string_lossy()` calls in history-related code apply to OS path metadata, not the command payload.
 
-New Rust regressions cover a command containing Cyrillic (`Валом`) plus emoji at four boundaries:
+New Rust regressions cover a command containing Cyrillic (`Документы`) plus emoji at four boundaries:
 
 - `PreparedCommand` preserves text and bytes;
 - PTY submission transport preserves exact UTF-8 bytes, including the bracketed-paste path;
 - terminal semantic block projection preserves the exact command String;
 - SQLite insert/read round-trip returns the exact same String and bytes.
 
-The supplied trace itself also sees `Валом` correctly throughout the composer/path classifier. Consequently the historical `Ѓ�алом` incident is not attributed to a guessed cause; the evidence only supports that the current iteration-96 runtime path is healthy and iteration 97 adds regression coverage against recurrence.
+The supplied trace itself also sees `Документы` correctly throughout the composer/path classifier. Consequently the historical `Ѓ�алом` incident is not attributed to a guessed cause; the evidence only supports that the current iteration-96 runtime path is healthy and iteration 97 adds regression coverage against recurrence.
 
 ## Target-Mac acceptance
 
@@ -149,7 +149,7 @@ Manual multiline matrix:
 5. With a soft-wrapped command, Up/Down must move the editor cursor, not suddenly replace the draft with history.
 6. Shrink and enlarge the window; the cap must follow the new height without destroying the draft/selection/IME state.
 7. Change terminal font size/line-height without resizing the window; the number of visible rows must be recalculated.
-8. Paste/enter a long Cyrillic command containing `Валом`, emoji, quotes and paths; submit it and compare Nexus history plus `~/.zsh_history` byte-for-byte/visually with what was entered.
+8. Paste/enter a long Cyrillic command containing `Документы`, emoji, quotes and paths; submit it and compare Nexus history plus `~/.zsh_history` byte-for-byte/visually with what was entered.
 9. Repeat ordinary semantic example with an existing path and continue typing many arguments after it; DEBUG should show `path-cache` reuse rather than a filesystem `path-result` for every unrelated character.
 10. Judge responsiveness without `NEXUS_SEMANTIC_PAINT_TRACE=1`. Enable paint TRACE only when diagnosing renderer range application.
 

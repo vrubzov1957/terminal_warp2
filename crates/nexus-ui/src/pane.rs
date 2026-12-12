@@ -32537,7 +32537,7 @@ mod tests {
 
     #[test]
     fn directory_browser_prefers_readable_relative_quoted_cd_commands() {
-        let current = PathBuf::from("/Users/user/project");
+        let current = PathBuf::from("/Users/example/project");
         assert_eq!(
             directory_change_command(
                 nexus_domain::ShellFamily::Zsh,
@@ -32550,7 +32550,7 @@ mod tests {
             directory_change_command(
                 nexus_domain::ShellFamily::Bash,
                 &current,
-                PathBuf::from("/Users/user").as_path()
+                PathBuf::from("/Users/example").as_path()
             ),
             "cd '..'"
         );
@@ -33378,14 +33378,14 @@ mod tests {
 
     #[test]
     fn semantic_input_ranges_merge_commands_subcommands_plain_text_and_existing_paths() {
-        let text = "uv run summaries /Users/user/Desktop/Валом/subtitles/ missing/path";
+        let text = "uv run summaries /Users/example/Desktop/subtitles/ missing/path";
         let uv = ByteRange::new(0, 2);
         let run_start = text.find("run").expect("run");
         let run = ByteRange::new(run_start, run_start + 3);
         let summaries_start = text.find("summaries").expect("summaries");
         let summaries = ByteRange::new(summaries_start, summaries_start + "summaries".len());
         let existing_start = text.find("/Users").expect("existing path");
-        let existing_end = existing_start + "/Users/user/Desktop/Валом/subtitles/".len();
+        let existing_end = existing_start + "/Users/example/Desktop/subtitles/".len();
         let missing_start = text.find("missing/path").expect("missing path");
         let missing_end = missing_start + "missing/path".len();
         let snapshot = SemanticDecorationSnapshot {
@@ -33418,7 +33418,7 @@ mod tests {
             PathDecoration {
                 range: ByteRange::new(existing_start, existing_end),
                 state: PathValidationState::ExistingDirectory,
-                resolved: Some(PathBuf::from("/Users/user/Desktop/Валом/subtitles")),
+                resolved: Some(PathBuf::from("/Users/example/Desktop/subtitles")),
             },
             PathDecoration {
                 range: ByteRange::new(missing_start, missing_end),
@@ -33675,7 +33675,7 @@ mod tests {
     fn middle_ellipsis_is_unicode_safe_and_bounded() {
         assert_eq!(ellipsize_middle_text("/tmp/Проект", 32), "/tmp/Проект");
         let shortened = ellipsize_middle_text(
-            "/Users/user/Очень-длинная-папка/вложенная-папка/project",
+            "/Users/example/Очень-длинная-папка/вложенная-папка/project",
             24,
         );
         assert!(shortened.contains('…'));
@@ -33686,14 +33686,14 @@ mod tests {
 
     #[test]
     fn ipv4_highlighting_accepts_only_valid_octets() {
-        let segments = ipv4_segments("from 95.182.114.99:22 to 10.0.0.1");
+        let segments = ipv4_segments("from 203.0.113.10:22 to 10.0.0.1");
         assert_eq!(
             segments
                 .iter()
                 .filter(|(_, is_address)| *is_address)
                 .map(|(text, _)| text.as_str())
                 .collect::<Vec<_>>(),
-            vec!["95.182.114.99", "10.0.0.1"]
+            vec!["203.0.113.10", "10.0.0.1"]
         );
     }
 
@@ -33844,7 +33844,7 @@ mod tests {
                 "uv sync".to_owned(),
             ],
             index: 0,
-            draft: "uv Валом".to_owned(),
+            draft: "uv Документы".to_owned(),
             draft_cursor_byte: "uv В".len(),
         };
 
@@ -33859,7 +33859,7 @@ mod tests {
         assert_eq!(
             navigation.step(false),
             PromptHistoryStep::RestoreDraft {
-                value: "uv Валом".to_owned(),
+                value: "uv Документы".to_owned(),
                 cursor_byte: "uv В".len(),
             }
         );
@@ -33868,7 +33868,7 @@ mod tests {
 
     #[test]
     fn history_navigation_escape_restores_original_utf8_cursor() {
-        let draft = "echo 🦀 Валом".to_owned();
+        let draft = "echo 🦀 Документы".to_owned();
         let cursor_byte = "echo 🦀 В".len();
         let mut navigation = PromptHistoryNavigation::Browsing {
             values: vec!["echo previous".to_owned()],

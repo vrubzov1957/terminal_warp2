@@ -68,7 +68,7 @@ covered by tests.
     `proxy>target`, so a proxied client is not reused for a direct connection and
     `invalidate_remote` drops proxied entries. The opt-in test
     `remote_pane_reaches_a_host_through_the_ssh_jump` connects to `ssh://root@127.0.0.2` through
-    `ssh://root@95.182.114.99`; `127.0.0.2` is only reachable from the jump host's loopback, and the
+    `ssh://root@203.0.113.10`; `127.0.0.2` is only reachable from the jump host's loopback, and the
     pane printed its marker. Decision: ADR-0077.
 12. **Advisory OpenSSH check — done.** Opening the Hosts screen runs one
     `SshService::capabilities` probe off the UI thread. A missing client is an error toast; a
@@ -183,7 +183,7 @@ covered by tests.
 |---|---|---|
 | `cargo test -p nexus-ui --lib --features lua-config` | passed | 309 tests, 0 failures; includes the tint matrix, tab-width tests, the line-mode viewport quantization test and the one-axis drag geometry tests |
 | `cargo test -p nexus-client --lib` | passed | 20 tests, 0 failures; proxy destination parsing included |
-| `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@95.182.114.99 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
+| `NEXUS_REMOTE_PROXY_TEST_ENDPOINT=ssh://root@203.0.113.10 NEXUS_REMOTE_PROXY_TEST_TARGET=ssh://root@127.0.0.2 cargo test -p nexus-client --test remote_ssh remote_pane_reaches_a_host_through_the_ssh_jump` | passed | `127.0.0.2` is only reachable from the jump host's loopback; the pane opened through `ssh -J` and printed its marker |
 | `python3 scripts/static-validate.py` | passed | 197418 files; workspace manifest `c1878e754050` |
 | `cargo clippy -p nexus-ui --lib --features lua-config -- -D warnings` | passed | `tmp/clippy-166-settle.log` |
 | `scripts/check.sh` | passed | `tmp/check-166-settle.log` |
@@ -191,7 +191,7 @@ covered by tests.
 | Windows debug visual build (`visual-test-capture,vt-ghostty`) | passed | `tmp/win-build-visual4.log`; checkout `9356e97` |
 | Windows vertical visual `tmp/visual-166-win2-vert` | passed | Black rail, capsule rows, selected outline and close cross; mid-drag capture shows the full-width lifted row and the 2 px accent insertion line |
 | Windows horizontal visual `tmp/visual-166-win2-horiz` | passed | Full-size lifted pill, X-only motion, real icon/title/close and the accent insertion line over the pill |
-| `just package-windows` on `192.168.3.60` | passed | `tmp/package-166-settle-windows.log`; checkout `9356e97`; `verify-package` 16 checks, `Nexus-Terminal-windows-portable.zip` |
+| `just package-windows` on `windows-bench` | passed | `tmp/package-166-settle-windows.log`; checkout `9356e97`; `verify-package` 16 checks, `Nexus-Terminal-windows-portable.zip` |
 | visual `tmp/visual-166-many15` | passed | 12 tabs at the 64 pt minimum, active tab fully visible, `+` next to the right icons |
 | visual `tmp/visual-166-wheel3` | passed | Horizontal wheel scrolls to the start and back to the active tab |
 | visual `tmp/visual-166-middle` | passed | A tab inserted after an early tab is scrolled fully into view |

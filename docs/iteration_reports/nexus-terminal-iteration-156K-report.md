@@ -182,10 +182,10 @@ python3 scripts/visual_test.py --out tmp/mac-package-156k \
 # Windows app and package (run through Git Bash, not WSL)
 scripts/windows-check.sh --mode app --ref feature/156k-remote-parity --force
 scripts/windows-check.sh --mode package --ref feature/156k-remote-parity --force
-"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && scripts/build-linux-helper.sh"
+"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/dev/terminal_warp2 && scripts/build-linux-helper.sh"
 
 # Windows suites
-"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/Xeon/dev/terminal_warp2 && \
+"C:\Program Files\Git\bin\bash.exe" -lc "cd /d/dev/terminal_warp2 && \
   scripts/cargo-nexus.sh test -p nexus-domain -p nexus-ergonomics && \
   scripts/cargo-nexus.sh test -p nexus-ipc -p nexus-client && \
   scripts/cargo-nexus.sh test -p nexus-daemon --test daemon_client && \
@@ -235,8 +235,8 @@ None.
   does not carry the Unix execute bit into the zip. `nexus server install` uploads it through
   `cat` plus `chmod 755`, so installation is unaffected; a future zip writer can set the mode
   explicitly for users who copy the file by hand.
-- **Stale host entry.** A `nexus157` entry still points at the temporary Linux server. It was left
-  untouched because it predates this iteration; remove it with `nexus hosts remove nexus157` if it
+- **Stale host entry.** A `nexus-remote` entry still points at the temporary Linux server. It was left
+  untouched because it predates this iteration; remove it with `nexus hosts remove nexus-remote` if it
   is no longer wanted.
 - **Optional payload builds.** `NEXUS_BUNDLE_EXTRA_FEATURES=skills,mascot,cactus` is the supported
   way to build a package with those surfaces; it was not packaged in this iteration because the

@@ -26,13 +26,24 @@ python3 scripts/static-validate.py
 `scripts/windows-check.sh` drives a Windows machine over SSH. The bench is a test target, not a
 second source of truth: `main` is edited on macOS and the bench is moved to the requested commit.
 
+The machine-specific values are local, not committed. Copy the example once and fill in your
+bench host, user and checkout path; the file is ignored by git:
+
+```bash
+cp scripts/dev-env.example.sh scripts/dev-env.local.sh
+$EDITOR scripts/dev-env.local.sh
+```
+
+Every value can also be exported for a single run (`NEXUS_WIN_HOST`, `NEXUS_WIN_USER`,
+`NEXUS_WIN_REPO`, `NEXUS_WIN_BASH`). The host and user are required; there is no shared default
+machine in the repository.
+
 ```bash
 scripts/windows-check.sh --mode corpus        # conformance corpus + unit tests (warm: seconds)
 scripts/windows-check.sh --mode app           # build nexus-app with vt-ghostty
+scripts/windows-check.sh --mode package       # portable zip + verify-package
 scripts/windows-check.sh --mode all --ref win/topic
 ```
-
-Defaults come from `NEXUS_WIN_HOST`, `NEXUS_WIN_USER`, `NEXUS_WIN_REPO`, `NEXUS_WIN_BASH`.
 Windows links the published `ghostty-vt.dll` through its import library; the static archive in the
 same release is windows-gnu and MSVC rejects it (LNK1143).
 

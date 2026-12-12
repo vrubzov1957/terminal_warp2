@@ -1379,7 +1379,7 @@ mod tests {
             "/Applications/Nexus Terminal.app/Contents/MacOS/nexus-terminal"
         ))));
         assert!(!keeps_running_for_executable(Some(std::path::Path::new(
-            "/Users/user/Dev/terminal_warp2/target/debug/nexus-terminal"
+            "/Users/example/Dev/terminal_warp2/target/debug/nexus-terminal"
         ))));
         assert!(!keeps_running_for_executable(None));
     }

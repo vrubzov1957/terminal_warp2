@@ -126,7 +126,7 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 | `python3 scripts/static-validate.py` | passed | 208996 files; workspace manifest `c1878e754050` |
 | `scripts/check.sh` | passed | `tmp/check-167.log` |
 | `./scripts/package-macos.sh` | passed | `tmp/package-167-macos.log` |
-| `just package-windows` on `192.168.3.60` | passed | `tmp/package-167-windows.log` |
+| `just package-windows` on `windows-bench` | passed | `tmp/package-167-windows.log` |
 | macOS visual `tmp/visual-167-mac-cd5` | passed | `cd ` + Tab opens the list with the caret in the filter; typing `D` filters live; no auto-descend |
 | Windows visual `tmp/visual-167-win-cd4` | passed | First-level `AppData\` list, draft stays `cd `, relative names without quotes |
 | Windows visual `tmp/visual-167-win-cdlist` | passed | `cd ` + `D` in an empty profile keeps the compact list and shows `No matches`; no file browser |
@@ -153,7 +153,7 @@ cargo test -p nexus-ergonomics
 python3 scripts/static-validate.py
 ./scripts/check.sh
 ./scripts/package-macos.sh
-# Windows builder (192.168.3.60), Git Bash
+# Windows builder (windows-bench), Git Bash
 ./scripts/package-windows.sh
 # visual harness, macOS and Windows
 python3 scripts/visual_test.py --binary target/debug/nexus-terminal --out tmp/visual-167-mac-cd5 \

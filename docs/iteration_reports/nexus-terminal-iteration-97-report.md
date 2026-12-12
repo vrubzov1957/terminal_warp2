@@ -16,7 +16,7 @@
 ### 1. Убраны явные semantic/input hot-path неоптимальности
 
 - По `it96run.md` подтверждено, что timeline renderer сам по себе не является узким местом: `render_average` около `0.142 ms`, `render_max` около `0.244 ms`, `direct_paint_average` около `0.120 ms`.
-- При этом 11 editor snapshots дали 22 semantic range publications, а один и тот же существующий путь `$HOME/Desktop/Валом/subtitles/` валидировался 11 раз при изменениях текста после него.
+- При этом 11 editor snapshots дали 22 semantic range publications, а один и тот же существующий путь `$HOME/Desktop/subtitles/` валидировался 11 раз при изменениях текста после него.
 - Добавлен короткий exact-token `PathValidationCache`: если complete semantic `PathToken` set не изменился и недавний deterministic result ещё свеж, filesystem worker повторно не вызывается. Изменение token/range/path context по-прежнему приводит к normal async validation; stale generation protection сохранена.
 - Per-frame renderer logging окончательно отделён от обычного semantic DEBUG: `gpui input semantic paint pass/range` теперь принадлежат отдельному `nexus::composer_semantic_paint` TRACE target. `NEXUS_SEMANTIC_TRACE=1` остаётся change-driven; глубокий renderer trace требует `NEXUS_SEMANTIC_PAINT_TRACE=1`.
 - Исправлена причина, по которой target build iteration 96 всё ещё мог писать старый DEBUG paint spam: stamp prepared `gpui-component` dependency ранее зависел только от upstream source fingerprint. Теперь он включает и fingerprint Nexus patch implementation, поэтому изменение patcher гарантированно пересоздаёт prepared dependency.
@@ -33,7 +33,7 @@
 
 ### 3. Проверена и укреплена UTF-8 цепочка composer → PTY → history
 
-- В предоставленном `it96run.md` строка `Валом` встречается 99 раз; `Ѓ�алом` и replacement-character форма не встречаются. Current trace видит корректный UTF-8 в composer snapshot и path classifier.
+- В предоставленном `it96run.md` строка `Документы` встречается 99 раз; `Ѓ�алом` и replacement-character форма не встречаются. Current trace видит корректный UTF-8 в composer snapshot и path classifier.
 - Production path аудирован целиком:
   - `InputState.value()` → Rust `String`;
   - `PreparedCommand` сохраняет строку;
@@ -41,12 +41,12 @@
   - PTY получает `command.as_bytes()` через `writer.write_all(...)`;
   - Nexus history получает `block.command.clone()` и передаёт command в rusqlite как text value.
 - `to_string_lossy()` в history-related коде относится к path metadata, не к command payload.
-- Добавлены byte-exact Rust regression tests с кириллицей `Валом` и emoji на четырёх границах:
+- Добавлены byte-exact Rust regression tests с кириллицей `Документы` и emoji на четырёх границах:
   - command preparation;
   - PTY submission, включая bracketed-paste transport;
   - semantic block projection;
   - SQLite insert/read round-trip.
-- Историческая причина прежнего `Валом → Ѓ�алом` **не объявляется найденной**, потому что supplied iteration-96 evidence её не воспроизводит. Итерация защищает текущую корректную цепочку regression-тестами вместо speculative encoding conversion/normalization.
+- Историческая причина прежнего `Документы → Ѓ�алом` **не объявляется найденной**, потому что supplied iteration-96 evidence её не воспроизводит. Итерация защищает текущую корректную цепочку regression-тестами вместо speculative encoding conversion/normalization.
 
 ### 4. Сохранена архитектура iteration 96
 
@@ -153,7 +153,7 @@ Manual acceptance iteration 97:
 7. Изменить terminal font size/line-height без resize: visible max rows пересчитываются.
 8. На уже существующем пути продолжать печатать длинный argument: semantic DEBUG должен показывать `path-cache`, а не новый filesystem path-result на каждый символ.
 9. Повторить semantic colour matrix iteration 96: цвета не должны регрессировать.
-10. Ввести/вставить и выполнить строку с `Валом`, русским текстом, emoji и quoted paths; сравнить input, executed command, Nexus history DB и `~/.zsh_history` без повреждения символов.
+10. Ввести/вставить и выполнить строку с `Документы`, русским текстом, emoji и quoted paths; сравнить input, executed command, Nexus history DB и `~/.zsh_history` без повреждения символов.
 11. Responsiveness оценивать без paint TRACE; при возможности измерить roadmap gate input-to-paint P95 ≤ `16.7 ms`.
 
 ## Известные ограничения
@@ -161,7 +161,7 @@ Manual acceptance iteration 97:
 - Rust source не был нативно отформатирован/скомпилирован/проверен Clippy/tests на packaging host из-за отсутствия toolchain. Dependency-free source contracts не заменяют compiler proof.
 - Живое поведение native AutoGrow, internal scrolling и cursor reveal зависит от pinned macOS GPUI/gpui-component runtime и требует target-Mac acceptance.
 - Улучшение perceived input latency логически сокращает лишнюю filesystem/logging работу, но реальные P95 latency цифры этой итерацией на packaging host не измерены.
-- Историческое `Валом → Ѓ�алом` повреждение не воспроизводится в supplied `it96run.md`; exact original cause остаётся неизвестной.
+- Историческое `Документы → Ѓ�алом` повреждение не воспроизводится в supplied `it96run.md`; exact original cause остаётся неизвестной.
 - Repo-local exact `gpui-component 0.5.1` patch остаётся обязательным через `scripts/cargo-nexus.sh`; обычный dependency resolution без wrapper не должен использоваться как production build path.
 - External Cactus/Needle runtime/license/network limitations предыдущих итераций не изменялись.
 

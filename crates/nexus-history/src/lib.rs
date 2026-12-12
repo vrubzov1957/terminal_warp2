@@ -2695,7 +2695,7 @@ mod tests {
         prepare_database(&path).expect("prepare");
         let mut connection = open_writer(&path).expect("writer");
         let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
-        let command = "uv run summaries /Users/user/Desktop/Валом/subtitles/ --label=тест-😀";
+        let command = "uv run summaries /Users/example/Desktop/subtitles/ --label=тест-😀";
         record_entry(
             Some(&mut connection),
             &HistoryConfig::default(),

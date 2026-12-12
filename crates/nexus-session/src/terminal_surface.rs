@@ -2999,7 +2999,7 @@ mod tests {
         let _ = surface.begin_block(block);
         surface.advance(b"\x1b[1A\xe2\x9d\xaf pwd\r\n");
         let _ = surface.confirm_active_block_output_boundary_at_cursor();
-        surface.advance(b"/Users/user\r\n");
+        surface.advance(b"/Users/example\r\n");
         let frame = surface.frame_for_completed_block(100, Some(1), true);
         let plain = frame
             .lines
@@ -3008,7 +3008,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             plain.first().map(String::as_str),
-            Some("/Users/user"),
+            Some("/Users/example"),
             "{plain:?}"
         );
         assert!(

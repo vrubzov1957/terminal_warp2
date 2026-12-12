@@ -95,7 +95,7 @@ check(
     'observed Cyrillic corruption has byte-exact zsh regression coverage',
     'decodes_zsh_metafied_cyrillic_before_utf8' in history
     and '0xD0, ZSH_META_BYTE, 0xB2' in history
-    and 'Валом/subtitles/' in history
+    and 'Видео/subtitles/' in history
     and "contains('�')" in history,
 )
 check(
