@@ -643,7 +643,17 @@ impl CompletionBroker {
                 if command.is_empty() {
                     return None;
                 }
-                let executable_known = sorted_catalog_contains(executables, command);
+                // A verified environment catalog (a managed workspace) is the only PATH truth
+                // for this pane. On a plain remote pane `environment_digest` is `None`, and the
+                // local process PATH belongs to the *client* machine: letting it answer made a
+                // Debian host show `hto` green because macOS had `htop` on PATH, while the
+                // exact `htop` landed on the neutral static-spec branch.
+                let local_catalog_authoritative = !snapshot.remote_context
+                    || environment_digest.is_some_and(|_| {
+                        matches!(environment_catalog, Some(Some(_)))
+                    });
+                let executable_known =
+                    local_catalog_authoritative && sorted_catalog_contains(executables, command);
                 let prefix_known = aliases
                     .iter()
                     .any(|candidate| candidate.starts_with(command))
@@ -653,11 +663,12 @@ impl CompletionBroker {
                     || builtins
                         .iter()
                         .any(|candidate| candidate.starts_with(command))
-                    || sorted_catalog_has_prefix(executables, command)
-                    || self
-                        .specs
-                        .iter()
-                        .any(|spec| spec.command.starts_with(command));
+                    || (local_catalog_authoritative
+                        && (sorted_catalog_has_prefix(executables, command)
+                            || self
+                                .specs
+                                .iter()
+                                .any(|spec| spec.command.starts_with(command))));
                 let (state, detail) = if command.contains('/') || command.starts_with('~') {
                     (
                         CommandValidityState::Unknown,
@@ -3235,6 +3246,36 @@ mod tests {
         assert_eq!(decorations[0].state, CommandValidityState::Unknown);
         let semantic = broker.semantic_decorations_for_environment(&editor, Some("remote-missing"));
         assert!(semantic.spans.is_empty());
+    }
+
+    #[test]
+    fn remote_prefix_never_uses_the_local_executable_path() {
+        let broker = semantic_test_broker(&["htop"]);
+        *broker.path_cache.write() = vec!["htop".to_owned()];
+
+        // Without a verified remote catalog the local client PATH must not colour the remote
+        // command. `hto` used to be green from the Mac's brew `htop`, while `htop` itself was
+        // neutral; both are neutral now.
+        let mut remote_prefix = semantic_test_snapshot("hto");
+        remote_prefix.remote_context = true;
+        let prefix = broker.command_decorations_for_environment(&remote_prefix, None);
+        assert_eq!(prefix[0].state, CommandValidityState::Unknown);
+        let mut remote_exact = semantic_test_snapshot("htop");
+        remote_exact.remote_context = true;
+        let exact = broker.command_decorations_for_environment(&remote_exact, None);
+        assert_eq!(exact[0].state, CommandValidityState::Unknown);
+
+        // A local pane still gets the real PATH answer.
+        let local = broker.command_decorations_for_environment(
+            &semantic_test_snapshot("hto"),
+            Some("semantic-test"),
+        );
+        assert_eq!(local[0].state, CommandValidityState::KnownPrefix);
+
+        // A verified environment catalog (managed workspace) is authoritative even remotely.
+        let verified =
+            broker.command_decorations_for_environment(&remote_prefix, Some("semantic-test"));
+        assert_eq!(verified[0].state, CommandValidityState::KnownPrefix);
     }
 
     #[test]

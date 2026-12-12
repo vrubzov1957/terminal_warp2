@@ -182,6 +182,14 @@ mod tests {
 
     /// Tests share one process-wide language; serialize the ones that change it.
     fn with_language<T>(language: Language, run: impl FnOnce() -> T) -> T {
+        // The comment above says "serialize", but there was no lock: two tests could observe each
+        // other's language between `set_language` and the assertion. A poisoned lock still hands
+        // the guard over, because the failure we care about is the language race, not a panic in
+        // another test body.
+        static LANGUAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LANGUAGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = super::language();
         set_language(language);
         let result = run();

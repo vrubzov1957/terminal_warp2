@@ -1,3 +1,48 @@
+# Iteration 169 — word-aware completion, an honest composer grip, remote command truth and a TUI that fills its pane
+
+- **Tab completion knows the word under the caret.** The selector used to open with an empty filter
+  even when the user had already typed `folde`. It now prefills the filter with the token after the
+  previous whitespace, so `cd folde` + Tab lists `folder1/`, `folder2/` immediately, and accepting a
+  row replaces that whole word. Tab after a space still starts with an empty filter and the full
+  command/file rules. A single match auto-accepts only while the prefilled filter is untouched; any
+  edit keeps the list open.
+- **The composer grip no longer doubles the panel.** The manual minimum was 72 px while the empty
+  composer is 36 px, so a 1 px drag clamped to exactly twice the natural height and the panel could
+  never shrink below it. The floor is now the natural one-row height, a drag at or below it returns
+  to Auto, and a double-click clears the manual height.
+- **A manual composer height stays in the pane that owns it.** The height lived in the shared
+  `AppConfig`, and `apply_config` assigned that config to every pane, so one drag leaked across
+  tabs. It is now `PaneView::composer_manual_height`; the config value is only the startup default
+  and the persisted value. A settings save no longer changes live composer geometry.
+- **Remote command highlighting stops borrowing the local PATH.** An SSH pane with no verified
+  environment catalog used the local executable list, so `hto` was green because the developer's
+  machine has it, while `htop` was neutral. Remote prefix claims now come only from a verified
+  remote shell catalog (aliases, functions, builtins); with no catalog they are neutral, never red,
+  and never the local machine's answer.
+- **SSH panes show which OS they are on.** A small muted platform icon sits left of `Blocks` in the
+  pane header, using the runtime platform the connection reported and falling back to the host's
+  configured or inferred platform. Local panes render nothing. The tooltip names the host OS
+  (`Ubuntu host`); the coloured platform tile stays in the Hosts manager.
+- **A full-screen TUI paints edge to edge, like Rex.** Alternate-screen edge cells now extend their
+  background into the capture surface: the top and bottom insets, the left and right insets and the
+  sub-row remainder take the neighbouring cell's colour, while glyphs stay on the grid. The
+  extension is clipped to the pane surface and gated on the alternate screen, so the primary screen
+  keeps the neutral inset and coloured shell output never bleeds into the chrome.
+- **The trackpad gets one wheel row per row, not one per gesture.** A Mac trackpad reports 1–4 px
+  deltas at ~120 Hz; rounding each event threw a slow swipe away and let it fall through to the
+  history list, while a momentum frame collapsed many rows into one SGR notch. A per-pane
+  accumulator keeps the remainder, sends one SGR wheel report per whole row, and resets on a 400 ms
+  pause or a direction change. The gesture is consumed whenever the TUI claims the wheel, even
+  before a whole row accumulates.
+- **Automation commands no longer reopen the shell gate.** `run_programmatic_command` submitted
+  through the session but did not mark the submission, so a long-running program regressed the
+  composer to `Starting shell…` and rejected later commands. It now records the submission exactly
+  like the composer.
+- **The i18n test helper actually serializes.** `with_language` claimed to serialize the tests that
+  change the process-wide language but took no lock; under the workspace parallel test load
+  `russian_catalog_translates_known_messages` could observe `English` and fail. A `static Mutex`
+  makes the gate deterministic.
+
 # Iteration 168 — honest scroll geometry and a working durable archive
 
 - **The scrollbar no longer lies about a long block.** The ghostty surface counted page evictions

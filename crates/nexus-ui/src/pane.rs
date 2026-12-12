@@ -1,6 +1,6 @@
 use crate::terminal_keys::keystroke_to_bytes;
 use crate::terminal_mouse::{
-    encode_modifiers, mouse_button_report, pixel_to_cell, pixels_to_scroll_lines, scroll_report,
+    WheelStepAccumulator, encode_modifiers, mouse_button_report, pixel_to_cell, scroll_report,
 };
 use crate::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation,
@@ -271,11 +271,14 @@ struct OverlayModel {
     tab_completion: Option<TabCompletionIntent>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TabCompletionIntent {
     /// Consecutive automatic descents after single-directory accepts. Bounds symlink
     /// cycles (a directory that links to itself would otherwise descend forever).
     descend_depth: u8,
+    /// The word written into the filter when the menu opened. An untouched filter keeps the
+    /// oh-my-zsh single-match auto-accept; any edit means the user is narrowing the list.
+    filter: Option<String>,
 }
 
 /// Upper bound for automatic directory descents started by one Tab press chain.
@@ -1066,6 +1069,27 @@ fn capture_surface_insets(ui_zoom: f32) -> (Pixels, Pixels) {
         px(CAPTURE_SURFACE_INSET_X_AT_100_PCT_PX * ui_zoom),
         px(CAPTURE_SURFACE_INSET_Y_AT_100_PCT_PX * ui_zoom),
     )
+}
+
+/// The capture surface (pane content area) that a grid inset by `inset_x`/`inset_y` lives in.
+///
+/// Alternate-screen TUIs paint grid backgrounds into this whole surface, the way Ghostty's
+/// `window-padding-color = extend` does; the primary screen keeps the plain inset.
+fn capture_edge_panel_bounds(
+    grid_bounds: gpui::Bounds<Pixels>,
+    inset_x: Pixels,
+    inset_y: Pixels,
+) -> gpui::Bounds<Pixels> {
+    gpui::Bounds {
+        origin: point(
+            grid_bounds.origin.x - inset_x,
+            grid_bounds.origin.y - inset_y,
+        ),
+        size: size(
+            grid_bounds.size.width + inset_x * 2.0,
+            grid_bounds.size.height + inset_y * 2.0,
+        ),
+    }
 }
 
 fn timeline_output_horizontal_padding_px(ui_zoom: f32) -> f32 {
@@ -5023,6 +5047,10 @@ enum RemoteReconnectEvent {
 // Terminal/pane state mirrors many independent UI toggles by design.
 pub struct PaneView {
     config: AppConfig,
+    /// Per-pane manual composer height. `AppConfig::appearance.composer_height` is only the
+    /// startup default: keeping live geometry in the shared config made one drag repaint every
+    /// tab as soon as settings were applied.
+    composer_manual_height: Option<f32>,
     services: Arc<AppServices>,
     /// Backend captured at construction. A remote pane keeps its `ssh -L` client when the
     /// global backend later switches between local daemon and in-process.
@@ -5089,6 +5117,9 @@ pub struct PaneView {
     /// motion per cell, and without it every pixel of travel would push an escape sequence down
     /// the PTY of a TUI that is already busy repainting.
     foreground_pointer_cell: Option<AlacPoint>,
+    /// Accumulates trackpad pixel deltas for the TUI that owns the wheel, so a slow swipe is
+    /// never rounded away event by event.
+    foreground_wheel: WheelStepAccumulator,
     terminal_cell_width_px: f32,
     /// Memoized monospace advance measurement. `single_line_text_width` shapes text through
     /// the platform font system; rich animation wakes the pane many times per second and a
@@ -5924,6 +5955,10 @@ impl PaneView {
             workspace_meta: PaneMeta::default(),
             session_start_cwd,
             config: config.clone(),
+            composer_manual_height: config
+                .appearance
+                .composer_height
+                .filter(|height| height.is_finite()),
             services,
             backend,
             pane_key,
@@ -5945,6 +5980,7 @@ impl PaneView {
             capture_surface_bounds: Rc::new(Cell::new(None)),
             capture_scene: None,
             foreground_pointer_cell: None,
+            foreground_wheel: WheelStepAccumulator::default(),
             terminal_cell_width_px: 0.0,
             terminal_cell_measure_key: None,
             terminal_cell_measured_px: 0.0,
@@ -8312,6 +8348,12 @@ impl PaneView {
         };
         match session.submit(command) {
             Ok(_) => {
+                // Mark the submission exactly like the composer does: a programmatic command is
+                // still a user command, and without this flag the stabilized bootstrap phase
+                // treats the resulting InlinePassthrough/AlternateScreenCapture snapshot as a
+                // startup flap, regressing the composer to "Starting shell…" and rejecting every
+                // later command until the TUI exits.
+                self.user_command_submitted = true;
                 self.pending_scroll_to_tail = true;
                 self.pending_submission_scroll_to_tail = true;
                 self.status_message = None;
@@ -8697,17 +8739,17 @@ impl PaneView {
 
     #[must_use]
     pub fn composer_height(&self) -> Option<f32> {
-        self.config.appearance.composer_height
+        self.composer_manual_height
     }
 
     pub fn reset_composer_height(&mut self, cx: &mut Context<Self>) {
-        self.config.appearance.composer_height = None;
+        self.composer_manual_height = None;
         self.persist_composer_height();
         cx.notify();
     }
 
     fn persist_composer_height(&self) {
-        let height = self.config.appearance.composer_height;
+        let height = self.composer_manual_height;
         let Ok(mut config) = AppConfig::load_or_default() else {
             return;
         };
@@ -12734,12 +12776,13 @@ impl PaneView {
     }
 
     fn open_completion(&mut self, _: &OpenCompletion, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_completion_with_trigger(CompletionTrigger::Explicit, window, cx);
+        self.open_completion_with_trigger(CompletionTrigger::Explicit, None, window, cx);
     }
 
     fn open_completion_with_trigger(
         &mut self,
         trigger: CompletionTrigger,
+        prefill: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -12764,6 +12807,13 @@ impl PaneView {
         if trigger == CompletionTrigger::Tab {
             picker.set_match_mode(PickerMatchMode::Prefix);
         }
+        // Tab opened on a live word shows that word in the selector's own filter, so the list
+        // is already narrowed to what the user typed and accepting a row replaces the word.
+        // The request always uses the full draft; the engine's candidate carries the token
+        // replacement range, so the prefill and the accepted range can never disagree.
+        if let Some(filter) = prefill.as_deref() {
+            picker.set_query(filter);
+        }
         self.overlay = Some(OverlayModel {
             picker,
             request_generation,
@@ -12773,13 +12823,16 @@ impl PaneView {
             workspace_search_root: None,
             directory_navigation_root: None,
             opening_target: false,
-            tab_completion: (trigger == CompletionTrigger::Tab)
-                .then_some(TabCompletionIntent { descend_depth: 0 }),
+            tab_completion: (trigger == CompletionTrigger::Tab).then(|| TabCompletionIntent {
+                descend_depth: 0,
+                filter: prefill.clone(),
+            }),
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
         self.completion_open_at = Some(Instant::now());
+        let initial_filter = prefill.unwrap_or_default();
         self.overlay_query.update(cx, |input, cx| {
-            set_input_value(input, "", window, cx);
+            set_input_value(input, &initial_filter, window, cx);
             input.focus(window, cx);
         });
         tracing::debug!(
@@ -13057,17 +13110,29 @@ impl PaneView {
                         })
                 })
                 .flatten();
+            // An untouched prefill is the same situation as an empty filter: the user asked
+            // for "the thing that starts with what I typed". Once they edit the selector's
+            // filter, the menu must stay open so they can see the narrowed list.
+            let pristine_filter = overlay.picker.query.is_empty()
+                || overlay
+                    .tab_completion
+                    .as_ref()
+                    .and_then(|intent| intent.filter.as_deref())
+                    == Some(overlay.picker.query.as_str());
             let single_match = single_tab_match_is_acceptable(
                 complete,
                 overlay.tab_completion.is_some(),
-                overlay.picker.query.is_empty(),
+                pristine_filter,
                 single_kind,
                 directories_only,
             );
-            (overlay.tab_completion, single_match)
+            (overlay.tab_completion.clone(), single_match)
         };
         if single_match {
-            let intent = tab_intent.unwrap_or(TabCompletionIntent { descend_depth: 0 });
+            let intent = tab_intent.unwrap_or(TabCompletionIntent {
+                descend_depth: 0,
+                filter: None,
+            });
             let accepted_directory = self.accept_single_tab_completion(window, cx);
             if accepted_directory && intent.descend_depth < MAX_TAB_COMPLETION_DESCEND_DEPTH {
                 self.reopen_tab_completion_inside_directory(intent.descend_depth + 1, window, cx);
@@ -13113,9 +13178,12 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        self.open_completion_with_trigger(CompletionTrigger::Tab, None, window, cx);
         if let Some(overlay) = self.overlay.as_mut() {
-            overlay.tab_completion = Some(TabCompletionIntent { descend_depth });
+            overlay.tab_completion = Some(TabCompletionIntent {
+                descend_depth,
+                filter: None,
+            });
         }
     }
 
@@ -13174,7 +13242,21 @@ impl PaneView {
         if !path_target && self.accept_intent_tip(window, cx) {
             return;
         }
-        self.open_completion_with_trigger(CompletionTrigger::Tab, window, cx);
+        let filter = self.composer_completion_filter(cx);
+        self.open_completion_with_trigger(CompletionTrigger::Tab, filter, window, cx);
+    }
+
+    /// The word the caret is inside, from just after the previous whitespace to the caret.
+    ///
+    /// This is exactly the completion engine's replacement range (`nexus_ergonomics::
+    /// token_context`), so the value shown in the selector filter and the text an accepted row
+    /// overwrites are always the same slice. A caret right after a space has an empty word:
+    /// that is a new argument, where Tab keeps the full command/file rules and prefills nothing.
+    fn composer_completion_filter(&self, cx: &Context<Self>) -> Option<String> {
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        let cursor = floor_char_boundary(&text, input_cursor_byte(composer).min(text.len()));
+        completion_filter_word(&text, cursor)
     }
 
     /// True when the token under the caret is a path reference (`./`, `../`, `~/`,
@@ -15263,9 +15345,14 @@ impl PaneView {
         // timeline overlay rule from iteration 154 and is what Rex does in its classic view.
         let clip_to_whole_rows =
             self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line;
+        // Ghostty's `window-padding-color = extend`, alternate screen only: edge-cell backgrounds
+        // fill the capture surface's padding and sub-row remainder. The primary screen keeps the
+        // neutral inset so coloured shell output never bleeds into the chrome.
+        let extend_edges = self.effective_terminal_modes().alternate_screen;
         let paint_layer = scene.map(|scene| {
             let state = self.capture_render_state(cx);
             let telemetry = Arc::clone(&self.render_phase_telemetry);
+            let columns = scene.columns;
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _cx| {
@@ -15280,6 +15367,10 @@ impl PaneView {
                         line_height,
                         clip_to_whole_rows,
                     );
+                    let edge_extend = extend_edges.then(|| TerminalSceneEdgeExtend {
+                        panel: capture_edge_panel_bounds(bounds, inset_x, inset_y),
+                        columns,
+                    });
                     let paint_stats = paint_terminal_scene_chunk_at_bounds(
                         &scene.chunk,
                         bounds,
@@ -15290,6 +15381,7 @@ impl PaneView {
                         px(state.font_size),
                         px(0.0),
                         content_bounds,
+                        edge_extend,
                         &state,
                         window,
                     );
@@ -19302,8 +19394,13 @@ impl PaneView {
         true
     }
 
-    /// Forward a wheel gesture to the foreground program. Returns `false` when the program did not
+    /// Forward a wheel gesture to the foreground program. Returns `false` when the program does not
     /// claim the wheel, in which case Nexus keeps it for its own scrollback.
+    ///
+    /// Pixel deltas are accumulated per pane because a trackpad sends 1–4 px at a time: rounding
+    /// each event on its own is a permanent dead zone for slow swipes and a multi-row jump once a
+    /// single event finally crosses the row height. Consuming the gesture even at zero steps keeps
+    /// it away from the history list behind the TUI.
     fn forward_wheel_to_foreground(
         &mut self,
         event: &ScrollWheelEvent,
@@ -19313,16 +19410,21 @@ impl PaneView {
             return false;
         }
         let modes = self.effective_terminal_modes();
-        let cell_height = self.terminal_cell_height();
-        let lines = pixels_to_scroll_lines(event.delta.pixel_delta(cell_height).y, cell_height);
-        if lines == 0 {
+        if !foreground_claims_wheel(&modes) {
             return false;
         }
+        let cell_height = self.terminal_cell_height();
+        let lines = self
+            .foreground_wheel
+            .push(&event.delta, cell_height, Instant::now());
+        if lines == 0 {
+            return true;
+        }
         let Some(cell) = self.capture_mouse_cell(event.position) else {
-            return false;
+            return true;
         };
         let Some(bytes) = foreground_scroll_bytes(lines, cell, event.modifiers, &modes) else {
-            return false;
+            return true;
         };
         self.write_foreground_bytes(bytes, cx);
         true
@@ -19616,10 +19718,13 @@ impl PaneView {
             );
 
         let manual_composer_height = self
-            .config
-            .appearance
-            .composer_height
-            .filter(|height| height.is_finite());
+            .composer_manual_height
+            .filter(|height| height.is_finite())
+            .map(|height| {
+                height.min(composer_height_limit(f32::from(
+                    window.viewport_size().height,
+                )))
+            });
         let composer_height = if warp_running {
             COMPOSER_CHROME_HEIGHT
         } else {
@@ -19694,10 +19799,21 @@ impl PaneView {
                     let pointer = event.event.position;
                     let raw_height =
                         f32::from(bounds.origin.y + bounds.size.height) - f32::from(pointer.y);
-                    let limit = composer_height_limit(f32::from(window.viewport_size().height))
-                        .max(COMPOSER_MIN_MANUAL_HEIGHT);
-                    let height = raw_height.clamp(COMPOSER_MIN_MANUAL_HEIGHT, limit);
-                    this.config.appearance.composer_height = Some(height);
+                    let viewport_height = f32::from(window.viewport_size().height);
+                    let limit =
+                        composer_height_limit(viewport_height).max(composer_min_manual_height());
+                    let natural = composer_visible_metrics(
+                        this.config.effective_terminal_font_size(),
+                        this.config.terminal.line_height,
+                        this.composer_visual_rows(cx),
+                        viewport_height,
+                    )
+                    .total_height;
+                    // Below the natural content height there is nothing to shrink: the element is
+                    // content-sized, so a drag that ends there returns to Auto instead of pinning
+                    // a manual minimum taller than the empty composer (the old 72 px constant was
+                    // exactly twice the one-row 36 px and read as a permanent double height).
+                    this.composer_manual_height = composer_drag_height(raw_height, natural, limit);
                     cx.notify();
                 },
             ))
@@ -19726,7 +19842,7 @@ impl PaneView {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
                             if event.click_count >= 2 {
-                                this.config.appearance.composer_height = None;
+                                this.composer_manual_height = None;
                                 this.persist_composer_height();
                                 cx.notify();
                             }
@@ -23964,6 +24080,61 @@ impl TerminalViewportPaintStats {
     clippy::cast_sign_loss
 )]
 #[allow(clippy::too_many_arguments)]
+/// Alternate-screen edge extension target: the pane surface the grid inset lives in.
+///
+/// Only the *background* of grid-edge cells grows into the padding and the sub-row remainder,
+/// exactly like Ghostty's `window-padding-color = extend`. Glyph origins stay on the grid, so
+/// text never drifts toward the border.
+#[derive(Clone, Copy, Debug)]
+struct TerminalSceneEdgeExtend {
+    panel: gpui::Bounds<Pixels>,
+    columns: u16,
+}
+
+/// Background quad for one merged span, optionally extended into the pane surface.
+///
+/// A span on row 0 reaches the top edge, the last row reaches the bottom (including the sub-row
+/// remainder), column 0 reaches the left edge and the last column the right edge. Corners are
+/// covered naturally because a corner span satisfies both conditions.
+fn terminal_scene_background_quad(
+    span: TerminalBackgroundSpan,
+    row_top: Pixels,
+    left: Pixels,
+    width: Pixels,
+    line_height: Pixels,
+    edge_extend: Option<TerminalSceneEdgeExtend>,
+    rows: u16,
+) -> gpui::Bounds<Pixels> {
+    let mut top = row_top;
+    let mut bottom = row_top + line_height;
+    let mut start = left;
+    let mut end = left + width;
+    if let Some(edge) = edge_extend {
+        if span.row == 0 {
+            top = edge.panel.origin.y;
+        }
+        if span.row.saturating_add(1) >= rows {
+            bottom = edge.panel.bottom();
+        }
+        if span.start_column == 0 {
+            start = edge.panel.origin.x;
+        }
+        if span.end_column >= edge.columns {
+            end = edge.panel.right();
+        }
+    }
+    bounds(
+        point(start, top),
+        size((end - start).max(px(0.0)), (bottom - top).max(px(0.0))),
+    )
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+#[allow(clippy::too_many_arguments)]
 fn paint_terminal_scene_chunk_at_bounds(
     chunk: &TerminalScenePaintChunk,
     item_bounds: gpui::Bounds<Pixels>,
@@ -23974,6 +24145,7 @@ fn paint_terminal_scene_chunk_at_bounds(
     font_size: Pixels,
     horizontal_inset: Pixels,
     content_bounds: gpui::Bounds<Pixels>,
+    edge_extend: Option<TerminalSceneEdgeExtend>,
     state: &TimelineVirtualRenderState,
     window: &mut Window,
 ) -> TerminalViewportPaintStats {
@@ -24031,8 +24203,12 @@ fn paint_terminal_scene_chunk_at_bounds(
     // carry-over prefix keeps pre-resize width). The overlay canvas is a sibling of the list
     // items, so item-level overflow clipping does not apply here: mask every quad and glyph to
     // the scene/content intersection instead of letting the tail paint over padding or the
-    // scrollbar.
-    let clip_bounds = content_bounds.intersect(&scene_bounds);
+    // scrollbar. An alternate-screen capture instead masks to the pane surface so edge
+    // backgrounds can reach its padding.
+    let clip_bounds = match edge_extend {
+        Some(edge) => edge.panel,
+        None => content_bounds.intersect(&scene_bounds),
+    };
     let mut painted_selection_spans = 0usize;
     let mut painted_glyphs = 0usize;
     let mut glyph_batches = TerminalPaintBatchCounter::default();
@@ -24054,7 +24230,15 @@ fn paint_terminal_scene_chunk_at_bounds(
                 let width =
                     chunk.cell_width * f32::from(span.end_column.saturating_sub(span.start_column));
                 window.paint_quad(fill(
-                    bounds(point(left, row_top), size(width, line_height)),
+                    terminal_scene_background_quad(
+                        *span,
+                        row_top,
+                        left,
+                        width,
+                        line_height,
+                        edge_extend,
+                        chunk.source.visual_row_count,
+                    ),
                     color,
                 ));
             }
@@ -24273,6 +24457,7 @@ fn render_terminal_viewport_scene_overlay(
                         font_size,
                         horizontal_inset,
                         scene_clip,
+                        None,
                         &state,
                         window,
                     ));
@@ -26158,13 +26343,13 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
 fn single_tab_match_is_acceptable(
     complete: bool,
     tab_completion: bool,
-    query_empty: bool,
+    pristine_filter: bool,
     single_kind: Option<CompletionKind>,
     directories_only: bool,
 ) -> bool {
     complete
         && tab_completion
-        && query_empty
+        && pristine_filter
         && single_kind.is_some()
         && !(directories_only && single_kind == Some(CompletionKind::Directory))
 }
@@ -28553,6 +28738,21 @@ fn set_input_value_with_cursor<M: InputModeKind>(
     );
 }
 
+fn completion_filter_word(text: &str, cursor: usize) -> Option<String> {
+    let cursor = floor_char_boundary(text, cursor.min(text.len()));
+    let start = text[..cursor]
+        .char_indices()
+        .rev()
+        .find_map(|(index, character)| {
+            character
+                .is_whitespace()
+                .then_some(index + character.len_utf8())
+        })
+        .unwrap_or(0);
+    let word = &text[start..cursor];
+    (!word.is_empty()).then(|| word.to_owned())
+}
+
 fn apply_range(buffer: &str, range: ByteRange, replacement: &str) -> Option<String> {
     if range.start > range.end
         || range.end > buffer.len()
@@ -29044,7 +29244,28 @@ fn transcript_line_selection_range(
 
 /// Smallest manual composer height. Auto-grow may still shrink the editor below this when
 /// the draft is a single row; a deliberate drag keeps at least this much surface.
-const COMPOSER_MIN_MANUAL_HEIGHT: f32 = 72.0;
+/// Smallest manual composer height: the natural one-row content height. The previous value (72)
+/// was exactly twice that, so the first pixel of any drag pinned the empty composer at a doubled
+/// height and the panel could never shrink back.
+const fn composer_min_manual_height() -> f32 {
+    COMPOSER_CHROME_HEIGHT + COMPOSER_MIN_EDITOR_HEIGHT
+}
+
+/// Resolve a drag to a manual composer height, or `None` for Auto.
+///
+/// The element is content-sized (`min_h(manual)` + `h_auto`), so a height at or below the
+/// natural content height is not a smaller panel — it is the automatic panel. Returning `None`
+/// there makes shrink-to-natural a real reset instead of a stuck manual value.
+fn composer_drag_height(raw_height: f32, natural_height: f32, limit: f32) -> Option<f32> {
+    // The drag handle is 5 px tall, so a press a few pixels below the top edge already reports a
+    // slightly larger height. Treat that band as Auto instead of recording a 2–4 px "manual" size
+    // that then looks stuck.
+    const SNAP_PX: f32 = 4.0;
+    let natural = natural_height.max(composer_min_manual_height());
+    let limit = limit.max(natural);
+    let height = raw_height.clamp(natural, limit);
+    (height > natural + SNAP_PX).then_some(height)
+}
 
 #[derive(Clone, Copy)]
 struct ComposerResizePayload;
@@ -29245,6 +29466,13 @@ fn foreground_mouse_button_bytes(
         encode_modifiers(modifiers.shift, modifiers.alt, modifiers.control),
         foreground_mouse_mode(modes),
     )
+}
+
+/// True when a running program owns the wheel: mouse reporting, or the alternate screen where
+/// the wheel degrades to arrow keys. In both cases Nexus must consume the gesture even when the
+/// accumulator yields zero rows, or the event falls through to the history list behind the TUI.
+fn foreground_claims_wheel(modes: &TerminalModes) -> bool {
+    modes.alternate_screen || !matches!(modes.mouse_tracking, MouseTracking::Off)
 }
 
 /// Wheel report for a foreground program. In the alternate screen without mouse reporting the
@@ -31427,6 +31655,73 @@ mod tests {
     }
 
     #[test]
+    fn alternate_screen_edge_backgrounds_extend_to_the_pane_surface() {
+        let grid = super::bounds(point(px(12.0), px(8.0)), size(px(100.0), px(50.0)));
+        let panel = super::capture_edge_panel_bounds(grid, px(12.0), px(8.0));
+        assert_eq!(panel.origin, point(px(0.0), px(0.0)));
+        assert_eq!(panel.size, size(px(124.0), px(66.0)));
+        let edge = super::TerminalSceneEdgeExtend { panel, columns: 10 };
+        let span = |row, start_column, end_column| super::TerminalBackgroundSpan {
+            row,
+            start_column,
+            end_column,
+            color_index: 0,
+        };
+
+        // Top-left corner: the first row's first span reaches both surface edges.
+        let quad = super::terminal_scene_background_quad(
+            span(0, 0, 10),
+            px(8.0),
+            px(12.0),
+            px(100.0),
+            px(10.0),
+            Some(edge),
+            4,
+        );
+        assert_eq!(quad.origin, point(px(0.0), px(0.0)));
+        assert_eq!(quad.size, size(px(124.0), px(18.0)));
+
+        // Bottom edge: the last row fills the sub-row remainder below the grid.
+        let quad = super::terminal_scene_background_quad(
+            span(3, 0, 10),
+            px(38.0),
+            px(12.0),
+            px(100.0),
+            px(10.0),
+            Some(edge),
+            4,
+        );
+        assert_eq!(quad.origin, point(px(0.0), px(38.0)));
+        assert_eq!(quad.size, size(px(124.0), px(28.0)));
+
+        // Interior spans keep their cell width and row height.
+        let quad = super::terminal_scene_background_quad(
+            span(1, 4, 6),
+            px(18.0),
+            px(52.0),
+            px(20.0),
+            px(10.0),
+            Some(edge),
+            4,
+        );
+        assert_eq!(quad.origin, point(px(52.0), px(18.0)));
+        assert_eq!(quad.size, size(px(20.0), px(10.0)));
+
+        // The primary screen passes no edge target and stays on the grid.
+        let quad = super::terminal_scene_background_quad(
+            span(0, 0, 10),
+            px(8.0),
+            px(12.0),
+            px(100.0),
+            px(10.0),
+            None,
+            4,
+        );
+        assert_eq!(quad.origin, point(px(12.0), px(8.0)));
+        assert_eq!(quad.size, size(px(100.0), px(10.0)));
+    }
+
+    #[test]
     fn terminal_scene_accepts_terminal_soft_wrap_metadata() {
         let mut line = test_styled_line("wrapped-row");
         line.wrapped = true;
@@ -33032,6 +33327,36 @@ mod tests {
         let shorter = composer_auto_grow_max_rows(14.0, 1.2, 420.0);
         assert!(shorter < rows);
         assert!(shorter >= 1);
+    }
+
+    #[test]
+    fn composer_drag_never_snaps_to_double_the_natural_height() {
+        let natural = super::composer_min_manual_height();
+        // The one-row composer is 8 px chrome + 28 px editor. The old manual minimum was 72,
+        // exactly twice this value, which is what "the first drag doubles it" was.
+        assert_eq!(
+            natural,
+            super::COMPOSER_CHROME_HEIGHT + super::COMPOSER_MIN_EDITOR_HEIGHT
+        );
+        assert_eq!(natural, 36.0);
+        // A drag that lands at or below the natural height returns to Auto.
+        assert_eq!(super::composer_drag_height(36.0, natural, 300.0), None);
+        assert_eq!(super::composer_drag_height(20.0, natural, 300.0), None);
+        // The 5 px handle makes a press slightly below the edge report a few extra pixels; that
+        // band stays Auto so a one-pixel drag cannot pin a stuck manual height.
+        assert_eq!(super::composer_drag_height(39.0, natural, 300.0), None);
+        // A deliberate increase is kept, and the half-window limit still wins.
+        assert_eq!(
+            super::composer_drag_height(48.0, natural, 300.0),
+            Some(48.0)
+        );
+        assert_eq!(
+            super::composer_drag_height(900.0, natural, 300.0),
+            Some(300.0)
+        );
+        // A multi-row draft raises the floor: the content must fit before a manual height exists.
+        assert_eq!(super::composer_drag_height(50.0, 60.0, 300.0), None);
+        assert_eq!(super::composer_drag_height(70.0, 60.0, 300.0), Some(70.0));
     }
 
     #[test]
@@ -34690,10 +35015,17 @@ mod tests {
         let modes = mouse_aware_modes(MouseTracking::Click);
         let up = foreground_scroll_bytes(3, cell(5, 10), Modifiers::default(), &modes)
             .expect("wheel up is forwarded");
-        assert_eq!(String::from_utf8(up).unwrap(), "\x1b[<64;11;6M");
+        // One row is one report: three accumulated rows must not collapse into one notch.
+        assert_eq!(
+            String::from_utf8(up).unwrap(),
+            "\x1b[<64;11;6M\x1b[<64;11;6M\x1b[<64;11;6M"
+        );
         let down = foreground_scroll_bytes(-2, cell(5, 10), Modifiers::default(), &modes)
             .expect("wheel down is forwarded");
-        assert_eq!(String::from_utf8(down).unwrap(), "\x1b[<65;11;6M");
+        assert_eq!(
+            String::from_utf8(down).unwrap(),
+            "\x1b[<65;11;6M\x1b[<65;11;6M"
+        );
     }
 
     #[test]
@@ -34706,6 +35038,25 @@ mod tests {
         let up = foreground_scroll_bytes(2, cell(0, 0), Modifiers::default(), &modes)
             .expect("alternate screen degrades the wheel to arrow keys");
         assert_eq!(up, b"\x1b[A\x1b[A");
+    }
+
+    #[test]
+    fn a_running_tui_claims_the_wheel_even_before_a_whole_row_accumulates() {
+        // Zero-row trackpad events must still be consumed by the pane, otherwise the gesture
+        // falls through to the history list and the TUI looks frozen.
+        assert!(!super::foreground_claims_wheel(&TerminalModes::default()));
+        assert!(super::foreground_claims_wheel(&TerminalModes {
+            alternate_screen: true,
+            ..TerminalModes::default()
+        }));
+        assert!(super::foreground_claims_wheel(&TerminalModes {
+            mouse_tracking: MouseTracking::Click,
+            ..TerminalModes::default()
+        }));
+        assert!(super::foreground_claims_wheel(&TerminalModes {
+            mouse_tracking: MouseTracking::Motion,
+            ..TerminalModes::default()
+        }));
     }
 
     #[test]
@@ -35072,8 +35423,7 @@ mod tests {
             true,
             Some(super::CompletionKind::Directory),
             true,
-        ));
-        // The same lone directory is still acceptable for a command that is not directories-only.
+        )); // The same lone directory is still acceptable for a command that is not directories-only.
         assert!(super::single_tab_match_is_acceptable(
             true,
             true,
@@ -35107,5 +35457,27 @@ mod tests {
         assert!(!super::single_tab_match_is_acceptable(
             true, true, true, None, true,
         ));
+    }
+
+    #[test]
+    fn tab_filter_prefill_is_the_word_before_the_caret() {
+        // A live word is offered as the selector filter, and the same range is what an accepted
+        // row replaces (`nexus_ergonomics::token_context`).
+        assert_eq!(
+            super::completion_filter_word("ls folde", 8),
+            Some("folde".to_owned())
+        );
+        assert_eq!(
+            super::completion_filter_word("cd src/fo", 9),
+            Some("src/fo".to_owned())
+        );
+        // A caret right after whitespace is a new argument: no prefill, full command/file rules.
+        assert_eq!(super::completion_filter_word("cd ", 3), None);
+        assert_eq!(super::completion_filter_word("", 0), None);
+        // Mid-line editing still looks only left of the caret.
+        assert_eq!(
+            super::completion_filter_word("git checkout main", 12),
+            Some("checkout".to_owned())
+        );
     }
 }

@@ -16021,6 +16021,7 @@ impl WorkspaceView {
             restored_context,
             private,
             bootstrap_ready,
+            remote_platform,
         ) = {
             let pane = pane.read(cx);
             (
@@ -16048,11 +16049,26 @@ impl WorkspaceView {
                 pane.restored_session().cloned(),
                 pane.is_private(),
                 pane.bootstrap_ready(),
+                pane.remote_platform().map(str::to_owned),
             )
         };
         let leaf_status = connection_id
             .as_deref()
             .and_then(|connection_id| self.ssh_connection_status.get(connection_id).copied());
+        // The header's OS mark: the pane's verified runtime platform wins over the host's
+        // configured/inferred one, because the SSH integration reports what the machine actually
+        // is. Local panes have no connection id and render nothing.
+        let header_platform = connection_id.as_deref().and_then(|connection_id| {
+            remote_platform
+                .as_deref()
+                .and_then(ssh_host_platform_from_remote)
+                .or_else(|| {
+                    uuid::Uuid::parse_str(connection_id)
+                        .ok()
+                        .and_then(|id| self.ssh_hosts.iter().find(|host| host.id == SshHostId(id)))
+                        .map(resolved_ssh_host_platform)
+                })
+        });
         // At the filesystem root the directory name and the cwd chip are both `/`. Rendering
         // both produced the `>_ / /` header; keep one separator.
         let title_matches_cwd = cwd == title;
@@ -16318,6 +16334,36 @@ impl WorkspaceView {
                     .justify_end()
                     .opacity(controls_opacity)
                     .when(controls_opacity <= 0.001, gpui::Styled::invisible)
+                    .when_some(header_platform.filter(|_| show_status), |this, platform| {
+                        let label = ssh_host_platform_editor_label(platform).to_owned();
+                        this.child(
+                            div()
+                                .id((
+                                    "pane-ssh-platform",
+                                    usize::try_from(pane_id.0).unwrap_or(usize::MAX),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.0 * zoom))
+                                .rounded_sm()
+                                // A status mark, not a call to action: it follows the
+                                // muted action-icon tint of the neighbouring header
+                                // controls instead of the platform accent used in the
+                                // Hosts manager, where the colour is a list affordance.
+                                .child(action_icon(
+                                    ssh_host_platform_icon_data(platform),
+                                    13.0 * zoom,
+                                ))
+                                .tooltip(move |window, cx| {
+                                    let label = label.clone();
+                                    gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                        format!("{label} host")
+                                    })
+                                    .build(window, cx)
+                                }),
+                        )
+                    })
                     .when_some(git_badge, |this, badge| {
                             this.child(
                                 div()

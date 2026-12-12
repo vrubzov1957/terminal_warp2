@@ -33,7 +33,8 @@
 
 use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
 use alacritty_terminal::term::TermMode;
-use gpui::{MouseButton, Pixels, Point};
+use gpui::{MouseButton, Pixels, Point, ScrollDelta};
+use std::time::{Duration, Instant};
 
 /// Convert a pixel position into a terminal grid cell.
 ///
@@ -107,7 +108,8 @@ pub fn mouse_button_report(
 ///
 /// In mouse mode the wheel is reported as buttons 64/65; on the alternate screen without mouse
 /// reporting it becomes arrow keys; on the normal screen the caller keeps the scrollback and gets
-/// `None`.
+/// `None`. One whole line is one wheel event: a caller that accumulated three rows sends three
+/// SGR reports, because a TUI treats a single report as exactly one notch.
 pub fn scroll_report(
     delta: i32,
     point: AlacPoint,
@@ -118,16 +120,22 @@ pub fn scroll_report(
     if mode.intersects(TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG)
     {
         // Button codes for scroll: 64 = wheel up, 65 = wheel down
-        let button_code = if delta > 0 { 64 } else { 65 };
+        let button_code = if delta >= 0 { 64 } else { 65 };
         let button_value = button_code | modifiers;
 
         // SGR format uses 1-based indexing
         let col = point.column.0 + 1;
         let row = point.line.0 + 1;
 
-        // Mouse wheel events are always "pressed" (M), never released
+        // Mouse wheel events are always "pressed" (M), never released. Bound the payload so a
+        // single momentum frame cannot flood the PTY.
+        let count = delta.unsigned_abs().min(10);
         let sequence = format!("\x1b[<{button_value};{col};{row}M");
-        return Some(sequence.into_bytes());
+        let mut result = Vec::with_capacity(sequence.len() * count as usize);
+        for _ in 0..count {
+            result.extend_from_slice(sequence.as_bytes());
+        }
+        return Some(result);
     }
 
     // If in alternate screen mode but no mouse reporting, send arrow keys
@@ -187,16 +195,66 @@ pub fn encode_modifiers(shift: bool, alt: bool, control: bool) -> u8 {
     modifiers
 }
 
-/// Convert a pixel scroll delta into whole terminal lines, clamped to ±10 per event.
+/// Pixel wheel accumulator for a program that owns the wheel (alternate screen / mouse tracking).
 ///
-/// The clamp happens before the cast, so the value is already inside `i32`'s small-integer range
-/// and the fractional part is the only thing the conversion discards — which is the point of
-/// rounding to whole lines.
-#[allow(clippy::cast_possible_truncation)]
-pub fn pixels_to_scroll_lines(pixel_delta: Pixels, cell_height: Pixels) -> i32 {
-    let lines = (pixel_delta / cell_height).round();
-    // Clamp to reasonable range (-10 to 10 lines per scroll event)
-    lines.clamp(-10.0, 10.0) as i32
+/// A Mac trackpad reports 1–4 px deltas at ~120 Hz. Rounding each event on its own throws every
+/// one of those away, which is the "the TUI ignores a slow swipe and then jumps twelve rows"
+/// report. Keeping the fractional remainder between events makes a slow swipe advance one row at
+/// a time, and the remainder is dropped on a pause, a direction change or a classic notched wheel
+/// so a new gesture never inherits stale momentum.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelStepAccumulator {
+    pixels: f32,
+    last_event: Option<Instant>,
+}
+
+impl WheelStepAccumulator {
+    /// Pause after which a new gesture starts with an empty remainder.
+    const STALE_AFTER: Duration = Duration::from_millis(400);
+    /// Never emit more than this many rows from one event; a momentum frame can be huge.
+    const MAX_STEPS: i32 = 10;
+
+    /// Returns whole wheel steps for this event. Positive means "up", matching the SGR wheel
+    /// encoding. A diagonal filter only drops a clearly horizontal gesture; a trackpad swipe is
+    /// rarely orthogonal, so a strict `dx > dy` test would swallow legitimate scrolling.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn push(&mut self, delta: &ScrollDelta, step_px: Pixels, now: Instant) -> i32 {
+        match delta {
+            ScrollDelta::Lines(lines) => {
+                // A classic notched wheel is deliberate and discrete: drop any pixel remainder.
+                self.pixels = 0.0;
+                self.last_event = Some(now);
+                let steps = lines.y.round() as i32;
+                steps.clamp(-Self::MAX_STEPS, Self::MAX_STEPS)
+            }
+            ScrollDelta::Pixels(pixels) => {
+                let dy = f32::from(pixels.y);
+                if dy == 0.0 {
+                    return 0;
+                }
+                let dx = f32::from(pixels.x);
+                if dx.abs() > dy.abs() * 2.5 {
+                    return 0;
+                }
+                if self
+                    .last_event
+                    .is_none_or(|last| now.duration_since(last) > Self::STALE_AFTER)
+                    || (self.pixels != 0.0 && dy.signum() != self.pixels.signum())
+                {
+                    self.pixels = 0.0;
+                }
+                self.last_event = Some(now);
+                let step = f32::from(step_px).max(8.0);
+                self.pixels += dy;
+                let steps = (self.pixels / step).trunc() as i32;
+                if steps != 0 {
+                    let whole = f32::from(i16::try_from(steps).unwrap_or(0));
+                    self.pixels -= whole * step;
+                }
+                steps.clamp(-Self::MAX_STEPS, Self::MAX_STEPS)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -248,13 +306,14 @@ mod tests {
     fn wheel_follows_the_program_mode() {
         let point = AlacPoint::new(Line(5), Column(10));
         let mode = TermMode::MOUSE_REPORT_CLICK;
+        // One whole row is one wheel event: a three-row gesture sends three reports.
         assert_eq!(
             String::from_utf8(scroll_report(3, point, 0, mode).unwrap()).unwrap(),
-            "\x1b[<64;11;6M"
+            "\x1b[<64;11;6M\x1b[<64;11;6M\x1b[<64;11;6M"
         );
         assert_eq!(
             String::from_utf8(scroll_report(-2, point, 0, mode).unwrap()).unwrap(),
-            "\x1b[<65;11;6M"
+            "\x1b[<65;11;6M\x1b[<65;11;6M"
         );
 
         let alt = TermMode::ALT_SCREEN;
@@ -278,11 +337,77 @@ mod tests {
         assert_eq!(encode_modifiers(true, true, true), 28);
 
         let cell_height = px(20.0);
-        assert_eq!(pixels_to_scroll_lines(px(60.0), cell_height), 3);
-        assert_eq!(pixels_to_scroll_lines(px(-40.0), cell_height), -2);
-        assert_eq!(pixels_to_scroll_lines(px(10.0), cell_height), 1);
-        assert_eq!(pixels_to_scroll_lines(px(300.0), cell_height), 10);
-        assert_eq!(pixels_to_scroll_lines(px(-300.0), cell_height), -10);
+        // The accumulator keeps the fractional remainder between events instead of dropping it.
+        let mut wheel = WheelStepAccumulator::default();
+        let start = Instant::now();
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(6.0))),
+                cell_height,
+                start
+            ),
+            0
+        );
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(6.0))),
+                cell_height,
+                start + Duration::from_millis(8)
+            ),
+            0
+        );
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(8.0))),
+                cell_height,
+                start + Duration::from_millis(16)
+            ),
+            1
+        );
+        // A direction change drops the stale remainder so a reversal is immediate.
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                cell_height,
+                start + Duration::from_millis(24)
+            ),
+            0
+        );
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(-14.0))),
+                cell_height,
+                start + Duration::from_millis(32)
+            ),
+            -1
+        );
+        // A pause starts a new gesture from zero.
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(0.0), px(4.0))),
+                cell_height,
+                start + Duration::from_millis(500)
+            ),
+            0
+        );
+        // A classic notched wheel is discrete and clears the pixel remainder.
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Lines(point(0.0, 2.0)),
+                cell_height,
+                start + Duration::from_millis(520)
+            ),
+            2
+        );
+        // A clearly horizontal swipe is ignored.
+        assert_eq!(
+            wheel.push(
+                &ScrollDelta::Pixels(point(px(40.0), px(2.0))),
+                cell_height,
+                start + Duration::from_millis(530)
+            ),
+            0
+        );
     }
 
     #[test]

@@ -2578,6 +2578,50 @@ def iteration_168_contracts() -> None:
         fail("iteration-168 contract: the durable preview grew back past 192 rows")
 
 
+def iteration_169_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        # Tab completion prefills the word before the caret from the engine token boundary.
+        "struct TabCompletionIntent",
+        "fn composer_completion_filter",
+        "fn composer_drag_height",
+        "fn tab_filter_prefill_is_the_word_before_the_caret",
+        # The composer grip is pane-local runtime state with the natural height as its floor.
+        "composer_manual_height: Option<f32>",
+        "fn composer_drag_never_snaps_to_double_the_natural_height",
+        # Alternate-screen edge backgrounds extend to the capture surface.
+        "struct TerminalSceneEdgeExtend",
+        "fn alternate_screen_edge_backgrounds_extend_to_the_pane_surface",
+        # The wheel is accumulated per pane and consumed while a TUI owns it.
+        "fn forward_wheel_to_foreground",
+        "fn foreground_claims_wheel",
+        # Automation submits like the composer, so a long program cannot reopen the shell gate.
+        "self.user_command_submitted = true;",
+    ):
+        if marker not in pane:
+            fail(f"iteration-169 contract: pane marker lost ({marker!r})")
+    mouse = (ROOT / "crates/nexus-ui/src/terminal_mouse.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in ("struct WheelStepAccumulator", "const STALE_AFTER", "const MAX_STEPS"):
+        if marker not in mouse:
+            fail(f"iteration-169 contract: wheel accumulator marker lost ({marker!r})")
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for marker in (
+        "let local_catalog_authoritative",
+        "fn remote_prefix_never_uses_the_local_executable_path",
+    ):
+        if marker not in ergonomics:
+            fail(f"iteration-169 contract: remote catalog marker lost ({marker!r})")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if '"pane-ssh-platform"' not in workspace:
+        fail("iteration-169 contract: the SSH header platform badge disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2615,6 +2659,7 @@ def main() -> int:
     iteration_159_contracts()
     iteration_165_contracts()
     iteration_168_contracts()
+    iteration_169_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()
