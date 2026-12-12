@@ -7,6 +7,12 @@
 - **Windows completion parity.** Tab completion on Windows now goes through the same Fig
   dictionary and filesystem presentation as macOS: relative child names, no POSIX quoting, and
   directory rows styled like the macOS list.
+- **One selector, no file-browser fallback.** When a prefix matched nothing, Tab used to hand the
+  user the grey `Files and directories` browser with its deep recursive scan — on Windows that
+  listed `...\\Bin-w32\\*.dll`-style nested paths for `cd ne`. The fallback is gone from the code:
+  the compact completion list stays, with a muted `No matches` row and a reserved row height, so
+  an empty result explains itself instead of switching surfaces. `Cmd+T` keeps its own picker,
+  which is the same on both platforms.
 - **`cd` stays on the first level.** A directories-only argument slot scans only depth 1, even for
   a non-Tab trigger, and a lone directory is no longer auto-accepted, so `cd ` lists `AppData\`
   instead of entering it and showing `AppData\Local\…`. Accepting a row still inserts only the

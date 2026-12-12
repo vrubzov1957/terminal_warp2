@@ -37,6 +37,11 @@ Two independent rules produced the symptom:
    so the iteration-134 behaviour is unchanged outside navigation slots.
 4. **Insertion stays relative and unquoted.** Accepting a row inserts the child name after the
    typed prefix; the directory quoter is untouched.
+5. **There is no second surface.** When a batch produced no rows, the UI used to open the
+   `Files and directories` browser, whose recursive scan listed nested files — on Windows this
+   showed `…\Bin-w32\*.dll` under `cd ne`. `CompletionBatch::fallback_to_files` and the
+   `open_files` call are gone: an empty result keeps the compact list and renders one muted
+   `No matches` row in a reserved row height.
 
 ## Alternatives
 
@@ -47,6 +52,9 @@ Two independent rules produced the symptom:
   macOS.
 - **Special-case the Windows shell family.** Rejected: the depth and acceptance rules were wrong on
   every platform; only the isolated profile made them visible on Windows first.
+- **Keep the file browser as a fallback and make it directories-only.** Rejected: two surfaces with
+  two scan policies is exactly how the Windows list drifted from macOS; the compact list already
+  has a filter and a placeholder.
 - **Disable single-match acceptance entirely.** Rejected: it would regress the fast path for files
   and for unambiguous `cd Documents`-style prefixes.
 
@@ -57,8 +65,11 @@ Two independent rules produced the symptom:
 - Harder or more costly: `CompletionBatch` gained a field that every producer must set; the
   single-match decision is now a five-input predicate with a unit test instead of an inline
   expression.
+- Easier: one selector means one place to fix, and a user can no longer be dropped into a
+  different-looking surface by an empty prefix.
 - What must be maintained or verified later:
   `directories_only_tab_keeps_a_lone_directory_on_the_first_level` (acceptance matrix),
+  `directories_only_slots_scan_directories_without_a_second_surface` (single surface),
   `cd_completion_stays_shallow_even_for_an_explicit_trigger` (scan depth), the macOS visual
   `tmp/visual-167-mac-cd5` and the Windows visuals `tmp/visual-167-win-cd4` (first level) and
   `tmp/visual-167-win-color8` (vertical rail after the layout change).

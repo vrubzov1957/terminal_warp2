@@ -26,18 +26,28 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
    and the retained `nexus::completion` debug line, which reports `focused=true`.
 2. **Windows Tab completion matches macOS — done.** The Windows popup uses the same Fig dictionary
    and filesystem provider as macOS, with relative child names and no POSIX quoting; rows use the
-   same directory presentation. Evidence: `tmp/visual-167-win-cd4`.
-3. **`cd` stays on the first level — done.** A directories-only slot scans depth 1 for both Tab and
+   same directory presentation. Evidence: `tmp/visual-167-win-cd4`, and the side-by-side parity
+   captures `tmp/visual-167-mac-cd6` (macOS `cd D`) and `tmp/visual-167-win-cdparity2`
+   (Windows `cd D` → `Desktop\`, `Dev\`, `Documents\`).
+3. **The file-browser fallback is gone — done.** When a prefix matched nothing, Tab handed the user
+   the grey `Files and directories` browser, whose recursive scan listed
+   `20221107_xelis_kt\lru_kt\…\Bin-w32\*.dll`-style nested paths for `cd ne` on Windows. That
+   was the whole visible difference from macOS. `CompletionBatch::fallback_to_files`,
+   `falls_back_to_files` and the `open_files` call in the completion receiver are deleted; the
+   compact list now shows a muted `No matches` row in a reserved row height. Evidence:
+   `tmp/visual-167-win-cdlist` (`cd ` + `D` in an empty profile → `No matches`, no browser) and
+   `tmp/visual-167-win-cdparity2`.
+4. **`cd` stays on the first level — done.** A directories-only slot scans depth 1 for both Tab and
    explicit triggers, and a lone directory is not auto-accepted, so `cd ` lists `AppData\` instead
    of entering it. Accepting a row still inserts only the child name after the typed prefix.
    Evidence: `tmp/visual-167-win-cd4` (the draft stays `cd ` with the first-level list open),
    `tmp/visual-167-mac-cd5`, `cd_completion_stays_shallow_even_for_an_explicit_trigger` and
    `directories_only_tab_keeps_a_lone_directory_on_the_first_level`. Decision: ADR-0080.
-4. **One overlay per Tab — done.** A single Tab keystroke can reach both the capture handler and the
+5. **One overlay per Tab — done.** A single Tab keystroke can reach both the capture handler and the
    input action. A second open request within 50 ms is ignored instead of replacing the overlay and
    starting a duplicate filesystem scan. Evidence: the 50 ms guard around `completion_open_at`;
    the macOS and Windows runs each log one `completion overlay opened` line per Tab.
-5. **Windows window controls return in vertical mode — done.** Vertical tabs replace the top bar,
+6. **Windows window controls return in vertical mode — done.** Vertical tabs replace the top bar,
    which used to remove the native caption buttons. A slim 30 pt caption band now sits above the
    rail and content, built from the same `windows_caption_buttons(zoom)` and `WindowControlArea`
    hit-testing as the horizontal bar. It is Windows-only, hidden in fullscreen, and macOS paints
@@ -45,17 +55,17 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
    minimize, maximize and close above the rail). The button clicks are not covered — see Status:
    injected input cannot drive GPUI's `WindowControlArea` hit test, and the horizontal bar fails
    the same control experiment (`tmp/visual-167-win-closehoriz2`).
-6. **Vertical right-click opens the tab menu — done.** The vertical row now installs the same
+7. **Vertical right-click opens the tab menu — done.** The vertical row now installs the same
    `on_mouse_down(MouseButton::Right, …)` handler as the horizontal pill, so it opens the shared tab
    menu (new tab, close, close others/right, colour) anchored at the pointer. Tab tooltips are
    suppressed while `tab_menu` is open. Evidence: `tmp/visual-167-win-vert/app-0121.png` and the
    menu captures in `tmp/visual-167-win-color8`.
-7. **Vertical custom colour is icon-only — done.** The vertical row's `border_color` no longer reads
+8. **Vertical custom colour is icon-only — done.** The vertical row's `border_color` no longer reads
    `TabColor::tint()`; the selected/inactive border pair is the same as the horizontal strip and the
    colour tints the leading icon through `tab_icon_color`. Evidence:
    `tmp/visual-167-win-color8/app-0190.png` (blue Ocean icon, no coloured outline) and the
    static-validator rule that forbids `let tint = color.tint();`.
-8. **Visual harness — done.** `type:\s` types a space, so `type:cd\s` survives the script's line
+9. **Visual harness — done.** `type:\s` types a space, so `type:cd\s` survives the script's line
    trim and reaches the composer with its trailing separator. The harness log keeps
    `nexus::completion=debug` for the open/focus line.
 
@@ -63,8 +73,8 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/nexus-ergonomics/src/lib.rs` | modified | `CompletionBatch::directories_only`; depth-1 scan for directories-only slots; test `cd_completion_stays_shallow_even_for_an_explicit_trigger` |
-| `crates/nexus-ui/src/pane.rs` | modified | Filter-row focus wrapper and accent ring, click-to-focus, 50 ms duplicate-open guard, `single_tab_match_is_acceptable` and its test, retained open/focus debug line |
+| `crates/nexus-ergonomics/src/lib.rs` | modified | `CompletionBatch::directories_only`; depth-1 scan for directories-only slots; `fallback_to_files` and `falls_back_to_files` removed; tests `cd_completion_stays_shallow_even_for_an_explicit_trigger` and `directories_only_slots_scan_directories_without_a_second_surface` |
+| `crates/nexus-ui/src/pane.rs` | modified | Filter-row focus wrapper and accent ring, click-to-focus, 50 ms duplicate-open guard, `single_tab_match_is_acceptable` and its test, `No matches` placeholder with a reserved row, removal of the `open_files` fallback, retained open/focus debug line |
 | `crates/nexus-ui/src/workspace.rs` | modified | `windows_vertical_caption_band`, vertical right-click handler, removal of the vertical border tint, tooltip suppression while the tab menu is open |
 | `crates/nexus-app/src/main.rs` | modified | Visual-harness `type:\s` space escape |
 | `scripts/visual_test.py` | modified | Keeps the `nexus::completion` debug target in the harness log |
@@ -76,6 +86,9 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 
 ## Key decisions
 
+- **There is exactly one completion surface.** Deleting the fallback is cheaper than teaching the
+  file browser to be shallow and directories-only: two surfaces with two scan policies is how the
+  Windows list drifted from macOS in the first place.
 - **`directories_only` is data on the batch, not a second provider.** The UI needs to know whether
   a lone row may be accepted; deriving it from the command string in the view would duplicate the
   policy table. The provider already resolved the policy, so it ships one boolean.
@@ -104,6 +117,9 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-167-windows.log` |
 | macOS visual `tmp/visual-167-mac-cd5` | passed | `cd ` + Tab opens the list with the caret in the filter; typing `D` filters live; no auto-descend |
 | Windows visual `tmp/visual-167-win-cd4` | passed | First-level `AppData\` list, draft stays `cd `, relative names without quotes |
+| Windows visual `tmp/visual-167-win-cdlist` | passed | `cd ` + `D` in an empty profile keeps the compact list and shows `No matches`; no file browser |
+| Windows visual `tmp/visual-167-win-cdparity2` | passed | `cd D` → `Desktop\`, `Dev\`, `Documents\` in the same compact design as the macOS capture |
+| macOS visual `tmp/visual-167-mac-cd6` | passed | Reference capture for the same command: `dev-docs/`, `dist/`, `docs/` |
 | Windows visual `tmp/visual-167-win-vert` | passed | Caption band with minimize/maximize/close above the rail; right-click opens the tab menu |
 | Windows visual `tmp/visual-167-win-close2` | passed (paint only) | Band drawn above the rail; the injected click on close does not reach GPUI's `WindowControlArea` hit test |
 | Windows control experiment `tmp/visual-167-win-closehoriz2` | no-op | The same injected click on the horizontal bar's close button also does nothing, so the method cannot verify native caption buttons |

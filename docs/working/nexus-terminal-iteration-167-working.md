@@ -9,7 +9,7 @@
 
 | # | Task item | Acceptance criterion (verifiable) | State | Evidence |
 |---|---|---|---|---|
-| 1 | Windows Tab completion must use the iteration-161 Fig dictionary and look/behave like macOS | Typing `cd ` then Tab on Windows lists first-level directory names from the current directory (no absolute paths, no shell quotes) and rows use the same accent/semibold directory presentation as macOS | done | `tmp/visual-167-win-cd4`; `tmp/visual-167-mac-cd5` |
+| 1 | Windows Tab completion must use the iteration-161 Fig dictionary and look/behave like macOS | Typing `cd ` then Tab on Windows lists first-level directory names from the current directory (no absolute paths, no shell quotes) and rows use the same accent/semibold directory presentation as macOS | done | `tmp/visual-167-win-cdparity2` vs `tmp/visual-167-mac-cd6`; `tmp/visual-167-win-cd4` |
 | 2 | `cd` completion must enter the first level of the current directory, not a nested path | `cd ` lists `Desktop/`, `Dev/`, … in the current directory; `cd De` lists `Desktop/`, `Dev/`; accepting inserts only the child name after the typed prefix | done | `tmp/visual-167-win-cd4` (`AppData\` stays in the list); `tmp/visual-167-mac-cd5` |
 | 3 | Do not break macOS completion | macOS `cd ` still lists relative directory names with no quotes; the Fig dictionary remains the source; existing completion tests stay green | done | `tmp/visual-167-mac-cd5`; 310 + 47 tests |
 | 4 | The completion popup filter input must take focus and show a caret | After Tab or Cmd+T opens the completion list, the caret is in `Filter results` without clicking; typing filters the list live; clicking the filter row also focuses it | done | `tmp/visual-167-mac-cd5`; click-focus wrapper and accent ring in `render_overlay` |
@@ -129,6 +129,8 @@
 | 2026-12-12 | `./scripts/package-macos.sh` | passed | `tmp/package-167-macos.log` |
 | 2026-12-12 | `just package-windows` on `192.168.3.60` | passed | `tmp/package-167-windows.log` |
 | 2026-12-12 | `python3 scripts/visual_test.py … tmp/visual-167-mac-cd5` | passed | Final macOS code state: caret in the filter, live `D` filter, no auto-descend |
+| 2026-12-12 | Windows visual `tmp/visual-167-win-cdlist` | passed | Empty prefix match keeps the compact list and shows `No matches`; the file browser no longer opens |
+| 2026-12-12 | macOS `tmp/visual-167-mac-cd6` + Windows `tmp/visual-167-win-cdparity2` | passed | `cd D` renders the same compact selector on both platforms |
 | 2026-12-12 | `python3 …/iterative-development/scripts/check_report.py docs/iteration_reports/nexus-terminal-iteration-167-report.md` | passed | "report is complete, no contradictions found" |
 
 ## 9. Step log
@@ -146,6 +148,11 @@
   Ocean tints the icon without an outline. Fixed the clippy `fn_params_excessive_bools` and
   `AppKit` doc-link findings, then ran fmt, clippy, both test suites, `static-validate.py` and
   `check.sh`.
+- 2026-12-12 — The user reported that Windows still looked different for `cd ne`: the grey
+  `Files and directories` browser appeared with nested `…\Bin-w32\*.dll` rows. Root cause: the
+  completion fallback to `open_files` when a prefix matched nothing. Deleted the fallback and its
+  `fallback_to_files` plumbing, added a `No matches` placeholder with a reserved row, and captured
+  `cd D` on both platforms in the same compact design.
 - 2026-12-12 — The user spotted that the Windows checkout was carrying stale `scp` copies of the
   same files. Both machines were at `c932e51`; the Windows tree was reset onto a shared
   `iteration-167` branch (its stale changes are in `git stash` on that machine). The branch is the
