@@ -132,6 +132,7 @@
 | 2026-12-12 | Windows visual `tmp/visual-167-win-cdlist` | passed | Empty prefix match keeps the compact list and shows `No matches`; the file browser no longer opens |
 | 2026-12-12 | macOS `tmp/visual-167-mac-cd6` + Windows `tmp/visual-167-win-cdparity2` | passed | `cd D` renders the same compact selector on both platforms |
 | 2026-12-12 | macOS `tmp/visual-167-mac-quickopen2` + Windows `tmp/visual-167-win-quickopen` | passed | `Cmd+T`/`Ctrl+T` render the compact one-line list; the two-line card is gone |
+| 2026-12-12 | macOS `tmp/visual-167-mac-commands4` (skills on) / `tmp/visual-167-mac-slash-noskills` | passed | `/skill` is one compact row with the feature; without it a slash paints nothing |
 | 2026-12-12 | `cargo test -p nexus-ui --lib --features lua-config` | passed | 310 tests after the compact-picker change |
 | 2026-12-12 | `python3 …/iterative-development/scripts/check_report.py docs/iteration_reports/nexus-terminal-iteration-167-report.md` | passed | "report is complete, no contradictions found" |
 
@@ -157,7 +158,11 @@
   `cd D` on both platforms in the same compact design.
 - 2026-12-12 — The user asked for the big two-line picker to disappear everywhere: `Cmd+T` now
   shares the compact 28 pt row geometry with completion (no title, hint, badge or absolute path),
-  captured on both platforms. Only internal commands and skills keep the wider rows.
+  captured on both platforms.
+- 2026-12-12 — Internal commands and skills moved to the same strip, and the wide-card renderer
+  (title, footer, badge palette, secondary line) was deleted. The empty `/` popup was a missing
+  guard, not a style bug: `INTERNAL_COMMANDS` only exists with the opt-in `skills` feature, so the
+  slash path now returns early when the list is empty.
 - 2026-12-12 — The user spotted that the Windows checkout was carrying stale `scp` copies of the
   same files. Both machines were at `c932e51`; the Windows tree was reset onto a shared
   `iteration-167` branch (its stale changes are in `git stash` on that machine). The branch is the

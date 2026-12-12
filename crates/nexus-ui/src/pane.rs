@@ -208,8 +208,13 @@ enum OverlayBadgeTone {
 struct OverlayItem {
     id: String,
     primary: String,
+    /// The payloads still describe a second line and a badge; the compact one-line row does not
+    /// paint them, but tests and future surfaces read the same description.
+    #[allow(dead_code, reason = "the compact overlay row paints one line")]
     secondary: String,
+    #[allow(dead_code, reason = "the compact overlay row paints no badge")]
     badge: String,
+    #[allow(dead_code, reason = "the compact overlay row paints no badge")]
     badge_tone: OverlayBadgeTone,
     payload: OverlayPayload,
 }
@@ -11521,6 +11526,12 @@ impl PaneView {
         if internal_command_query(&draft).is_none() {
             return;
         }
+        // `/skill` is the only internal command, and it ships only with the `skills` feature. In
+        // the product build the list is empty, so a slash must stay in the draft instead of
+        // opening an empty popup.
+        if INTERNAL_COMMANDS.is_empty() {
+            return;
+        }
         let mut picker = PickerState::new(OverlayKind::Commands, draft.clone(), cursor);
         picker.replace_items(
             INTERNAL_COMMANDS
@@ -11546,6 +11557,9 @@ impl PaneView {
     }
 
     fn refresh_internal_commands(&mut self, draft: &str, cx: &mut Context<Self>) {
+        if INTERNAL_COMMANDS.is_empty() {
+            return;
+        }
         if let Some(overlay) = self.overlay.as_mut()
             && overlay.picker.kind == OverlayKind::Commands
         {
@@ -20812,42 +20826,20 @@ impl PaneView {
         };
         let placeholder = workspace_search_placeholder.or(completion_placeholder);
         let empty_minimal = minimal && overlay.picker.ranked.is_empty() && placeholder.is_none();
-        // Every selector above the composer shares one compact single-line geometry: one row per
-        // candidate, no header, footer or two-sided badges. Tab completion and the Cmd+T file
-        // picker both keep their own filter input because their candidate text is not the shell
-        // draft, so the composer cannot serve as the query.
-        let compact = minimal
-            || matches!(
-                overlay.picker.kind,
-                OverlayKind::Completion | OverlayKind::Files
-            );
-        // The selectors above the composer (Tab completion, Cmd+T quick open, Cmd+R history)
-        // read as part of the input surface: same terminal mono family and the same text size
-        // as the composer line. Non-compact managers (commands, skills, files) keep the UI size.
+        // Every list above the composer uses one compact single-line geometry: one row per
+        // candidate, no header, footer or two-sided badges. Each selector keeps its own filter
+        // input because its candidate text is not the shell draft, so the composer cannot serve
+        // as the query.
+        // The lists read as part of the input surface: the same terminal mono family and the
+        // same text size as the composer line.
         let terminal_font_size = self.config.effective_terminal_font_size();
-        let row_text_size = if compact { terminal_font_size } else { 11.5 };
-        let row_secondary_text_size = if compact {
-            (terminal_font_size - 1.5).max(9.0)
-        } else {
-            10.0
-        };
-        // Rows have kind-specific heights. The materialized window and the rendered viewport
-        // must use the same geometry; a second, smaller max-height clips the tail while keyboard
-        // navigation still advances into it.
+        let row_text_size = terminal_font_size;
+        let row_secondary_text_size = (terminal_font_size - 1.5).max(9.0);
+        // The materialized window and the rendered viewport must use the same geometry; a
+        // second, smaller max-height clips the tail while keyboard navigation still advances
+        // into it.
         let configured_row_limit = self.config.ergonomics.completion.max_visible_rows;
-        let (visible_row_limit, row_height) = if compact {
-            (configured_row_limit.clamp(1, 8), 28.0)
-        } else {
-            match overlay.picker.kind {
-                OverlayKind::History => (configured_row_limit.clamp(1, 4), 52.0),
-                OverlayKind::WorkspaceSearch | OverlayKind::Commands | OverlayKind::Skills => {
-                    (configured_row_limit.clamp(1, 6), 48.0)
-                }
-                OverlayKind::Completion | OverlayKind::Files => {
-                    (configured_row_limit.clamp(1, 5), 42.0)
-                }
-            }
-        };
+        let (visible_row_limit, row_height) = (configured_row_limit.clamp(1, 8), 28.0);
         let (visible_start, visible_rows) = overlay.picker.visible_window(visible_row_limit);
         let mut rows = visible_rows
             .iter()
@@ -20873,65 +20865,13 @@ impl PaneView {
             row_height * rows.len() as f32
         };
         let selected = overlay.picker.selected_id.clone();
-        // Position remains a relevance/rank index even when history rows are visually
-        // inverted. The best/newest result is therefore still reported as `1 / total`.
-        let selected_position = overlay.picker.selected_index().map(|index| index + 1);
-        let title = match overlay.picker.kind {
-            OverlayKind::History => "Command history",
-            OverlayKind::Completion => "Completion",
-            OverlayKind::Files if overlay.directory_navigation_root.is_some() => "Change directory",
-            OverlayKind::Files => "Files and directories",
-            OverlayKind::WorkspaceSearch => match overlay.workspace_search_mode {
-                Some(WorkspaceSearchMode::Path) => "Quick open",
-                _ => "Workspace search",
-            },
-            OverlayKind::Commands => "Internal commands",
-            OverlayKind::Skills => "Installed skills and mini-apps",
-        };
-        let delete_confirmation_active = self
-            .pending_history_delete
-            .is_some_and(|(_, deadline)| Instant::now() <= deadline);
-        let footer = if overlay.opening_target {
-            "Opening selected target…".to_owned()
-        } else if delete_confirmation_active && overlay.picker.kind == OverlayKind::History {
-            "Press Shift+Delete again to confirm deletion".to_owned()
-        } else if overlay.picker.loading {
-            "Loading…".to_owned()
-        } else if overlay.picker.truncated {
-            "Results truncated · refine the query".to_owned()
-        } else {
-            match selected_position {
-                Some(position) if overlay.picker.kind == OverlayKind::WorkspaceSearch => format!(
-                    "{position}/{} files · Tab cycles in-file matches · Enter opens review · navigation wraps",
-                    overlay.picker.ranked.len()
-                ),
-                Some(position) if overlay.picker.kind == OverlayKind::Commands => format!(
-                    "{position}/{} · Enter inserts command · Esc closes",
-                    overlay.picker.ranked.len()
-                ),
-                Some(position) if overlay.picker.kind == OverlayKind::Skills => format!(
-                    "{position}/{} · Enter inserts /skill <name> · GUI opens the host form",
-                    overlay.picker.ranked.len()
-                ),
-                Some(position) if overlay.directory_navigation_root.is_some() => format!(
-                    "{position}/{} · Enter or click changes the working directory",
-                    overlay.picker.ranked.len()
-                ),
-                Some(position) => format!(
-                    "{position}/{} · Enter inserts without executing · navigation wraps",
-                    overlay.picker.ranked.len()
-                ),
-                None => "No matching results".to_owned(),
-            }
-        };
         div()
             .id("native-picker-overlay")
             .absolute()
-            .when(compact, |this| this.left(px(0.0)).right(px(0.0)))
-            .when(!compact, |this| this.left(px(12.0)).right(px(12.0)))
+            .left(px(0.0))
+            .right(px(0.0))
             .bottom(px(self.composer_overlay_bottom(window, cx)))
-            .when(compact && !empty_minimal, gpui::Styled::shadow_md)
-            .when(!compact, |this| this.max_h(px(360.0)))
+            .when(!empty_minimal, gpui::Styled::shadow_md)
             .when(empty_minimal, |this| this.h(px(0.0)).overflow_hidden())
             .key_context(if overlay.picker.kind == OverlayKind::WorkspaceSearch {
                 "NexusWorkspaceSearchOverlay NexusOverlay"
@@ -20968,56 +20908,8 @@ impl PaneView {
             .when(!empty_minimal, |this| {
                 this.border_1()
                     .border_color(Palette::border())
-                    .bg(if compact {
-                        Palette::background()
-                    } else {
-                        Palette::surface_raised()
-                    })
-                    .when(compact, gpui::Styled::p_1)
-                    .when(!compact, gpui::Styled::p_2)
-            })
-            .when(!compact, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .py_1()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(Palette::foreground())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(Palette::faint())
-                                .child(match overlay.picker.kind {
-                                    OverlayKind::History => format!(
-                                        "Composer filters · CWD {} · Repo {}",
-                                        on_off(overlay.cwd_filter),
-                                        on_off(overlay.repository_filter)
-                                    ),
-                                    OverlayKind::WorkspaceSearch => {
-                                        "Live local search · Tab cycles matches in a file · Enter opens review · Esc restores shell draft".to_owned()
-                                    }
-                                    OverlayKind::Commands => {
-                                        "Internal commands never go to the shell · Enter inserts the selected command".to_owned()
-                                    }
-                                    OverlayKind::Skills => {
-                                        "Type after /skill to filter · Esc closes · GUI accepts files and folders".to_owned()
-                                    }
-                                    OverlayKind::Files if overlay.directory_navigation_root.is_some() => {
-                                        "Folders only · .. moves up · selection submits a visible cd command".to_owned()
-                                    }
-                                    OverlayKind::Completion | OverlayKind::Files => {
-                                        "Tab/↑↓ cycle · Enter inserts · Esc restores draft".to_owned()
-                                    }
-                                }),
-                        ),
-                )
+                    .bg(Palette::background())
+                    .p_1()
             })
             .when(
                 !matches!(
@@ -21028,68 +20920,41 @@ impl PaneView {
                         | OverlayKind::Skills
                 ),
                 |this| {
-                    if compact {
-                        this.child(
-                            div()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if overlay_query_focused {
-                                    Palette::accent()
-                                } else {
-                                    Palette::border()
-                                })
-                                .px_1()
-                                .pb_1()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.overlay_query.update(cx, |input, cx| {
-                                            input.focus(window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(
-                                    Input::new(&self.overlay_query)
-                                        .appearance(false)
-                                        .font_family(font_family.clone())
-                                        .h(px(22.0))
-                                        .text_size(px(terminal_font_size)),
-                                ),
-                        )
-                    } else {
-                        this.child(
-                            div()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if overlay_query_focused {
-                                    Palette::accent()
-                                } else {
-                                    Palette::border()
-                                })
-                                .bg(Palette::background())
-                                .px_2()
-                                .py_1()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.overlay_query.update(cx, |input, cx| {
-                                            input.focus(window, cx);
-                                        });
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(Input::new(&self.overlay_query).appearance(false)),
-                        )
-                    }
+                    this.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if overlay_query_focused {
+                                Palette::accent()
+                            } else {
+                                Palette::border()
+                            })
+                            .px_1()
+                            .pb_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.overlay_query.update(cx, |input, cx| {
+                                        input.focus(window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                Input::new(&self.overlay_query)
+                                    .appearance(false)
+                                    .font_family(font_family.clone())
+                                    .h(px(22.0))
+                                    .text_size(px(terminal_font_size)),
+                            ),
+                    )
                 },
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .when(compact, gpui::Styled::mt_1)
-                    .when(!compact, gpui::Styled::mt_2)
+                    .mt_1()
                     .h(px(viewport_height))
                     .id("overlay-scroll")
                     .overflow_hidden()
@@ -21141,8 +21006,6 @@ impl PaneView {
                             }
                             _ => None,
                         };
-                        let (badge_background, badge_foreground) =
-                            overlay_badge_colors(row.item.badge_tone);
                         div()
                             .id(("overlay-row", index))
                             .flex()
@@ -21152,23 +21015,16 @@ impl PaneView {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .rounded_md()
-                            .when(compact, |this| this.px_2().py_0())
-                            .when(!compact, |this| this.px_3().py_1())
+                            .px_2()
+                            .py_0()
                             .bg(if is_selected {
                                 Palette::accent_soft()
-                            } else if compact {
-                                Palette::background()
                             } else {
-                                Palette::surface_raised()
+                                Palette::background()
                             })
                             .when(!is_selected, |this| {
-                                this.cursor_pointer().hover(|this| {
-                                    this.bg(if compact {
-                                        Palette::surface_raised()
-                                    } else {
-                                        Palette::surface_muted()
-                                    })
-                                })
+                                this.cursor_pointer()
+                                    .hover(|this| this.bg(Palette::surface_raised()))
                             })
                             .child(
                                 div()
@@ -21224,81 +21080,19 @@ impl PaneView {
                                                 Palette::muted().into(),
                                             ))
                                         },
-                                    )
-                                    .when(
-                                        !compact
-                                            && workspace_search_presentation.is_none()
-                                            && !row.item.secondary.is_empty(),
-                                        |this| {
-                                            this.child(
-                                                div()
-                                                    .text_size(px(row_secondary_text_size))
-                                                    .text_color(Palette::muted())
-                                                    .child(row.item.secondary.clone()),
-                                            )
-                                        },
                                     ),
                             )
-                            .child(
-                                div()
-                                    .ml_3()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(minimal, |this| {
-                                        this.when_some(
-                                            workspace_search_variant_label.clone(),
-                                            |this, label| {
-                                                this.child(
-                                                    div()
-                                                        .rounded_md()
-                                                        .bg(Palette::accent_soft())
-                                                        .px_2()
-                                                        .text_size(px(8.5))
-                                                        .text_color(Palette::accent())
-                                                        .child("TAB"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1()
-                                                        .text_size(px(9.5))
-                                                        .text_color(Palette::muted())
-                                                        .child(label),
-                                                )
-                                            },
-                                        )
-                                        .when_some(
-                                            workspace_search_presentation
-                                                .as_ref()
-                                                .map(|presentation| presentation.secondary.clone()),
-                                            |this, secondary| {
-                                                this.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .overflow_hidden()
-                                                        .text_size(px(9.5))
-                                                        .text_color(Palette::muted())
-                                                        .child(secondary),
-                                                )
-                                            },
-                                        )
-                                        .when_some(
-                                            self.overlay_skill_gui_button(
-                                                &row.item.payload,
-                                                index,
-                                                cx,
-                                            ),
-                                            gpui::ParentElement::child,
-                                        )
-                                    })
-                                    .when(!compact, |this| {
-                                        this.when_some(workspace_search_variant_label, |this, label| {
+                            .child(div().ml_3().flex().items_center().gap_1().when(
+                                minimal,
+                                |this| {
+                                    this.when_some(
+                                        workspace_search_variant_label.clone(),
+                                        |this, label| {
                                             this.child(
                                                 div()
                                                     .rounded_md()
                                                     .bg(Palette::accent_soft())
                                                     .px_2()
-                                                    .py_1()
                                                     .text_size(px(8.5))
                                                     .text_color(Palette::accent())
                                                     .child("TAB"),
@@ -21310,27 +21104,29 @@ impl PaneView {
                                                     .text_color(Palette::muted())
                                                     .child(label),
                                             )
-                                        })
-                                        .child(
-                                            div()
-                                                .rounded_md()
-                                                .bg(badge_background)
-                                                .px_2()
-                                                .py_1()
-                                                .text_size(px(9.5))
-                                                .text_color(badge_foreground)
-                                                .child(row.item.badge.clone()),
-                                        )
-                                        .when_some(
-                                            self.overlay_skill_gui_button(
-                                                &row.item.payload,
-                                                index,
-                                                cx,
-                                            ),
-                                            gpui::ParentElement::child,
-                                        )
-                                    }),
-                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        workspace_search_presentation
+                                            .as_ref()
+                                            .map(|presentation| presentation.secondary.clone()),
+                                        |this, secondary| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .text_size(px(9.5))
+                                                    .text_color(Palette::muted())
+                                                    .child(secondary),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        self.overlay_skill_gui_button(&row.item.payload, index, cx),
+                                        gpui::ParentElement::child,
+                                    )
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if let Some(overlay) = this.overlay.as_mut() {
@@ -21340,16 +21136,6 @@ impl PaneView {
                             }))
                     })),
             )
-            .when(!compact, |this| {
-                this.child(
-                    div()
-                        .px_2()
-                        .pt_2()
-                        .text_size(px(9.5))
-                        .text_color(Palette::faint())
-                        .child(footer),
-                )
-            })
     }
 
     fn render_workspace_search_review(
@@ -26245,14 +26031,6 @@ fn history_display_command(command: &str) -> String {
         .join(" ↵ ")
 }
 
-fn overlay_badge_colors(tone: OverlayBadgeTone) -> (gpui::Rgba, gpui::Rgba) {
-    match tone {
-        OverlayBadgeTone::Neutral => (Palette::surface_muted(), Palette::faint()),
-        OverlayBadgeTone::Bash => (Palette::accent_soft(), Palette::foreground()),
-        OverlayBadgeTone::Zsh => (Palette::block_tint(), Palette::success()),
-    }
-}
-
 fn render_shell_command_preview(command: String, font_family: SharedString) -> impl IntoElement {
     let mut spans = analyze_shell(&command).spans;
     spans.sort_by_key(|span| (span.range.start, span.range.end));
@@ -30197,10 +29975,6 @@ fn directory_change_command(shell: ShellFamily, current: &Path, target: &Path) -
     } else {
         format!("cd {quoted}")
     }
-}
-
-fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
 }
 
 #[cfg(test)]

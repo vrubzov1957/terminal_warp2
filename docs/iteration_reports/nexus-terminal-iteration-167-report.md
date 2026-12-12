@@ -29,13 +29,19 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
    same directory presentation. Evidence: `tmp/visual-167-win-cd4`, and the side-by-side parity
    captures `tmp/visual-167-mac-cd6` (macOS `cd D`) and `tmp/visual-167-win-cdparity2`
    (Windows `cd D` → `Desktop\`, `Dev\`, `Documents\`).
-3. **The big two-line picker is gone — done.** `Cmd+T` used to paint a 42 pt card with a
-   `Files and directories` title, a hint line, per-row badges and an absolute path under each
-   entry. `OverlayKind::Files` now shares the compact geometry: 28 pt rows, terminal font, the
-   inset filter field, no header, no footer, no badges. Evidence: macOS
-   `tmp/visual-167-mac-quickopen2` and Windows `tmp/visual-167-win-quickopen`, which render the
-   same list for the same shortcut.
-4. **The file-browser fallback is gone — done.** When a prefix matched nothing, Tab handed the user
+3. **The big two-line card is gone from every list — done.** `Cmd+T`, the internal commands and
+   the skills list used to paint a 42/48 pt card with a title, a hint line, per-row badges and an
+   absolute path under each entry. All of them now share the compact geometry: 28 pt rows,
+   terminal font, the inset filter field, no header, no footer, no badges. The wide-card
+   renderer, its `title`/`footer` text and `overlay_badge_colors` are deleted. Evidence: macOS
+   `tmp/visual-167-mac-quickopen2` and Windows `tmp/visual-167-win-quickopen` for the picker;
+   `tmp/visual-167-mac-commands4` for `/skill` with the `skills` feature on.
+4. **A slash stays inert without the skills runtime — done.** `INTERNAL_COMMANDS` holds only
+   `/skill` and is compiled only with the opt-in `skills` feature, so the product build opened an
+   empty popup on `/`. `open_internal_commands` and `refresh_internal_commands` return immediately
+   when the list is empty. Evidence: `tmp/visual-167-mac-slash-noskills` (typing `/s` leaves the
+   draft and paints nothing) versus `tmp/visual-167-mac-commands4` (feature on, one compact row).
+5. **The file-browser fallback is gone — done.** When a prefix matched nothing, Tab handed the user
    the grey `Files and directories` browser, whose recursive scan listed
    `20221107_xelis_kt\lru_kt\…\Bin-w32\*.dll`-style nested paths for `cd ne` on Windows. That
    was the whole visible difference from macOS. `CompletionBatch::fallback_to_files`,
@@ -43,17 +49,17 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
    compact list now shows a muted `No matches` row in a reserved row height. Evidence:
    `tmp/visual-167-win-cdlist` (`cd ` + `D` in an empty profile → `No matches`, no browser) and
    `tmp/visual-167-win-cdparity2`.
-5. **`cd` stays on the first level — done.** A directories-only slot scans depth 1 for both Tab and
+6. **`cd` stays on the first level — done.** A directories-only slot scans depth 1 for both Tab and
    explicit triggers, and a lone directory is not auto-accepted, so `cd ` lists `AppData\` instead
    of entering it. Accepting a row still inserts only the child name after the typed prefix.
    Evidence: `tmp/visual-167-win-cd4` (the draft stays `cd ` with the first-level list open),
    `tmp/visual-167-mac-cd5`, `cd_completion_stays_shallow_even_for_an_explicit_trigger` and
    `directories_only_tab_keeps_a_lone_directory_on_the_first_level`. Decision: ADR-0080.
-6. **One overlay per Tab — done.** A single Tab keystroke can reach both the capture handler and the
+7. **One overlay per Tab — done.** A single Tab keystroke can reach both the capture handler and the
    input action. A second open request within 50 ms is ignored instead of replacing the overlay and
    starting a duplicate filesystem scan. Evidence: the 50 ms guard around `completion_open_at`;
    the macOS and Windows runs each log one `completion overlay opened` line per Tab.
-7. **Windows window controls return in vertical mode — done.** Vertical tabs replace the top bar,
+8. **Windows window controls return in vertical mode — done.** Vertical tabs replace the top bar,
    which used to remove the native caption buttons. A slim 30 pt caption band now sits above the
    rail and content, built from the same `windows_caption_buttons(zoom)` and `WindowControlArea`
    hit-testing as the horizontal bar. It is Windows-only, hidden in fullscreen, and macOS paints
@@ -61,17 +67,17 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
    minimize, maximize and close above the rail). The button clicks are not covered — see Status:
    injected input cannot drive GPUI's `WindowControlArea` hit test, and the horizontal bar fails
    the same control experiment (`tmp/visual-167-win-closehoriz2`).
-8. **Vertical right-click opens the tab menu — done.** The vertical row now installs the same
+9. **Vertical right-click opens the tab menu — done.** The vertical row now installs the same
    `on_mouse_down(MouseButton::Right, …)` handler as the horizontal pill, so it opens the shared tab
    menu (new tab, close, close others/right, colour) anchored at the pointer. Tab tooltips are
    suppressed while `tab_menu` is open. Evidence: `tmp/visual-167-win-vert/app-0121.png` and the
    menu captures in `tmp/visual-167-win-color8`.
-9. **Vertical custom colour is icon-only — done.** The vertical row's `border_color` no longer reads
+10. **Vertical custom colour is icon-only — done.** The vertical row's `border_color` no longer reads
    `TabColor::tint()`; the selected/inactive border pair is the same as the horizontal strip and the
    colour tints the leading icon through `tab_icon_color`. Evidence:
    `tmp/visual-167-win-color8/app-0190.png` (blue Ocean icon, no coloured outline) and the
    static-validator rule that forbids `let tint = color.tint();`.
-10. **Visual harness — done.** `type:\s` types a space, so `type:cd\s` survives the script's line
+11. **Visual harness — done.** `type:\s` types a space, so `type:cd\s` survives the script's line
    trim and reaches the composer with its trailing separator. The harness log keeps
    `nexus::completion=debug` for the open/focus line.
 
@@ -80,7 +86,7 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 | Path | Type | What changed and why |
 |---|---|---|
 | `crates/nexus-ergonomics/src/lib.rs` | modified | `CompletionBatch::directories_only`; depth-1 scan for directories-only slots; `fallback_to_files` and `falls_back_to_files` removed; tests `cd_completion_stays_shallow_even_for_an_explicit_trigger` and `directories_only_slots_scan_directories_without_a_second_surface` |
-| `crates/nexus-ui/src/pane.rs` | modified | Filter-row focus wrapper and accent ring, click-to-focus, 50 ms duplicate-open guard, `single_tab_match_is_acceptable` and its test, `No matches` placeholder with a reserved row, removal of the `open_files` fallback, compact geometry for the `Cmd+T` picker, retained open/focus debug line |
+| `crates/nexus-ui/src/pane.rs` | modified | Filter-row focus wrapper and accent ring, click-to-focus, 50 ms duplicate-open guard, `single_tab_match_is_acceptable` and its test, `No matches` placeholder with a reserved row, removal of the `open_files` fallback, one compact geometry for every list (wide card, title, footer and badge palette deleted), inert slash without the `skills` feature, retained open/focus debug line |
 | `crates/nexus-ui/src/workspace.rs` | modified | `windows_vertical_caption_band`, vertical right-click handler, removal of the vertical border tint, tooltip suppression while the tab menu is open |
 | `crates/nexus-app/src/main.rs` | modified | Visual-harness `type:\s` space escape |
 | `scripts/visual_test.py` | modified | Keeps the `nexus::completion` debug target in the harness log |
@@ -128,6 +134,8 @@ being known-broken; minimize, maximize and the fullscreen hide are still unverif
 | macOS visual `tmp/visual-167-mac-cd6` | passed | Reference capture for the same command: `dev-docs/`, `dist/`, `docs/` |
 | macOS visual `tmp/visual-167-mac-quickopen2` | passed | `Cmd+T` renders the compact one-line list instead of the two-line card |
 | Windows visual `tmp/visual-167-win-quickopen` | passed | `Ctrl+T` renders the same compact list |
+| macOS visual `tmp/visual-167-mac-commands4` | passed | `/` with the `skills` feature renders one compact `/skill` row |
+| macOS visual `tmp/visual-167-mac-slash-noskills` | passed | `/s` without the feature paints nothing and keeps the draft |
 | Windows visual `tmp/visual-167-win-vert` | passed | Caption band with minimize/maximize/close above the rail; right-click opens the tab menu |
 | Windows visual `tmp/visual-167-win-close2` | passed (paint only) | Band drawn above the rail; the injected click on close does not reach GPUI's `WindowControlArea` hit test |
 | Windows control experiment `tmp/visual-167-win-closehoriz2` | no-op | The same injected click on the horizontal bar's close button also does nothing, so the method cannot verify native caption buttons |

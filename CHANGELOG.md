@@ -12,10 +12,15 @@
   listed `...\\Bin-w32\\*.dll`-style nested paths for `cd ne`. The fallback is gone from the code:
   the compact completion list stays, with a muted `No matches` row and a reserved row height, so
   an empty result explains itself instead of switching surfaces.
-- **`Cmd+T` uses the same compact list.** The quick-open picker no longer paints the big two-line
-  card with a title, hint, per-row badge and absolute path. It renders one 28 pt row per entry in
-  the terminal font, inside the same inset filter field, on macOS and Windows alike. Only the
-  internal-command and skills lists keep the wider two-line rows.
+- **Every list above the composer is one compact strip.** The quick-open picker, the internal
+  commands and the skills list no longer paint the big two-line card with a title, hint, per-row
+  badge and absolute path. Each renders one 28 pt row per entry in the terminal font, inside the
+  same inset filter field, on macOS and Windows alike. The wide-card renderer, its title/footer
+  text and the badge palette are gone.
+- **A slash does nothing without the skills runtime.** `/skill` is the only internal command and it
+  is compiled only with the opt-in `skills` feature; the product build had an empty list and a
+  slash still opened an empty popup. `open_internal_commands` and `refresh_internal_commands` now
+  return immediately when the list is empty, so the draft keeps the slash and nothing dead opens.
 - **`cd` stays on the first level.** A directories-only argument slot scans only depth 1, even for
   a non-Tab trigger, and a lone directory is no longer auto-accepted, so `cd ` lists `AppData\`
   instead of entering it and showing `AppData\Local\…`. Accepting a row still inserts only the

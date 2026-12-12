@@ -42,10 +42,13 @@ Two independent rules produced the symptom:
    showed `…\Bin-w32\*.dll` under `cd ne`. `CompletionBatch::fallback_to_files` and the
    `open_files` call are gone: an empty result keeps the compact list and renders one muted
    `No matches` row in a reserved row height.
-6. **The quick-open picker uses the same presentation.** `OverlayKind::Files` (`Cmd+T`/`Ctrl+T`)
-   shares the compact 28 pt row geometry, the inset filter field and the placeholder, so there is
-   one visual language for "pick a path" on both platforms. Only the internal-command and skills
-   lists keep the wider two-line rows.
+6. **Every list uses the same presentation.** `OverlayKind::Files` (`Cmd+T`/`Ctrl+T`), the
+   internal commands and the skills list share the compact 28 pt row geometry, the inset filter
+   field and the placeholder, so there is one visual language for a list above the composer on
+   both platforms. The wide-card renderer and its badge palette are deleted.
+7. **A feature that ships no items paints nothing.** `INTERNAL_COMMANDS` contains only `/skill`
+   and exists only with the opt-in `skills` feature, so the slash handler now returns early when
+   the list is empty instead of opening an empty popup.
 
 ## Alternatives
 
