@@ -85,10 +85,12 @@ without touching the TUI trackpad path.
 | 2026-12-12 | Scrollbar thumb drag | pass | `tmp/visual-171-C`: item 78 offset 0, first `y=79.0`, all grid-aligned |
 | 2026-12-12 | Resize 900×703 | pass | `tmp/visual-171-D`: viewport `565.5 = 39 × 14.5`, content bottom-aligned, top `151.5 = 79 + 5 × 14.5` |
 | 2026-12-12 | Before/after visual | pass | `tmp/visual-171-before-command-cut.png` (half `$ cd ..`) vs `tmp/visual-171-after-no-command-fragment.png` (blank gap row, then whole `1..`) |
+| 2026-12-12 | `./scripts/check.sh` | pass | `tmp/check-171b.log`, `CHECK=0` |
+| 2026-12-12 | macOS package at `ea0fd6d` | pass | `PKG=0`, 19 verify checks, `dist/Nexus-Terminal-macos-unsigned.zip` (41.1 MiB) |
+| 2026-12-12 | Windows package at `ea0fd6d` (via SSH) | pass | `WINPKG=0`, 16 verify checks, `dist/Nexus-Terminal-windows-portable.zip` (40.3 MiB) |
 
 ## 8. Current state
 
-- Code, harness option, tests and docs are implemented; the working tree contains the iteration-171
-  changes.
-- `scripts/check.sh` and both platform packages are rebuilt from the final code commit; the report
-  records the exact results.
+- Code commit `ea0fd6d`; docs follow-up `86fd761` records the text-row note in ADR-0086 and the 170
+  report. Both platform packages were built from `ea0fd6d`; the docs commit does not change code.
+- `./scripts/check.sh` passed (`CHECK=0`); both trees are clean after the final pull.

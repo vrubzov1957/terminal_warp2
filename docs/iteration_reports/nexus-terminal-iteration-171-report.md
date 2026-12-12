@@ -86,8 +86,8 @@ unchanged.
 | Scrollbar thumb drag | passed | `tmp/visual-171-C`: item 78 offset 0, first `y=79.0`, every `y` and `h` is a multiple of 14.5 |
 | Resize 900×703 | passed | `tmp/visual-171-D`: viewport `565.5 = 39 × 14.5`, top `151.5 = 79 + 5 × 14.5`, all item heights whole rows |
 | Before/after visual | passed | `tmp/visual-171-before-command-cut.png` (half `$ cd ..`) vs `tmp/visual-171-after-no-command-fragment.png` (blank gap row, then whole `1..`) |
-| macOS package (`main` @ final code commit) | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` |
-| Windows package (via SSH, `main` @ final code commit) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` |
+| macOS package (`main` @ `ea0fd6d`) | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (43,088,601 bytes / 41.1 MiB) |
+| Windows package (via SSH, `main` @ `ea0fd6d`) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` (42,298,422 bytes / 40.3 MiB) |
 
 **Pre-existing errors:** none; `check.sh` passed on the first run of this iteration.
 
