@@ -2654,6 +2654,34 @@ def iteration_170_contracts() -> None:
         fail("iteration-170 contract: ADR-0086 disappeared")
 
 
+def iteration_171_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        # Command text starts on a whole row: the status band, then the command rows, then a
+        # whole-row gap. No half-row padding may move text off the scroll grid.
+        "fn block_header_command_top",
+        "fn block_header_command_height",
+        "const TIMELINE_BLOCK_COMMAND_GAP_ROWS: u32 = 1;",
+        "let command_top = bounds.origin.y + block_header_command_top(chrome_row);",
+        "fn iteration_171_block_text_rows_start_on_the_row_grid",
+        # The startup title is one whole row, not a centered line inside a two-row band.
+        "fn virtual_startup_header_height",
+    ):
+        if marker not in pane:
+            fail(f"iteration-171 contract: pane marker lost ({marker!r})")
+    for forbidden in (
+        # The old half-row command padding and its centering must not come back.
+        "+ chrome_row * 0.5",
+        "command_visual_rows).unwrap_or(u16::MAX)) + 1.0",
+    ):
+        if forbidden in pane:
+            fail(f"iteration-171 contract: half-row command offset returned ({forbidden!r})")
+    if not (
+        ROOT / "docs/adr/0087-line-mode-text-rows-share-the-scroll-grid.md"
+    ).is_file():
+        fail("iteration-171 contract: ADR-0087 disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2693,6 +2721,7 @@ def main() -> int:
     iteration_168_contracts()
     iteration_169_contracts()
     iteration_170_contracts()
+    iteration_171_contracts()
     packaging_contracts()
     rust_source_sanity()
     required_assets()

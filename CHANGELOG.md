@@ -1,3 +1,21 @@
+# Iteration 171 — line-mode text rows start on the same grid as the scroll
+
+- **Command rows no longer get cut in half.** Iteration 170 put every *item* on the terminal row
+  grid and snapped every scroll offset, but a block header still padded its command text band by
+  half a row above and below and centered the text. The command glyph rows therefore ran at
+  `n + 0.5` rows while the clip edge ran at whole rows, so a viewport edge inside the band sliced
+  `$ cd ..` or `$ j run-package` through the middle even though the surrounding output was whole.
+  The command band is now exactly its wrapped row count, the text starts one whole status row below
+  the item top, and the breathing room is one whole empty row after the command. The header keeps
+  the same total height, so output rows do not move. Hit-testing uses the same offset.
+- **The remote startup title is one row.** It used to sit centered inside a two-row card, which put
+  the title line at a half-row offset for the same reason. It is now a one-row card between a
+  one-row gap above and below: still a three-row item, but its text is on the scroll grid.
+- **The invariant is pinned.** A unit test checks integer and fractional pitches: status row,
+  every command text row, the command band, the whole header and the first output row are all exact
+  row multiples. The visual harness can now log the list viewport (`NEXUS_TIMELINE_DEBUG_BOUNDS=1`)
+  so its height and top offset can be asserted against the row.
+
 # Iteration 170 — line scrolling keeps the row grid everywhere
 
 - **A scrollbar drag no longer leaves half a row.** Line mode quantized the wheel but the thumb

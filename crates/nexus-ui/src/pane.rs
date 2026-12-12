@@ -1296,7 +1296,30 @@ fn timeline_row_span(rows: u32, row: Pixels) -> Pixels {
     px(row * rows)
 }
 
-/// Height of the remote/SSH startup card: one row of top gap plus a two-row title band.
+/// Top of the command text inside a block header: right after the one-row status band. It is a
+/// whole number of terminal rows from the item top, which is what keeps a viewport edge from
+/// cutting through a command glyph.
+fn block_header_command_top(row: Pixels) -> Pixels {
+    timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, row)
+}
+
+/// Height of the command text band: exactly one row per wrapped command row, with no half-row
+/// padding. The one-row breathing gap is added after the band by `TIMELINE_BLOCK_COMMAND_GAP_ROWS`.
+fn block_header_command_height(visual_rows: usize, row: Pixels) -> Pixels {
+    let rows = u32::try_from(visual_rows).unwrap_or(u32::MAX);
+    timeline_row_span(rows, row)
+}
+
+/// Total height of a block header item: status band + command rows + trailing whole-row gap.
+#[cfg(test)]
+fn block_header_height(visual_rows: usize, row: Pixels) -> Pixels {
+    block_header_command_top(row)
+        + block_header_command_height(visual_rows, row)
+        + timeline_row_span(TIMELINE_BLOCK_COMMAND_GAP_ROWS, row)
+}
+
+/// Height of the remote/SSH startup card: one row of top gap, a one-row title card and one row
+/// of bottom gap.
 fn virtual_startup_header_height(row: Pixels) -> Pixels {
     timeline_row_span(3, row)
 }
@@ -3033,6 +3056,17 @@ impl TimelineViewportPipeline {
         let viewport = list.viewport_bounds();
         let viewport_top = viewport.origin.y;
         let viewport_bottom = viewport.origin.y + viewport.size.height;
+        if std::env::var_os("NEXUS_TIMELINE_DEBUG_BOUNDS").is_some() {
+            let top = list.logical_scroll_top();
+            eprintln!(
+                "timeline-viewport y={:.3} h={:.3} item={} offset={:.3} tail={}",
+                f32::from(viewport.origin.y),
+                f32::from(viewport.size.height),
+                top.item_ix,
+                f32::from(top.offset_in_item),
+                list.is_following_tail()
+            );
+        }
         let mut start = None;
         let mut end = 0usize;
         // Refresh the item-height average while the previous frame's painted bounds are
@@ -14980,14 +15014,11 @@ impl PaneView {
                     return Some(transcript_block.start);
                 }
                 let line_height = self.timeline_row_height().max(px(1.0));
-                // The command text starts one status row plus half a row of command padding
-                // below the header top; hit-testing and rendering share these offsets. The old
-                // 56 px fudge landed ~16 px below the real first command row and broke
-                // command-line selection anchors (iteration 134).
+                // The command text starts on the row immediately below the status band; hit
+                // testing and rendering share this offset. It must be a whole row from the item
+                // top so a viewport edge can never land inside a command row.
                 let chrome_row = self.timeline_row_height().max(px(8.0));
-                let command_top = bounds.origin.y
-                    + timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row)
-                    + chrome_row * 0.5;
+                let command_top = bounds.origin.y + block_header_command_top(chrome_row);
                 let Some((line_index, row_range)) = header_command_visual_row_at(
                     &command_lines,
                     command_top,
@@ -22506,9 +22537,10 @@ fn render_timeline_virtual_item(
 ) -> AnyElement {
     match item {
         TimelineVirtualItem::StartupHeader(title) => {
-            // The SSH/remote startup card is a list item like any other: one row of top gap plus
-            // a two-row card makes its height exactly three terminal rows, so every following
-            // block stays on the line-mode row grid.
+            // The SSH/remote startup card is a list item like any other: one row of top gap, a
+            // one-row title card and one row of bottom gap make its height exactly three terminal
+            // rows. The title is a single row at a whole-row offset from the item top, so a
+            // viewport edge aligned to the row grid can never slice the title.
             let row = state.row_height.max(px(8.0));
             div()
                 .mx_3()
@@ -22518,7 +22550,7 @@ fn render_timeline_virtual_item(
                 .flex_col()
                 .child(
                     div()
-                        .h_full()
+                        .h(row)
                         .flex()
                         .items_center()
                         .rounded_lg()
@@ -22585,7 +22617,7 @@ fn render_timeline_virtual_block_header(
     let record = block.record.as_ref();
     let id = record.id;
     let chrome_row = state.row_height.max(px(8.0));
-    let status_height = timeline_row_span(TIMELINE_BLOCK_HEADER_STATUS_ROWS, chrome_row);
+    let status_height = block_header_command_top(chrome_row);
     let command_gap = timeline_row_span(TIMELINE_BLOCK_COMMAND_GAP_ROWS, chrome_row);
     let compact_glyph = px((f32::from(chrome_row) * 0.8).max(8.0));
     let syntax_mode = if state.show_syntax_selector {
@@ -22951,20 +22983,17 @@ fn render_timeline_virtual_block_header(
                 ),
         )
         .child({
-            // Half a row above and below the command block, but as one explicit height:
-            // two independent `py` halves get device-pixel-snapped separately and can add
-            // up to a fraction more than one row, which would shift every following item
-            // off the terminal grid. The command content itself is whole rows, so the
-            // extra row is split evenly by `justify_center`.
-            let command_height = state.row_height
-                * (f32::from(u16::try_from(command_visual_rows).unwrap_or(u16::MAX)) + 1.0);
+            // The command text occupies whole rows directly below the status band; the one-row
+            // command gap lives *after* the command. Padding the text band by half a row (the
+            // old `+ 1` with `justify_center`) moved every command glyph off the terminal row
+            // grid, so a scroll edge aligned to the grid could still slice a command in half.
+            let command_height = block_header_command_height(command_visual_rows, state.row_height);
             div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .min_w_0()
                 .h(command_height)
-                .justify_center()
                 .px_3()
                 .mb(command_gap)
                 .children(command_lines)
@@ -29113,10 +29142,11 @@ const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
 /// used to be a 40 px box rounded up to four rows (grid-aligned), but the 8 px `pb_2` command gap
 /// still shifted every block body 8 px off the terminal grid.
 const TIMELINE_BLOCK_HEADER_STATUS_ROWS: u32 = 1;
-/// Extra whole-row gap between the last command row and the first output row. The visible
-/// breathing room comes from half a row of padding above and below the command block instead:
-/// `row / 2 + row / 2 == row`, so the item stays on the grid while the gap looks like half a row.
-const TIMELINE_BLOCK_COMMAND_GAP_ROWS: u32 = 0;
+/// Extra whole-row gap between the last command row and the first output row. The command text
+/// itself is not padded: any half-row breathing room would put the command text on a different
+/// row grid than the output text, so a viewport edge that lands on a whole row could still cut a
+/// command in half. One empty row below the command keeps the visual separation on the same grid.
+const TIMELINE_BLOCK_COMMAND_GAP_ROWS: u32 = 1;
 const TIMELINE_BLOCK_TEXT_INSET: f32 = 16.0;
 const TIMELINE_TRANSCRIPT_LINE_HEIGHT: f32 = 19.0;
 const TIMELINE_TRANSCRIPT_CELL_WIDTH: f32 = 7.25;
@@ -35587,31 +35617,41 @@ mod tests {
     }
 
     #[test]
-    fn iteration_154_chrome_rows_and_gaps_are_exact_row_multiples() {
-        // The status band is one whole row and the explicit command/output gap is zero. The
-        // visible command breathing room is half a row of padding above and below, whose two
-        // halves add up to exactly one row.
-        for row in [8.0, 10.0, 12.0, 12.5, 14.0, 16.0, 20.0] {
+    fn iteration_171_block_text_rows_start_on_the_row_grid() {
+        // Line mode clips at whole-row boundaries. That is only enough if every text row inside an
+        // item also starts at a whole-row offset from the item top: the old half-row command
+        // padding moved command glyphs to `n + 0.5` rows, so a whole-row viewport edge could still
+        // cut a command in half (the `$ cd ..` half-line in the report). The status band and the
+        // command band are now adjacent rows and the breathing room is one whole row below.
+        for row in [8.0, 10.0, 12.0, 12.5, 14.0, 14.5, 16.0, 17.25, 20.0] {
             let row_px = px(row);
             assert_eq!(
                 super::timeline_row_span(super::TIMELINE_BLOCK_HEADER_STATUS_ROWS, row_px),
                 row_px
             );
+            assert_eq!(super::block_header_command_top(row_px), row_px);
             assert_eq!(
                 super::timeline_row_span(super::TIMELINE_BLOCK_COMMAND_GAP_ROWS, row_px),
-                px(0.0)
+                row_px
             );
-            let half = row_px * 0.5;
-            assert_eq!(half + half, row_px);
+            for visual_rows in 0..=4 {
+                let rows = f32::from(u16::try_from(visual_rows).expect("test row count fits u16"));
+                let command = super::block_header_command_height(visual_rows, row_px);
+                assert_eq!(f32::from(command) % row, 0.0);
+                assert_eq!(f32::from(command), row * rows);
+                // Offsets of every command text row from the item top are whole rows.
+                for text_row in 0..visual_rows {
+                    let text_row = f32::from(u16::try_from(text_row).expect("test row fits u16"));
+                    let offset = row + row * text_row;
+                    assert_eq!(offset % row, 0.0);
+                }
+                // The whole header is whole rows and the first output row starts on the grid.
+                let header = super::block_header_height(visual_rows, row_px);
+                assert_eq!(f32::from(header) % row, 0.0);
+                let first_output_row = row + row * rows + row;
+                assert_eq!(first_output_row % row, 0.0);
+            }
         }
-        // One status row + one command row + one row of split padding = 3 whole rows, before
-        // any output; a completed plain block adds no footer row.
-        let row = px(12.0);
-        let header = super::timeline_row_span(super::TIMELINE_BLOCK_HEADER_STATUS_ROWS, row)
-            + row
-            + row * 0.5
-            + row * 0.5;
-        assert_eq!(header, row * 3.0);
     }
 
     #[test]

@@ -1155,6 +1155,13 @@ def main() -> int:
     )
     parser.add_argument("--wait", type=float, default=8.0, help="seconds before the first screenshot")
     parser.add_argument(
+        "--seed-config",
+        help=(
+            "copy this TOML into the isolated profile as config.toml before launch; "
+            "use it to exercise a non-default font size, line height or scroll mode"
+        ),
+    )
+    parser.add_argument(
         "--screenshot",
         action="append",
         default=[],
@@ -1317,6 +1324,14 @@ def main() -> int:
         isolated_git_ignore = home / ".config" / "git" / "ignore"
         isolated_git_ignore.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(real_git_ignore, isolated_git_ignore)
+    if args.seed_config:
+        seed_config = Path(args.seed_config).expanduser().resolve()
+        if not seed_config.is_file():
+            print(f"[visual-test] missing --seed-config file: {seed_config}", file=sys.stderr)
+            return 2
+        target_config = app_config_dir(home) / "config.toml"
+        target_config.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(seed_config, target_config)
     shim_dir = out / "bin"
     if shim_dir.exists():
         shutil.rmtree(shim_dir)
