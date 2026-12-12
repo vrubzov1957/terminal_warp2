@@ -20821,8 +20821,20 @@ impl PaneView {
         } else {
             None
         };
-        let empty_minimal =
-            minimal && overlay.picker.ranked.is_empty() && workspace_search_placeholder.is_none();
+        // Tab completion keeps its panel instead of collapsing: the filter field is the surface
+        // the user is typing into, so an empty card with no explanation reads as a broken list.
+        // Directories-only commands land here whenever the typed prefix matches no first-level
+        // directory, which used to hand the user the deep file browser instead.
+        let completion_placeholder = if overlay.picker.kind == OverlayKind::Completion
+            && overlay.picker.ranked.is_empty()
+            && !overlay.picker.loading
+        {
+            Some("No matches")
+        } else {
+            None
+        };
+        let placeholder = workspace_search_placeholder.or(completion_placeholder);
+        let empty_minimal = minimal && overlay.picker.ranked.is_empty() && placeholder.is_none();
         // Tab completion shares the compact single-line geometry of the composer-attached
         // selectors (Cmd+T quick open, command history): one row per candidate, no header,
         // footer or two-sided badges. It keeps its own filter input because the completion
@@ -21098,7 +21110,7 @@ impl PaneView {
                     .h(px(viewport_height))
                     .id("overlay-scroll")
                     .overflow_hidden()
-                    .when_some(workspace_search_placeholder, |this, placeholder| {
+                    .when_some(placeholder, |this, placeholder| {
                         this.child(
                             div()
                                 .flex()
