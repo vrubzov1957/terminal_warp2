@@ -5,449 +5,156 @@
 <h1 align="center">Nexus Terminal</h1>
 
 <p align="center">
-  <strong>Настоящий shell. Нативный UX. Никакой войны с вашими привычками.</strong><br>
-  Local-first терминал на Rust и GPUI для тех, кто любит CLI и не хочет превращать его в веб-приложение с задержкой между мыслью и символом на экране.
+  <strong>A native terminal and multiplexer for people who live in the shell.</strong><br>
+  Warp-style command blocks and a native composer on a real PTY, with a persistent local daemon so sessions survive the window.
 </p>
 
 <p align="center">
-  macOS first · Rust · GPUI · real PTY · block terminal · native composer · SSH/SFTP · local Cactus · Luau Skills
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms: macOS and Windows">
+  <img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99">
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.webp" alt="Nexus Terminal — основное окно" width="920">
+  <img src="assets/screenshot.webp" alt="Nexus Terminal" width="920">
 </p>
 
-> **Статус:** активная разработка. Основной блокирующий target — macOS 14+ / Apple Silicon. Базовый terminal + native ergonomics уже являются главным daily-driver фокусом; SSH, AI/MCP и Skills развиваются как отдельные слои и не должны ломать терминал, если выключены или недоступны.
+Nexus Terminal is a native desktop app for macOS and Windows. It keeps the shell you already
+use — zsh, bash, aliases, `.zshrc`, Git, ssh, tmux, Claude Code, Codex CLI — and rebuilds the
+surface around it: semantic command blocks, a native composer, persistent sessions and a
+scriptable CLI.
 
----
+It is local-first by design. The terminal, input, history, highlighting and local services do
+not depend on an account or a cloud. AI, MCP and Skills are optional layers, not the critical
+path.
 
-## 🌵 Что это вообще такое?
+## Why Nexus
 
-**Nexus Terminal** — нативная рабочая среда поверх настоящего UNIX terminal stack.
+- **Command blocks.** Every command has output, exit code, duration, CWD and lifecycle
+  metadata, projected from the same PTY session rather than from a second terminal truth.
+- **A real composer.** Multiline input, session history, fuzzy `Ctrl+R`, a path picker,
+  completion and ghost suggestions live in a native editor until you press `Enter`.
+- **Persistent sessions.** A local daemon owns PTYs and the terminal model. Close the window,
+  reopen it, and the shells are still there. The same protocol powers the `nexus` CLI.
+- **A terminal you can script.** `nexus` can list, attach, capture, send and wait on sessions,
+  and remote sessions run through your existing OpenSSH setup.
+- **Optional intelligence.** Cactus command tips, MCP and Luau Skills are off by default and
+  fail independently of the terminal core.
 
-Он не придумывает собственную shell, не просит забыть ваши aliases, `.zshrc`, Git, `ssh`, `tmux`, `fzf`, Claude Code или Codex CLI. Вместо этого Nexus старается сделать привычный CLI **быстрее, понятнее и удобнее**, оставив владельцем исполнения реальный shell.
+## What it does
 
-Идея простая:
+| Area | Details |
+|---|---|
+| Terminal | Real PTY; `alacritty_terminal` behind a Nexus VT seam; optional Ghostty backend; OSC 7/133/633; bounded scrollback and event-driven rendering |
+| Blocks | Command, output, exit code, duration, CWD and lifecycle, with OSC-based boundaries |
+| Composer | Multiline, AutoGrow, history, fuzzy `Ctrl+R`, `Ctrl+T` path picker, `Ctrl+Space` completion, ghost suggestions, command/path highlighting |
+| Sessions | `nexus-daemon` owns PTYs and the VT model; GUI and CLI attach by stable pane key; detach and reattach without killing shells |
+| Search | SQLite/WAL/FTS5 history, Quick Open (`Cmd+P`), workspace search, ripgrep-style local paths |
+| Git | Read-only review of staged, unstaged and untracked changes |
+| SSH | System OpenSSH + ControlMaster; saved hosts, SFTP, Remote Edit, forwarding |
+| Workspaces | `.nexus/workspace.toml`; stable identity, tabs, drafts and a deterministic startup environment |
+| Optional | Cactus tips, MCP, Luau Skills — typed boundaries and permissions, never required for the terminal |
+
+## Architecture
 
 ```text
-ваши пальцы
-    ↓
-native composer
-    ↓
-реальный shell / PTY
-    ↓
-authoritative terminal state
-    ↓
-семантические blocks + history + search + Git + SSH + optional intelligence
+GPUI app ── nexus-client ── nexus-ipc (CBOR) ── nexus-daemon
+   │                                              ├─ PTY + authoritative VT model
+   └── nexus CLI (same protocol)                   ├─ projection / command blocks
+                                                   └─ output store (SQLite, paged)
+
+SSH: system OpenSSH + ControlMaster; remote daemon over `ssh -L` + static helper.
 ```
 
-Shell остаётся shell. `Enter` всё ещё означает «выполнить». А если выключить AI, приложение не впадает в экзистенциальный кризис. 🙂
+The workspace is split by responsibility rather than by UI screen: terminal, session, domain,
+UI, history, ergonomics, SSH, search, Git, AI, MCP and Skills are separate crates. Domain and
+terminal crates do not depend on GPUI; persistence and projection live in their own crates.
 
----
+More: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/adr/`](docs/adr/).
 
-## ⚡ Зачем Nexus
+## Platforms
 
-### Не заменить CLI — убрать трение вокруг него
-
-Мы считаем, что сильная сторона терминала — **неблокирующий рабочий поток**. Поэтому улучшения должны помогать, а не становиться новым обязательным ритуалом.
-
-- **Не меняем привычный workflow.** Ваши команды, shell-конфиги, aliases, functions и CLI-программы остаются вашими.
-- **Не вставляем сеть в critical path.** Terminal input, PTY, history, highlighting и основные локальные сервисы не должны зависеть от облака.
-- **Не исполняем «за вас» без спроса.** Suggestions, Cactus, history и completion сначала вставляют/предлагают текст. Выполнение остаётся отдельным действием пользователя.
-- **Не создаём второй terminal truth.** Blocks — это семантическая проекция той же PTY-сессии, а не отдельные мини-терминалы внутри карточек.
-- **Не делаем shell lookup на каждый символ.** Никаких `which`, `command -v` или subprocess-per-keystroke в hot path подсветки.
-- **Не заставляем выбирать между красиво и быстро.** Renderer, input и async-сервисы проектируются вокруг bounded work, cancellation и stale-result protection.
-
-Главная метрика здесь довольно человеческая: **как мало времени проходит между “я хочу сделать X”, нажатием клавиши и реакцией программы**.
-
----
-
-## ✨ Что уже умеет Nexus
-
-### 🖥️ Настоящий terminal core
-
-- постоянные local shell sessions через PTY;
-- authoritative terminal state на базе `alacritty_terminal`;
-- совместимость с обычным terminal flow, включая foreground programs и alternate screen;
-- semantic command blocks: команда, output, exit code, duration, CWD и lifecycle metadata;
-- OSC 7 / OSC 133 / versioned Nexus integration для точных границ block lifecycle;
-- bounded queues, scrollback и event-driven rendering вместо бездумной перерисовки всего transcript;
-- tabs, восстановление контекста и безопасное создание **новой** session вместо притворного «воскрешения» старого процесса.
-
-### ⌨️ Native composer без захвата shell
-
-Draft до `Enter` принадлежит Nexus editor, исполнение — реальному shell.
-
-- multiline input и AutoGrow;
-- `Shift+Enter` для новой строки;
-- история текущей session через `↑ / ↓`;
-- fuzzy history через `Ctrl+R`;
-- file/path picker через `Ctrl+T`;
-- completion popup через `Ctrl+Space`;
-- ghost suggestions из history/context;
-- нативная подсветка команды, subcommand и существующих путей;
-- aliases, shell functions, builtins и environment catalog загружаются из **реального пользовательского shell**, а не из приближённого списка;
-- Git context рядом с prompt;
-- editor остаётся отзывчивым даже пока shell ещё завершает startup: писать draft можно сразу, а PTY submission ждёт подтверждённого prompt.
-
-### 🎨 Semantic highlighting без цирка на hot path
-
-Nexus различает, например:
-
-- 🟢 существующую команду / alias / live prefix;
-- 🔴 подтверждённо отсутствующую команду;
-- 🩵 subcommand;
-- 🌿 существующий filesystem path;
-- обычные args/options оставляет нейтральными.
-
-Dynamic/unknown состояния не должны краситься в ошибку просто потому, что Nexus чего-то ещё не знает.
-
-### 🌵 Cactus — командный ассистент, а не автопилот
-
-Cactus сфокусирован на одном сценарии: **помочь получить CLI-команду, не вырывая пользователя из composer**.
-
-- локальный Cactus/Needle path для поддерживаемых запросов;
-- bounded semantic recipes и локальная проверка результата;
-- tip появляется рядом с полем ввода и **не выполняется автоматически**;
-- изменение draft мгновенно делает старый ответ stale;
-- automatic tips остаются локальными;
-- опциональный online fallback вызывается только явно (`Ctrl+Y`) и только если пользователь сам настроил provider profile;
-- Private mode и runtime guards ограничивают контекст, где подсказки вообще допустимы.
-
-То есть Cactus — это «подскажи команду», а не «держи root и удиви меня».
-
-### 🔎 History, Search и Omnibox
-
-- SQLite/WAL/FTS5 history с bounded retention и privacy controls;
-- отдельные draft'ы Shell и Workspace Search;
-- `Cmd+P` — Quick Open;
-- `Cmd+Shift+F` — поиск по workspace;
-- live `ripgrep`/`ignore` path без обязательной готовности отдельного индекса;
-- результаты открывают файл/директорию через единый Open Target flow;
-- search text никогда не должен случайно улететь в PTY как shell command.
-
-### 🌿 Git Review
-
-Встроенный read-only review локальных изменений:
-
-- staged / unstaged / combined changes;
-- untracked files, renames и binary cards;
-- bounded parsing больших diff;
-- virtualized rendering;
-- word-level highlighting;
-- открытие файла/строки через общий target adapter.
-
-Git Review не делает `commit`, `push` или history rewrite за спиной пользователя.
-
-### 🔐 SSH и remote workflows
-
-Nexus не реализует собственную SSH-криптографию — и это намеренно.
-
-Используется **system OpenSSH** и уже есть foundation для:
-
-- saved hosts и import references из `~/.ssh/config`;
-- ControlMaster broker;
-- host-key / askpass flow;
-- SSH tabs через тот же terminal pipeline;
-- SFTP browser и file transfer;
-- Remote Edit;
-- local / remote / dynamic forwarding backend;
-- Infrastructure Workspace с переносимыми host/config файлами и локальными credential references.
-
-Полный Termius-класс UX всё ещё развивается; Classic SSH должен оставаться рабочим даже без enhanced semantics.
-
-### 📁 Project Workspaces
-
-Проект — это не просто случайный текущий `cwd`.
-
-- `.nexus/workspace.toml`;
-- stable workspace identity;
-- отдельные tabs/drafts/history context;
-- deterministic startup environment;
-- trust boundary для startup/config;
-- восстановление topology без ложного восстановления старых PID/PTY;
-- local и SSH sessions в одном project context.
-
-### 🤖 AI Ask / Analyze — опциональный слой
-
-В репозитории есть native Rust foundation для AI Ask/Analyze:
-
-- OpenAI, Anthropic и OpenAI-compatible provider profiles;
-- streaming + cancellation;
-- bounded/redacted context;
-- локальное хранение credentials через platform keyring;
-- без hidden shell и без silent file writes.
-
-Это **не замена Claude Code CLI или Codex CLI**. Nexus скорее хочет быть хорошей terminal/workbench поверхностью, в которой такие инструменты удобно запускать и наблюдать.
-
-### 🧩 Nexus Skills на Luau
-
-Для небольших повторяемых workflows есть локальный runtime Mini-App/Skills:
-
-- `skill.toml` + Lua/Luau entrypoint;
-- SHA-256 validation;
-- fresh bounded VM на action;
-- capability-oriented Host API;
-- декларативные permissions;
-- локальная установка и dev workflow;
-- без unrestricted ambient filesystem/process access.
-
-Цель — дать простой кроссплатформенный scripting layer без необходимости превращать core терминала в browser plugin host.
-
-### 🔌 MCP — по тем же границам доступа
-
-Read-only MCP foundation использует Context Gateway и permission model приложения, а не прямой доступ к SQLite/PTY/UI internals. MCP по умолчанию отключён и не является условием нормальной работы terminal core.
-
----
-
-## 🧭 Что Nexus **не** пытается заменить
-
-| Уже есть хороший инструмент | Что делает Nexus |
+| Platform | Status |
 |---|---|
-| `zsh` / `bash` | даёт native composer, blocks, history и semantic UX вокруг настоящего shell |
-| Oh My Zsh / shell plugins | переносит часть ergonomics в быстрый native слой, не запрещая сами плагины |
-| `ssh` / `scp` / SFTP | использует системный OpenSSH и добавляет удобный local-first UI/workspace |
-| Claude Code / Codex CLI | даёт производительный terminal renderer, tabs, project context и удобный launch surface |
-| `fzf` / `ripgrep` | использует похожую keyboard-first идеологию для history/path/search UX |
-| полноценная IDE | не пытается внезапно стать редактором на 17 миллионов строк кода |
+| **macOS 14+** (Apple Silicon) | Reference platform; built and used daily |
+| **Windows 10/11** | Real builds, packaging and a test bench; some daemon/transport paths are still in progress |
+| **Linux** | Packaging draft (`just package-linux`); not yet a supported daily driver |
 
-Если коротко: **Nexus хочет расширять хороший CLI-опыт, а не объявлять его устаревшим.**
+Windows builds are also exercised on a real bench machine through
+`scripts/windows-check.sh --mode all` (corpus, app build and package verification).
 
----
+## Build and run
 
-## ⌨️ Основные клавиши
-
-| Действие | Клавиши |
-|---|---|
-| Отправить команду | `Enter` |
-| Новая строка в composer | `Shift+Enter` |
-| Session history | `↑` / `↓` |
-| Fuzzy history | `Ctrl+R` |
-| File/path picker | `Ctrl+T` |
-| Completion | `Ctrl+Space` |
-| Принять ghost suggestion | `→` в конце draft |
-| Принять Cactus tip | `Tab` |
-| Явно запросить online fallback Cactus | `Ctrl+Y` |
-| Quick Open | `Cmd+P` |
-| Workspace Search | `Cmd+Shift+F` |
-| Reopen closed context как новую session | `Cmd+Shift+T` |
-
-Контекстные клавиши подчиняются текущему interaction mode: в `tmux`, `vim`, TUI/alternate screen и foreground programs terminal ownership важнее красивого overlay.
-
-### Настройка клавиш и `init.lua`
-
-**Настройки → Keyboard shortcuts** показывают сгруппированную таблицу действий: нажмите клавишу справа, чтобы записать новое сочетание. Записанные клавиши сохраняются в `config.toml`, применяются сразу и переопределяют `init.lua`; сброс возвращает сочетание из `init.lua` или встроенный дефолт.
-
-Для переносимых dotfiles есть опциональный Lua-слой (как в Rex/WezTerm): `init.lua` рядом с `config.toml` может вызывать `nexus.bind("ctrl+b>n", "next-tab")` и `nexus.unbind("cmd-k")`. Слой выключен в обычной сборке; включите его через `--features lua-config`. Подробности, API, безопасность и ограничения — в [`docs/CONFIG_LUA.md`](docs/CONFIG_LUA.md).
-
----
-
-## 🧱 Стек
-
-| Слой | Технология |
-|---|---|
-| Язык | **Rust 1.99.1**, edition 2024 |
-| UI | **GPUI `gpui-pre 0.3.9`** |
-| UI components | `gpui-component 0.7.3` на `gpui-base 0.7.3` + репозиторный semantic-input patch |
-| Terminal state | `alacritty_terminal 0.25.1` |
-| PTY | `portable-pty` |
-| Async/runtime | Tokio + bounded channels/workers |
-| History/storage | SQLite / WAL / FTS5 (`rusqlite`) |
-| Search | `ripgrep`/`ignore`-style local search paths |
-| SSH | system OpenSSH + ControlMaster + SFTP workflows |
-| Skills | Luau через `mlua` |
-| Local command intelligence | Cactus + Needle + собственный bounded semantic router |
-| Secrets | OS keyring / credential references |
-
-Workspace разбит на отдельные crates: terminal/session/domain/UI/history/ergonomics/SSH/search/Git/AI/MCP/Skills и другие сервисы не смешаны в один гигантский `main.rs`.
-
-Подробнее: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
----
-
-## 🚀 Быстрый старт на macOS
-
-### Требования
-
-- macOS 14+;
-- Apple Silicon — основной blocking target;
-- Xcode Command Line Tools;
-- `rustup`;
-- `cmake` и `pkg-config` (bootstrap установит через Homebrew, если Homebrew доступен);
-- Python 3 + Pillow (bootstrap регенерирует repository icons);
-- `just` — удобно, но не обязательно.
-
-Если Xcode CLI tools ещё нет:
+### macOS
 
 ```bash
-xcode-select --install
+xcode-select --install          # once
+./scripts/bootstrap-macos.sh    # pins Rust 1.99.1, prepares the gpui-base patch
+just run                        # or ./scripts/run-dev.sh
+just dev                        # temporary .app bundle with Dock integration
+just package-macos              # distributable .app/.zip
 ```
 
-### 1. Подготовить окружение
+Requirements: macOS 14+, Apple Silicon, Xcode Command Line Tools, `rustup`, `cmake`,
+`pkg-config`, Python 3 with Pillow. `just` is convenient but not required.
+
+### Windows
 
 ```bash
-./scripts/bootstrap-macos.sh
+just windows-prepare
+just windows-ci
+just windows-package
 ```
 
-Bootstrap закрепляет Rust `1.99.1`, готовит точный локальный patch `gpui-base 0.7.3` (движок ввода, на котором стоит `gpui-component 0.7.3`) и проверяет Cargo resolution.
+The Windows bench is described in [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 
-### 2. Запустить
-
-Самый удобный путь:
+### Linux (draft)
 
 ```bash
-just run
-```
-
-Без `just`:
-
-```bash
-./scripts/run-dev.sh
-```
-
-`run-dev.sh` также пытается подготовить локальный Cactus/Needle runtime. Если он недоступен, terminal продолжает запускаться без command tips.
-
-### 3. Запуск как dev `.app`
-
-```bash
-just dev
-```
-
-Это собирает временный macOS bundle под `target/dev/` и запускает его с нормальной app/Dock интеграцией.
-
----
-
-## 🛠️ Полезные команды разработчика
-
-```bash
-# Что вообще доступно
-just --list
-
-# Статическая проверка репозитория
-just static
-
-# Полный QA pipeline: static contracts + native Rust gates
-just qa
-
-# Канонический native Rust gate set
-just native-rust
-
-# Проверить, что Cargo действительно использует Nexus-patched gpui-base
-just verify-gpui-patch
-
-# Release build
-just release
-
-# Собрать macOS .app/.zip
-just package-macos
-
-# Собрать портативную Windows-сборку (.exe + daemon + CLI + Linux helper)
-just package-windows
-
-# Собрать портативную Linux-сборку (.tar.gz + desktop entry + helper)
 just package-linux
-
-# Собрать только статический Linux-хелпер для remote install
 just linux-helper
 ```
 
-Прямые canonical Rust gates:
+### Quality gates
 
 ```bash
-cargo fmt --all -- --check
-./scripts/cargo-nexus.sh check --workspace --all-targets --all-features
-./scripts/cargo-nexus.sh clippy --workspace --all-targets --all-features -- -D warnings
-./scripts/cargo-nexus.sh test --workspace --all-features
+just static          # repository contracts
+just native-rust     # fmt, check, clippy, tests
+just qa              # static + native gates
 ```
 
-Почему wrapper? Потому что Nexus использует точный подготовленный source patch `gpui-base` (input renderer contract), а крейт `gpui` берётся не из реестра, а из пакета `gpui-pre`: `cargo-nexus.sh` не даёт dependency graph незаметно откатиться на registry-копию без нужного контракта.
+The canonical Rust commands go through `./scripts/cargo-nexus.sh`, which keeps Cargo on the
+prepared `gpui-base` patch instead of silently resolving the registry copy.
 
----
+## Documentation
 
-## 🔬 Диагностика input / semantic highlighting
+- [Architecture](docs/ARCHITECTURE.md)
+- [Project history](docs/HISTORY.md)
+- [Implementation status](docs/IMPLEMENTATION_STATUS.md)
+- [Development](docs/DEVELOPMENT.md)
+- [Compatibility](docs/COMPATIBILITY.md)
+- [Security and privacy](docs/SECURITY_PRIVACY.md)
+- [Lua configuration](docs/CONFIG_LUA.md)
 
-Обычный change-driven trace:
+## Contributing
 
-```bash
-just run-semantic-trace
-```
+Nexus is under active development. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) before a large change.
 
-Подробный Cactus/AI trace:
+Non-negotiables:
 
-```bash
-just run-ai-trace
-```
+- do not block the UI thread on I/O;
+- do not write to the PTY from GPUI callbacks;
+- do not run a shell or subprocess lookup on every keystroke;
+- async prompt services need generation, cancellation and stale-result protection;
+- optional features must be able to fail without taking the terminal down.
 
-> ⚠️ Семантические доказательства публикуются один раз на изменение (`nexus::composer_semantics=debug`), а не на каждый paint: с iteration 142 рендерер живёт в `gpui-base`, у которого нет зависимости от логирования, поэтому покадрового paint-trace режима больше нет. Для responsiveness используйте обычный запуск или `run-semantic-trace`.
+## License
 
----
-
-## 🔒 Local-first и приватность
-
-Для Nexus это не наклейка на лендинге, а архитектурное ограничение:
-
-- базовый terminal не требует аккаунта;
-- PTY/input/history/highlighting не требуют облака;
-- automatic Cactus tips не должны сами инициировать online fallback;
-- network AI — opt-in и использует явно выбранный provider/profile;
-- search и workspace configs локальны;
-- secrets не должны попадать в переносимые TOML/Markdown configs;
-- MCP/AI/Skills используют typed boundaries и permission gates;
-- failure optional subsystem не должен превращать terminal в кирпич.
-
----
-
-## 🗺️ Куда проект движется
-
-Большая цель Nexus выглядит так:
-
-```text
-reliable native terminal
-        ↓
-shell ergonomics без plugin-chaos в hot path
-        ↓
-secure SSH / SFTP / remote workflows
-        ↓
-project + infrastructure workspaces
-        ↓
-search / Git / typed local context
-        ↓
-controlled AI / MCP
-        ↓
-trusted inspectable Luau automation
-```
-
-Приоритет неизменный: **сначала daily-driver terminal и latency/compatibility, потом украшательства и платформенные слои**.
-
-Текущий технический статус: [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md)  
-Архитектура: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)  
-Разработка: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)  
-Совместимость: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
-
----
-
-## 🤝 Разработка и вклад
-
-Проект пока быстро меняется, поэтому перед большой правкой лучше сначала посмотреть архитектурные boundaries и существующие iteration notes.
-
-- не блокируйте UI thread I/O;
-- не пишите напрямую в PTY из GPUI callbacks;
-- не добавляйте shell/subprocess lookup на каждый keypress;
-- async prompt services должны иметь generation/cancellation/stale-result protection;
-- optional feature должна уметь сломаться отдельно от terminal core.
-
-Подробности: [`CONTRIBUTING.md`](CONTRIBUTING.md) и [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
-
----
-
-## 📜 Лицензия
-
-Apache License 2.0 — см. [`LICENSE`](LICENSE).
-
----
+Apache License 2.0 — see [`LICENSE`](LICENSE).
 
 <p align="center">
   <strong>Nexus Terminal</strong><br>
-  Не новый способ забыть CLI.<br>
-  Новый способ меньше отвлекаться от него. 🌵
+  The shell stays the shell.<br>
+  🌵
 </p>
