@@ -54,6 +54,13 @@ same release is windows-gnu and MSVC rejects it (LNK1143).
   merging, then squash-merge. Do not keep a long-lived `platform/windows` branch.
 - Windows never pushes to `main`.
 
+### Repository hygiene
+
+Tracked files must not contain a developer's machine names, absolute home directories, bench
+addresses or credentials. Put per-machine targets in `scripts/dev-env.local.sh` (ignored) or in
+environment variables. Docs, reports and tests use neutral placeholders (`$HOME/...`,
+`203.0.113.10`, `windows-bench`, `/Users/example`).
+
 ### Future guardrails
 
 While the repository is a temporary working copy these stay off. Once it is a normal public

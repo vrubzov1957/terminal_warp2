@@ -107,6 +107,11 @@ follow-up also found a second, older token model: highlighting used the shell-aw
 | Harness: `cat ` | passed | `tmp/visual-169f-T`: files and directories with an empty filter |
 | Harness: click commits | passed | `tmp/visual-169f-D` |
 | Chip visual | passed | `tmp/visual-169f-chip-final3.png` (ellipsis), `tmp/visual-169f-chip.png` (normal prefix) |
+| `./scripts/package-macos.sh` (`main` @ `febf2f1`) | passed | `PKG=0`, 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` (43,098,289 bytes), SHA-256 `c358980b…` |
+| Windows `./scripts/package-windows.sh` via `windows-check.sh --mode package` (`main` @ `febf2f1`) | passed | `WINPKG=0`, 16 checks, `dist/Nexus-Terminal-windows-portable.zip` (42,307,023 bytes), SHA-256 `edc33ec3…`; bundled CLI reports `nexus 0.1.159` |
+
+The local evidence directories and package logs under `tmp/` were removed after the repository-hygiene
+pass; they were never tracked by git.
 
 **Tests added:**
 

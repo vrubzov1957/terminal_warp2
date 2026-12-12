@@ -287,3 +287,7 @@ Approved rules:
   tests) and `python3 scripts/static-validate.py` passes with the follow-up contract (178 486
   files); the follow-up report is
   `docs/iteration_reports/nexus-terminal-iteration-169-completion-followup-report.md`.
+- 2026-12-13 — Packages from `febf2f1` (the sanitized tree): macOS `PKG=0` (19 checks, 43,098,289
+  bytes, SHA-256 `c358980b…`), Windows `WINPKG=0` (16 checks, 42,307,023 bytes, SHA-256
+  `edc33ec3…`, bundled CLI `nexus 0.1.159`). The local `tmp/` evidence and package logs were then
+  removed by the repository-hygiene pass; they were never tracked.
