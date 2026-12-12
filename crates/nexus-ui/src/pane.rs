@@ -26,12 +26,12 @@ use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::term::TermMode;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, DragMoveEvent,
-    Entity, EntityInputHandler, ExternalPaths, FocusHandle, FollowMode, FontId, FontWeight,
-    GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListOffset,
-    ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task, TextRun,
-    UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list, point,
-    prelude::*, px, size, uniform_list,
+    Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FollowMode, FontId,
+    FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment,
+    ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task,
+    TextRun, UniformListScrollHandle, Window, bounds, canvas, deferred, div, fill, font, list,
+    point, prelude::*, px, size, uniform_list,
 };
 use gpui_base::input::{InputBaseState, InputModeKind, NexusCaretShape};
 use gpui_component::input::{
@@ -5100,6 +5100,10 @@ pub struct PaneView {
     block_search: Entity<InputState>,
     controller: ErgonomicsController,
     overlay: Option<OverlayModel>,
+    /// When the current completion overlay opened. A single Tab event can reach both the
+    /// capture-key handler and the Input action on some platforms; the second call is ignored
+    /// instead of replacing the overlay and starting a duplicate filesystem scan.
+    completion_open_at: Option<Instant>,
     collapsed: HashSet<BlockId>,
     hidden_blocks: HashSet<BlockId>,
     /// Completed blocks are selectable by default. IDs in this set opt back into
@@ -5945,6 +5949,7 @@ impl PaneView {
             block_search: block_search.clone(),
             controller: ErgonomicsController::new(initial_session),
             overlay: None,
+            completion_open_at: None,
             collapsed: HashSet::new(),
             hidden_blocks: HashSet::new(),
             styled_blocks: HashSet::new(),
@@ -12723,6 +12728,14 @@ impl PaneView {
         if !self.can_open_completion_overlay() || !self.config.ergonomics.completion.enabled {
             return;
         }
+        if self.overlay.as_ref().is_some_and(|overlay| {
+            overlay.picker.kind == OverlayKind::Completion
+                && self
+                    .completion_open_at
+                    .is_some_and(|opened| opened.elapsed() < Duration::from_millis(50))
+        }) {
+            return;
+        }
         self.open_block_menu = None;
         let input = self.composer.read(cx);
         let draft = input.value().to_string();
@@ -12746,10 +12759,17 @@ impl PaneView {
                 .then_some(TabCompletionIntent { descend_depth: 0 }),
         });
         self.controller.transition(ErgonomicsMode::CompletionOpen);
+        self.completion_open_at = Some(Instant::now());
         self.overlay_query.update(cx, |input, cx| {
             set_input_value(input, "", window, cx);
             input.focus(window, cx);
         });
+        tracing::debug!(
+            target: "nexus::completion",
+            ?trigger,
+            focused = self.overlay_query.read(cx).focus_handle(cx).is_focused(window),
+            "completion overlay opened and filter focused"
+        );
         let cancellation = CancellationToken::new();
         self.controller
             .register_cancellation("completion", cancellation.clone());
@@ -12991,7 +13011,9 @@ impl PaneView {
     /// that must fall back to the file picker. A Tab-opened menu with exactly one match
     /// accepts it instead of showing a one-row menu, and accepting a directory reopens
     /// the menu inside it — the oh-my-zsh descend behaviour, bounded by
-    /// `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3).
+    /// `MAX_TAB_COMPLETION_DESCEND_DEPTH` (iteration 134, item 3). Directories-only commands
+    /// (`cd `) are the exception: a lone directory stays visible at the first level, because
+    /// auto-entering it makes the completion look like a nested path.
     fn apply_completion_batch(
         &mut self,
         batch: CompletionBatch,
@@ -13009,16 +13031,34 @@ impl PaneView {
             }
             let complete = batch.complete;
             let fallback_to_files = batch.fallback_to_files;
+            let directories_only = batch.directories_only;
             overlay
                 .picker
                 .append_items(batch.candidates.into_iter().map(completion_item));
             overlay.picker.loading = !complete;
             // Auto-accept only on Tab, only before the user typed their own filter into
-            // the popup, and only with exactly one surviving row.
-            let single_match = complete
-                && overlay.tab_completion.is_some()
-                && overlay.picker.query.is_empty()
-                && overlay.picker.ranked.len() == 1;
+            // the popup, and only with exactly one surviving row. A lone directory for a
+            // directories-only command (`cd `) stays in the list: Tab must not descend into
+            // `AppData\` and turn the first level into a nested path.
+            let single_kind = (overlay.picker.ranked.len() == 1)
+                .then(|| {
+                    overlay
+                        .picker
+                        .ranked
+                        .first()
+                        .and_then(|row| match &row.item.payload {
+                            OverlayPayload::Completion(candidate) => Some(candidate.kind),
+                            _ => None,
+                        })
+                })
+                .flatten();
+            let single_match = single_tab_match_is_acceptable(
+                complete,
+                overlay.tab_completion.is_some(),
+                overlay.picker.query.is_empty(),
+                single_kind,
+                directories_only,
+            );
             (
                 complete,
                 fallback_to_files,
@@ -13667,6 +13707,7 @@ impl PaneView {
     }
 
     fn close_overlay(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_open_at = None;
         if let Some(overlay) = self.overlay.take() {
             if overlay.picker.kind == OverlayKind::WorkspaceSearch {
                 self.target_open_generation = self.target_open_generation.saturating_add(1);
@@ -20752,6 +20793,11 @@ impl PaneView {
             .resolved_font_family()
             .to_owned()
             .into();
+        let overlay_query_focused = self
+            .overlay_query
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         // History and workspace search are composer-attached surfaces: compact single-line rows
         // that grow upward from the input. When nothing matches, painting an empty card above
         // the prompt is noise, so the panel collapses to a zero-height key catcher until there is
@@ -20989,23 +21035,55 @@ impl PaneView {
                 |this| {
                     if compact {
                         this.child(
-                            div().px_1().pb_1().child(
-                                Input::new(&self.overlay_query)
-                                    .appearance(false)
-                                    .font_family(font_family.clone())
-                                    .h(px(22.0))
-                                    .text_size(px(terminal_font_size)),
-                            ),
+                            div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if overlay_query_focused {
+                                    Palette::accent()
+                                } else {
+                                    Palette::border()
+                                })
+                                .px_1()
+                                .pb_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.overlay_query.update(cx, |input, cx| {
+                                            input.focus(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    Input::new(&self.overlay_query)
+                                        .appearance(false)
+                                        .font_family(font_family.clone())
+                                        .h(px(22.0))
+                                        .text_size(px(terminal_font_size)),
+                                ),
                         )
                     } else {
                         this.child(
                             div()
                                 .rounded_md()
                                 .border_1()
-                                .border_color(Palette::border())
+                                .border_color(if overlay_query_focused {
+                                    Palette::accent()
+                                } else {
+                                    Palette::border()
+                                })
                                 .bg(Palette::background())
                                 .px_2()
                                 .py_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.overlay_query.update(cx, |input, cx| {
+                                            input.focus(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .child(Input::new(&self.overlay_query).appearance(false)),
                         )
                     }
@@ -26289,6 +26367,29 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
         badge_tone,
         payload: OverlayPayload::ShellHistory(entry),
     }
+}
+
+/// Whether a one-row Tab result may be accepted without showing the menu.
+///
+/// A directories-only slot (`cd `) must not auto-enter its lone directory: the menu would reopen
+/// inside it and the user would see a nested path instead of the first level. File matches keep
+/// the immediate-accept behaviour, and other commands keep the oh-my-zsh directory descend.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the booleans are independent completion-state predicates and read better named at the call site"
+)]
+fn single_tab_match_is_acceptable(
+    complete: bool,
+    tab_completion: bool,
+    query_empty: bool,
+    single_kind: Option<CompletionKind>,
+    directories_only: bool,
+) -> bool {
+    complete
+        && tab_completion
+        && query_empty
+        && single_kind.is_some()
+        && !(directories_only && single_kind == Some(CompletionKind::Directory))
 }
 
 fn completion_item(candidate: CompletionCandidate) -> OverlayItem {
@@ -35187,5 +35288,51 @@ mod tests {
             + row * 0.5
             + row * 0.5;
         assert_eq!(header, row * 3.0);
+    }
+
+    #[test]
+    fn directories_only_tab_keeps_a_lone_directory_on_the_first_level() {
+        // `cd ` must not auto-enter `AppData\` and reopen the menu inside it.
+        assert!(!super::single_tab_match_is_acceptable(
+            true,
+            true,
+            true,
+            Some(super::CompletionKind::Directory),
+            true,
+        ));
+        // The same lone directory is still acceptable for a command that is not directories-only.
+        assert!(super::single_tab_match_is_acceptable(
+            true,
+            true,
+            true,
+            Some(super::CompletionKind::Directory),
+            false,
+        ));
+        // A single file keeps the immediate-accept behaviour.
+        assert!(super::single_tab_match_is_acceptable(
+            true,
+            true,
+            true,
+            Some(super::CompletionKind::File),
+            true,
+        ));
+        // The menu is not auto-accepted when it is incomplete, filtered, or has no row.
+        assert!(!super::single_tab_match_is_acceptable(
+            false,
+            true,
+            true,
+            Some(super::CompletionKind::File),
+            true,
+        ));
+        assert!(!super::single_tab_match_is_acceptable(
+            true,
+            true,
+            false,
+            Some(super::CompletionKind::File),
+            true,
+        ));
+        assert!(!super::single_tab_match_is_acceptable(
+            true, true, true, None, true,
+        ));
     }
 }

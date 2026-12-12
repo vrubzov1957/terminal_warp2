@@ -341,6 +341,9 @@ pub struct CompletionBatch {
     /// file browser instead. Command positions and commands that take no paths keep this
     /// false: a file browser there is noise, not a fallback.
     pub fallback_to_files: bool,
+    /// The current argument slot accepts directories only (`cd`, `pushd`). The UI uses this to
+    /// keep the list on the first level instead of auto-entering a lone directory.
+    pub directories_only: bool,
     pub degraded_providers: Vec<CompletionSource>,
 }
 
@@ -1475,6 +1478,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             candidates.clone(),
             false,
             fallback_to_files,
+            directories_only,
             degraded.clone(),
         ) {
             continue;
@@ -1499,7 +1503,14 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         }
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
         cap_completion_memory(&mut candidates);
-        let _ = send_completion_batch(&job, candidates, true, fallback_to_files, degraded);
+        let _ = send_completion_batch(
+            &job,
+            candidates,
+            true,
+            fallback_to_files,
+            directories_only,
+            degraded,
+        );
     }
 }
 
@@ -1508,6 +1519,7 @@ fn send_completion_batch(
     candidates: Vec<CompletionCandidate>,
     complete: bool,
     fallback_to_files: bool,
+    directories_only: bool,
     degraded: Vec<CompletionSource>,
 ) -> bool {
     if job.request.cancellation.is_cancelled() {
@@ -1520,6 +1532,7 @@ fn send_completion_batch(
             candidates,
             complete,
             fallback_to_files,
+            directories_only,
             degraded_providers: degraded,
         })
         .is_ok()
@@ -2071,7 +2084,14 @@ fn filesystem_candidates(
             options: FileScanOptions {
                 deadline: request.deadline.saturating_duration_since(Instant::now()),
                 max_candidates: 10_000,
-                max_depth: if tab_completion { 1 } else { 25 },
+                // `cd` is a navigation surface: only the immediate children of the current
+                // directory are useful. The deep walk is for explicit file searches, and a
+                // second, non-Tab trigger must not turn `cd ` into a nested tree.
+                max_depth: if tab_completion || directories_only {
+                    1
+                } else {
+                    25
+                },
                 ..FileScanOptions::default()
             },
             cancellation: request.cancellation.clone(),
@@ -3874,6 +3894,24 @@ mod tests {
             .map(|candidate| candidate.insert_text.to_string())
             .collect::<Vec<_>>();
         assert_eq!(values, vec!["alpha-dir/".to_owned()]);
+    }
+
+    #[test]
+    fn cd_completion_stays_shallow_even_for_an_explicit_trigger() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(directory.path().join("alpha/nested")).expect("nested dir");
+        std::fs::create_dir_all(directory.path().join("beta")).expect("beta dir");
+        let context = completion_test_context();
+        let mut request = completion_test_request("cd ", directory.path());
+        request.trigger = CompletionTrigger::Explicit;
+        let token = token_context(&request.buffer, request.cursor_byte);
+        let mut values = filesystem_candidates(&context, &request, &token, true)
+            .expect("filesystem")
+            .into_iter()
+            .map(|candidate| candidate.insert_text.to_string())
+            .collect::<Vec<_>>();
+        values.sort();
+        assert_eq!(values, vec!["alpha/".to_owned(), "beta/".to_owned()]);
     }
 
     #[test]

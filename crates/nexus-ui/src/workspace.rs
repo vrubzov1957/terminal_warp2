@@ -14030,7 +14030,7 @@ impl WorkspaceView {
                                     native_window::set_titlebar_window_movable(false);
                                 }
                             }))
-                            .when(!tab_drag_active, |this| {
+                            .when(!tab_drag_active && self.tab_menu.is_none(), |this| {
                                 this.tooltip({
                                     let cwd = tooltip_cwd.clone();
                                     let command = tooltip_command.clone();
@@ -14573,7 +14573,6 @@ impl WorkspaceView {
                     index,
                     tab.id,
                     title,
-                    tab.color,
                     tab.pinned,
                     icon_kind,
                     leaf_count,
@@ -14775,7 +14774,6 @@ impl WorkspaceView {
             index,
             tab_id,
             title,
-            color,
             pinned,
             icon_kind,
             leaf_count,
@@ -14805,7 +14803,6 @@ impl WorkspaceView {
                     .tab_drag_settle
                     .as_ref()
                     .is_some_and(|state| state.tab_id == tab_id);
-            let tint = color.tint();
             let row = div()
                 .id(SharedString::from(format!("vertical-tab-{tab_id}")))
                 .group(format!("vertical-tab-group-{index}"))
@@ -14820,8 +14817,6 @@ impl WorkspaceView {
                 .border_1()
                 .border_color(if selected {
                     rgba_opacity(Palette::foreground(), 0.10)
-                } else if let Some(tint) = tint {
-                    rgba_opacity(tint, 0.30)
                 } else {
                     rgba_opacity(Palette::foreground(), 0.0)
                 })
@@ -14844,7 +14839,7 @@ impl WorkspaceView {
                 .opacity(presence)
                 .when(dragging_source, |this| this.opacity(0.0))
                 .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.07)))
-                .when(!drag_active, |this| {
+                .when(!drag_active && self.tab_menu.is_none(), |this| {
                     this.tooltip({
                         let cwd = tooltip_cwd.clone();
                         let command = tooltip_command.clone();
@@ -14925,6 +14920,18 @@ impl WorkspaceView {
                             cx.stop_propagation();
                             this.request_close_tab(tab_id, cx);
                         })),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.tab_menu = Some(TabMenuState {
+                            tab_id,
+                            anchor: event.position,
+                            color_submenu_open: false,
+                        });
+                        cx.notify();
+                    }),
                 )
                 .on_drag(
                     TabDragPayload {
@@ -23389,22 +23396,34 @@ impl Render for WorkspaceView {
                 // Vertical tabs own the full window height. The old compact top strip is gone,
                 // so the rail stays visible on Settings and Hosts instead of trapping the user.
                 if self.config.appearance.vertical_tabs {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .w_full()
-                        .min_h_0()
-                        .child(self.render_vertical_tabs(window, cx))
+                    // Windows draws its own caption buttons because the native title bar is
+                    // hidden. Vertical mode replaces `render_top_bar`, so it needs a slim band
+                    // of its own; macOS keeps the AppKit traffic lights and gets nothing here.
+                    let mut shell = div().flex().flex_col().flex_1().w_full().min_h_0();
+                    if !window.is_fullscreen()
+                        && let Some(caption_band) = windows_vertical_caption_band(zoom)
+                    {
+                        shell = shell.child(caption_band);
+                    }
+                    shell
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_row()
                                 .flex_1()
-                                .min_w_0()
+                                .w_full()
                                 .min_h_0()
-                                .p(px(10.0 * zoom))
-                                .child(content),
+                                .child(self.render_vertical_tabs(window, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .p(px(10.0 * zoom))
+                                        .child(content),
+                                ),
                         )
                         .into_any_element()
                 } else {
@@ -23713,6 +23732,39 @@ fn windows_caption_buttons_width(zoom: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Slim caption band for Windows when vertical tabs replace the normal top bar.
+///
+/// The band is a full-width drag region with the three native caption buttons at the right, so
+/// minimizing, maximizing and closing keep the same `WindowControlArea` hit-testing as the
+/// horizontal strip. Off Windows it returns `None`; macOS must not paint a second title bar over
+/// the `AppKit` traffic lights.
+fn windows_vertical_caption_band(zoom: f32) -> Option<AnyElement> {
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
+    Some(
+        div()
+            .id("windows-vertical-caption-band")
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(30.0 * zoom))
+            .flex_shrink_0()
+            .bg(Palette::background())
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .id("windows-vertical-caption-drag")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .children(windows_caption_buttons(zoom))
+            .into_any_element(),
+    )
 }
 
 /// Right-edge minimize/maximize/close for Windows, in the native caption order and semantics.

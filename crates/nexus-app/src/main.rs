@@ -804,7 +804,8 @@ fn install_visual_test_actions(handle: WindowHandle<Root>, cx: &mut App) {
 /// Synthesise pointer and keyboard input for the visual harness.
 ///
 /// `NEXUS_VISUAL_TEST_INPUT` is newline-separated and supports:
-/// `key:ctrl-t`, `type:src/workspace`, `click:720,350`, `rclick:720,350`, `move:720,350`,
+/// `key:ctrl-t`, `type:src/workspace` (`\s` types a space so a trailing separator survives
+/// line trimming), `click:720,350`, `rclick:720,350`, `move:720,350`,
 /// `drag:720,350,860,470` (press/glide/release),
 /// `scroll:480,300,0,120` (pixel delta) and `scroll:480,300,0,1,lines` (notched wheel lines).
 /// Coordinates are GPUI window points (the self-capture image is 2x on Retina). This exercises
@@ -904,7 +905,9 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
             Err(error) => tracing::warn!(%payload, %error, "invalid keystroke"),
         },
         "type" => {
-            for character in payload.chars() {
+            // The script trims each line, so a literal trailing space cannot reach the payload.
+            // `\s` keeps a space usable in `type:cd\s` without changing the line format.
+            for character in payload.replace("\\s", " ").chars() {
                 window.dispatch_keystroke(
                     Keystroke {
                         modifiers: Modifiers::none(),

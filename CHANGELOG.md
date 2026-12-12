@@ -1,3 +1,34 @@
+# Iteration 167 — Windows completion parity, focusable completion filter and vertical-tab controls
+
+- **Completion filter takes real focus.** The popup's filter row is a focusable field with an
+  accent ring while focused, so the caret is visible and typing filters the list live. Clicking
+  anywhere in the row (including its padding) focuses the input instead of selecting the first
+  candidate underneath it.
+- **Windows completion parity.** Tab completion on Windows now goes through the same Fig
+  dictionary and filesystem presentation as macOS: relative child names, no POSIX quoting, and
+  directory rows styled like the macOS list.
+- **`cd` stays on the first level.** A directories-only argument slot scans only depth 1, even for
+  a non-Tab trigger, and a lone directory is no longer auto-accepted, so `cd ` lists `AppData\`
+  instead of entering it and showing `AppData\Local\…`. Accepting a row still inserts only the
+  child name after the typed prefix.
+- **One overlay per Tab.** A single Tab keystroke can reach both the capture handler and the input
+  action; a second open within 50 ms is now ignored instead of starting a duplicate scan and
+  replacing the overlay.
+- **Windows window controls in vertical mode.** Vertical tabs replace the top bar, which used to
+  take the native caption buttons with it. A slim 30 pt caption band now sits above the rail and
+  content, using the same `WindowControlArea` hit-testing for minimize, maximize and close. It is
+  Windows-only and hidden in fullscreen; macOS keeps its `AppKit` traffic lights and paints
+  nothing extra.
+- **Vertical right-click.** Right-clicking a vertical row opens the same tab menu as the horizontal
+  pill (new tab, close, close others/right, colour), anchored at the pointer. Tab tooltips are
+  suppressed while the menu is open so it does not fight a hover card.
+- **Vertical custom colour is icon-only.** The vertical row no longer paints `TabColor::tint()` on
+  its border; the colour tints the leading icon through `tab_icon_color`, matching the horizontal
+  strip and the iteration-166 rule.
+- **Visual harness.** `type:\s` types a space, so `type:cd\s` reaches the composer with its
+  trailing separator intact after the script trims the line. The harness log keeps
+  `nexus::completion=debug`, which reports the trigger and whether the filter received focus.
+
 # Iteration 166 — Rex tab strip, icon tint, session selector and remote-host routing
 
 - **Tabs.** The strip is a row of capsule pills on the bare titlebar with an always-visible subtle

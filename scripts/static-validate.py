@@ -342,10 +342,17 @@ def iteration_151_contracts() -> None:
         "closing_divider_factor",
         "closing_tab_row",
         "tab_widths",
+        # Iteration 167 keeps the native Windows caption buttons in vertical-tab mode.
+        "windows_vertical_caption_band",
     ):
         if marker not in workspace:
             fail(f"iteration-151 contract: chrome marker lost ({marker!r})")
-    for forbidden in ("fn render_compact_top_bar", "Toggle Terminal / Blocks"):
+    for forbidden in (
+        "fn render_compact_top_bar",
+        "Toggle Terminal / Blocks",
+        # Iteration 167: custom colour tints the vertical icon, never its outline.
+        "let tint = color.tint();",
+    ):
         if forbidden in workspace:
             fail(
                 f"iteration-151 contract: the old title strip/name returned ({forbidden!r})"
