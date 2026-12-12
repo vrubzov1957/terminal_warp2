@@ -20856,7 +20856,9 @@ impl PaneView {
             rows.reverse();
         }
         let viewport_height = if rows.is_empty() {
-            if workspace_search_placeholder.is_some() {
+            // A placeholder line is a real row: reserve its height so the panel can explain the
+            // empty list instead of collapsing to the filter field alone.
+            if placeholder.is_some() {
                 row_height
             } else {
                 0.0
