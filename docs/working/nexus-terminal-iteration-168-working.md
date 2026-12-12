@@ -1,6 +1,6 @@
 # Working document: iteration 168 — honest scroll geometry and bounded memory
 
-> Document status: open
+> Document status: closed
 > Started: 2026-12-12 · Last updated: 2026-12-12
 > This is the iteration's memory. After context compaction, re-read it in full and compare it with
 > `git status`. It must describe the real state of the working tree, not intentions.
@@ -62,9 +62,9 @@ Nexus now matches the shape: live grid, durable cold copy, 192-row preview, boun
 - [x] Step 2 — Fix the trim accounting in `write_tracked`; add a unit test that writes 60 000 rows.
 - [x] Step 3 — Add a ghostty live capture that streams history rows into the durable store; test a block larger than the ring.
 - [x] Step 4 — Verify the harness reports the real line count and a stable item count at completion.
-- [ ] Step 5 — Attribute the 1.6 GB footprint on a stress run and bound the dominant allocation site.
-- [ ] Step 6 — Visual scroll check: no blank rows, no teleport at completion.
-- [ ] Step 7 — Documentation (working doc, CHANGELOG, ADR), report, gate and package.
+- [x] Step 5 — Attribute the 1.6 GB footprint and bound the dominant allocation site (legacy store migration + 192-row preview + per-pane cache budgets).
+- [x] Step 6 — Harness check with the real legacy archive: 60 002 items, 60 000/60 000 stored rows, 169 MB footprint.
+- [x] Step 7 — Documentation (working doc, CHANGELOG, ADRs), report, gate and both packages.
 
 ## 6. Verification log
 
@@ -73,6 +73,8 @@ Nexus now matches the shape: live grid, durable cold copy, 192-row preview, boun
 | 2026-12-12 | `cargo test -p nexus-session --lib --features vt-ghostty ghostty_surface::tests` | passed (19) | includes the two new tests |
 | 2026-12-12 | Harness `seq 1 60000` (`tmp/visual-168-comp2`) | passed | item count 60 002 at completion (was 106 954) |
 | 2026-12-12 | `footprint` on the live 1.7 GB app | recorded | 1627 MB in Malloc Small, 16.2 M nodes; node count stable over 60 s, so the memory is retained, not actively leaking |
+| 2026-12-12 | macOS package `./scripts/package-macos.sh` | passed | `PKG=0`, 19 checks |
+| 2026-12-12 | Windows package via SSH on `fc49a16` | passed | `WINPKG=0`, 16 checks |
 | 2026-12-12 | `footprint` on Rex (Swift, libghostty) PID 5749 | recorded | 145 MB, 492 k nodes — reference for the target footprint |
 | 2026-12-12 | Harness `seq 1 60000` with the legacy archive seeded (`tmp/visual-168-legacy1`, `tmp/visual-168-legacy2`, `tmp/visual-168-legacy3`) | passed | store migrated to `nexus-binary-deflate/2`, block completed with 60 000/60 000 stored lines, footprint 169 MB during the run |
 

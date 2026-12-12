@@ -108,6 +108,8 @@ seeded, against 1694 MB for the running release app.
 | `python3 scripts/visual_test.py … --seed-file …output.sqlite3…` | passed | `tmp/visual-168-legacy1`, `tmp/visual-168-legacy2`: store migrated, 60 000/60 000 rows, `footprint` 169 MB during the run |
 | `footprint 45415` (live release app, pre-fix) | recorded | 1694 MB, 16.2 M malloc nodes, stable over 60 s |
 | `footprint 5749` (Rex reference) | recorded | 145 MB, 492 k nodes |
+| `./scripts/package-macos.sh` | passed | `PKG=0`, `verify-package` 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` |
+| Windows `./scripts/package-windows.sh` (via SSH, `main` @ `fc49a16`) | passed | `WINPKG=0`, `verify-package` 16 checks, `dist/Nexus-Terminal-windows-portable.zip` |
 
 **Pre-existing errors** (existed before the iteration, verified on the base commit):
 
