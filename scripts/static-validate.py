@@ -2683,6 +2683,91 @@ def iteration_171_contracts() -> None:
         fail("iteration-171 contract: ADR-0087 disappeared")
 
 
+def iteration_172_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    session = (ROOT / "crates/nexus-session/src/session.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    projection = (ROOT / "crates/nexus-terminal/src/projection.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    process = (ROOT / "crates/nexus-process/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    ergonomics = (ROOT / "crates/nexus-ergonomics/src/lib.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    openssh = (ROOT / "crates/nexus-ssh/src/openssh.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for path in (
+        "docs/adr/0089-windows-conpty-loses-native-terminal-signals.md",
+        "docs/adr/0090-timeline-chrome-follows-item-index-evidence.md",
+        "docs/adr/0091-shell-family-and-remote-command-evidence.md",
+    ):
+        if not (ROOT / path).is_file():
+            fail(f"iteration-172 contract: ADR disappeared ({path!r})")
+    for marker in (
+        "fn prefers_native_console_interrupt",
+        "fn interrupt_block_session",
+        "fn ensure_timeline_item_height_hints",
+        "fn remote_line_completion_available",
+        "fn remote_completion_request_bytes",
+        "fn request_remote_line_completion",
+        "fn apply_pending_remote_completion",
+        "reset_with_uniform_height",
+        "KnownDictionary",
+        "const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 26.0;",
+        "const BLOCK_FILTER_TEXT_SIZE: f32 = 10.5;",
+        "const BLOCK_FILTER_POPOVER_WIDTH: f32 = 268.0;",
+        "fn restored_cwd_beats_process_fallback_for_dormant_tabs",
+        "fn native_windows_interrupt_is_used_only_for_block_mode_local_commands",
+        "fn uniform_height_hints_keep_a_pixel_scroll_on_the_row_grid",
+    ):
+        if marker not in pane:
+            fail(f"iteration-172 contract: pane marker lost ({marker!r})")
+    for marker in (
+        "engine.set_screen_takeover_detection(cfg!(windows));",
+        "pub fn interrupt_native",
+    ):
+        if marker not in session:
+            fail(f"iteration-172 contract: session marker lost ({marker!r})")
+    for marker in (
+        "fn maybe_detect_screen_takeover",
+        "fn conpty_screen_takeover_enters_capture_without_a_1049_sequence",
+        "fn decode_line_report",
+    ):
+        if marker not in projection:
+            fail(f"iteration-172 contract: projection marker lost ({marker!r})")
+    for marker in (
+        "fn send_ctrl_c_to_console",
+        "fn ignore_ctrl_c",
+        "GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)",
+    ):
+        if marker not in process:
+            fail(f"iteration-172 contract: native console marker lost ({marker!r})")
+    for marker in (
+        "scroll_palette_row_into_view",
+        "tab-context-vertical-tabs",
+        "fn palette_reveal_scroll_delta_keeps_the_selected_row_visible",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-172 contract: workspace marker lost ({marker!r})")
+    for marker in (
+        "KnownDictionary",
+        "fn canonicalize_command_case",
+        "fn powershell_matches_command_case_insensitively_but_bash_does_not",
+    ):
+        if marker not in ergonomics:
+            fail(f"iteration-172 contract: ergonomics marker lost ({marker!r})")
+    for marker in ("OpenSSH-Win64", "fn openssh_candidates", "__nexus_report_line"):
+        if marker not in openssh:
+            fail(f"iteration-172 contract: OpenSSH discovery marker lost ({marker!r})")
+
+
 def iteration_169_followup_contracts() -> None:
     pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
     for marker in (
@@ -2791,6 +2876,7 @@ def main() -> int:
     iteration_169_contracts()
     iteration_170_contracts()
     iteration_171_contracts()
+    iteration_172_contracts()
     iteration_169_followup_contracts()
     packaging_contracts()
     rust_source_sanity()

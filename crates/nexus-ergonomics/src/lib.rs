@@ -210,6 +210,10 @@ pub enum CommandValidityState {
     /// The typed command is not exact yet, but at least one command available
     /// in the current environment starts with this prefix.
     KnownPrefix,
+    /// Exact command from the curated per-OS dictionary. It is a known word even when the
+    /// client cannot verify the remote executable (remote SSH panes have no remote PATH
+    /// catalog), so it must not fall back to the neutral "unknown" colour.
+    KnownDictionary,
     ExistingExecutablePath,
     Missing,
     NotExecutablePath,
@@ -399,6 +403,14 @@ impl StaticCommandSpec {
     #[must_use]
     pub fn child(&self, name: &str) -> Option<&Self> {
         self.children.iter().find(|child| child.command == name)
+    }
+
+    /// Case-insensitive child lookup for shells such as PowerShell and cmd.
+    #[must_use]
+    pub fn child_ignore_case(&self, name: &str) -> Option<&Self> {
+        self.children
+            .iter()
+            .find(|child| child.command.eq_ignore_ascii_case(name))
     }
 }
 
@@ -623,6 +635,8 @@ impl CompletionBroker {
                 ),
             };
 
+        let case_insensitive = shell_resolves_case_insensitively(snapshot.shell_family);
+
         command_tokens(&snapshot.text)
             .into_iter()
             .filter_map(|token| {
@@ -649,23 +663,18 @@ impl CompletionBroker {
                     || environment_digest.is_some_and(|_| {
                         matches!(environment_catalog, Some(Some(_)))
                     });
-                let executable_known =
-                    local_catalog_authoritative && sorted_catalog_contains(executables, command);
-                let prefix_known = aliases
-                    .iter()
-                    .any(|candidate| candidate.starts_with(command))
-                    || functions
-                        .iter()
-                        .any(|candidate| candidate.starts_with(command))
-                    || builtins
-                        .iter()
-                        .any(|candidate| candidate.starts_with(command))
+                let executable_known = local_catalog_authoritative
+                    && catalog_contains_name(executables, command, case_insensitive);
+                let prefix_known = names_have_prefix(&aliases, command, case_insensitive)
+                    || names_have_prefix(&functions, command, case_insensitive)
+                    || names_have_prefix(&builtins, command, case_insensitive)
+                    // The curated dictionary is the remote platform truth available to the
+                    // client; a prefix that matches one of its commands is a useful hint.
+                    || self.specs.iter().any(|spec| {
+                        command_name_starts_with(&spec.command, command, case_insensitive)
+                    })
                     || (local_catalog_authoritative
-                        && (sorted_catalog_has_prefix(executables, command)
-                            || self
-                                .specs
-                                .iter()
-                                .any(|spec| spec.command.starts_with(command))));
+                        && catalog_has_name_prefix(executables, command, case_insensitive));
                 let (state, detail) = if command.contains('/') || command.starts_with('~') {
                     (
                         CommandValidityState::Unknown,
@@ -673,17 +682,17 @@ impl CompletionBroker {
                             "Direct command path validation is pending filesystem validation",
                         )),
                     )
-                } else if aliases.contains(command) {
+                } else if names_contain(&aliases, command, case_insensitive) {
                     (
                         CommandValidityState::KnownAlias,
                         Some(Arc::from("Shell alias")),
                     )
-                } else if functions.contains(command) {
+                } else if names_contain(&functions, command, case_insensitive) {
                     (
                         CommandValidityState::KnownFunction,
                         Some(Arc::from("Shell function")),
                     )
-                } else if builtins.contains(command) {
+                } else if names_contain(&builtins, command, case_insensitive) {
                     (
                         CommandValidityState::KnownBuiltin,
                         Some(Arc::from("Shell builtin")),
@@ -693,11 +702,23 @@ impl CompletionBroker {
                         CommandValidityState::KnownExecutable,
                         Some(Arc::from("Executable from current PATH")),
                     )
-                } else if self.specs.iter().any(|spec| spec.command == command) {
+                } else if self
+                    .specs
+                    .iter()
+                    .any(|spec| command_name_eq(&spec.command, command, case_insensitive))
+                {
                     (
-                        CommandValidityState::Unknown,
+                        if snapshot.remote_context {
+                            CommandValidityState::KnownDictionary
+                        } else {
+                            CommandValidityState::Unknown
+                        },
                         Some(Arc::from(
-                            "Known completion command; executable not detected in the current environment",
+                            if snapshot.remote_context {
+                                "Command from the curated dictionary for the remote OS"
+                            } else {
+                                "Known completion command; executable not detected in the current environment"
+                            },
                         )),
                     )
                 } else if prefix_known && command_prefix_is_live(&snapshot.text, token.range) {
@@ -764,6 +785,7 @@ impl CompletionBroker {
                     | CommandValidityState::KnownBuiltin
                     | CommandValidityState::KnownAlias
                     | CommandValidityState::KnownFunction
+                    | CommandValidityState::KnownDictionary
                     | CommandValidityState::ExistingExecutablePath => {
                         InputSemanticKind::CommandExact
                     }
@@ -791,6 +813,7 @@ impl CompletionBroker {
                 continue;
             };
             let command = strip_command_quotes(raw_command);
+            let case_insensitive = shell_resolves_case_insensitively(snapshot.shell_family);
             let command_is_resolved = command_decorations.iter().any(|decoration| {
                 decoration.range == command_token.range
                     && matches!(
@@ -799,6 +822,7 @@ impl CompletionBroker {
                             | CommandValidityState::KnownBuiltin
                             | CommandValidityState::KnownAlias
                             | CommandValidityState::KnownFunction
+                            | CommandValidityState::KnownDictionary
                             | CommandValidityState::ExistingExecutablePath
                     )
             });
@@ -807,7 +831,10 @@ impl CompletionBroker {
             // anonymous arguments.
             let mut subcommands = Vec::new();
             if command_is_resolved
-                && let Some(mut node) = self.specs.iter().find(|spec| spec.command == command)
+                && let Some(mut node) = self
+                    .specs
+                    .iter()
+                    .find(|spec| command_name_eq(&spec.command, command, case_insensitive))
             {
                 for argument in &segment.arguments {
                     let Some(raw_argument) = snapshot.text.get(argument.start..argument.end) else {
@@ -817,7 +844,11 @@ impl CompletionBroker {
                     if argument_text.is_empty() || argument_text.starts_with('-') {
                         continue;
                     }
-                    let Some(child) = node.child(argument_text) else {
+                    let Some(child) = node.child(argument_text).or_else(|| {
+                        case_insensitive
+                            .then(|| node.child_ignore_case(argument_text))
+                            .flatten()
+                    }) else {
                         break;
                     };
                     subcommands.push(*argument);
@@ -868,6 +899,67 @@ fn sorted_catalog_has_prefix(catalog: &[String], prefix: &str) -> bool {
     catalog
         .get(index)
         .is_some_and(|candidate| candidate.starts_with(prefix))
+}
+
+/// Whether the shell resolves command names without case. PowerShell and cmd do; POSIX shells
+/// do not. The rule follows the *shell family*, not the host OS, so a Bash pane on an SSH host
+/// keeps case-sensitive matching.
+fn shell_resolves_case_insensitively(shell: ShellFamily) -> bool {
+    matches!(shell, ShellFamily::PowerShell | ShellFamily::Cmd)
+}
+
+fn command_name_eq(candidate: &str, command: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        candidate.eq_ignore_ascii_case(command)
+    } else {
+        candidate == command
+    }
+}
+
+fn command_name_starts_with(candidate: &str, prefix: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        candidate
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    } else {
+        candidate.starts_with(prefix)
+    }
+}
+
+fn catalog_contains_name(catalog: &[String], command: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        catalog
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(command))
+    } else {
+        sorted_catalog_contains(catalog, command)
+    }
+}
+
+fn catalog_has_name_prefix(catalog: &[String], prefix: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        catalog
+            .iter()
+            .any(|candidate| command_name_starts_with(candidate, prefix, true))
+    } else {
+        sorted_catalog_has_prefix(catalog, prefix)
+    }
+}
+
+fn names_contain(names: &HashSet<&str>, command: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        names
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(command))
+    } else {
+        names.contains(command)
+    }
+}
+
+fn names_have_prefix(names: &HashSet<&str>, prefix: &str, case_insensitive: bool) -> bool {
+    names
+        .iter()
+        .any(|candidate| command_name_starts_with(candidate, prefix, case_insensitive))
 }
 
 fn strip_command_quotes(value: &str) -> &str {
@@ -1479,6 +1571,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
         candidates.extend(static_candidates(context, &job.request, &token));
         candidates.extend(project_task_candidates(context, &job.request, &token));
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
+        canonicalize_command_case(&mut candidates, job.request.shell_family);
         cap_completion_memory(&mut candidates);
         if !send_completion_batch(&job, candidates.clone(), false, degraded.clone()) {
             continue;
@@ -1501,6 +1594,7 @@ fn completion_worker(receiver: &Receiver<CompletionJob>, context: &Arc<ProviderC
             }
         }
         candidates = rank_and_dedupe(candidates, &token.query, job.request.trigger);
+        canonicalize_command_case(&mut candidates, job.request.shell_family);
         cap_completion_memory(&mut candidates);
         let _ = send_completion_batch(&job, candidates, true, degraded);
     }
@@ -2634,6 +2728,40 @@ fn saturating_u32_index(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+/// Normalise command spelling on shells that resolve names case-insensitively.
+///
+/// PowerShell's command catalog frequently carries `PascalCase` names (`Where-Object`) and a PATH
+/// probe can return an executable whose on-disk spelling is uppercase (`WATCH.EXE`). The shell
+/// accepts the lowercase spelling, and lowercase is what the user typed and expects to see; the
+/// old list inserted the stored spelling, which then also failed the case-sensitive highlighter.
+fn canonicalize_command_case(candidates: &mut [CompletionCandidate], shell: ShellFamily) {
+    if !shell_resolves_case_insensitively(shell) {
+        return;
+    }
+    for candidate in candidates {
+        if !matches!(
+            candidate.kind,
+            CompletionKind::Command
+                | CompletionKind::Alias
+                | CompletionKind::Function
+                | CompletionKind::Builtin
+                | CompletionKind::Subcommand
+        ) {
+            continue;
+        }
+        let lower = candidate.insert_text.to_ascii_lowercase();
+        if lower != candidate.insert_text.as_ref() {
+            candidate.insert_text = Arc::from(lower.clone());
+            candidate.display_text = Arc::from(lower);
+            candidate.candidate_id = stable_candidate_id(
+                candidate.replacement,
+                candidate.insert_text.as_ref(),
+                candidate.source,
+            );
+        }
+    }
+}
+
 fn rank_and_dedupe(
     mut values: Vec<CompletionCandidate>,
     query: &str,
@@ -3363,21 +3491,72 @@ mod tests {
     }
 
     #[test]
+    fn powershell_matches_command_case_insensitively_but_bash_does_not() {
+        let broker = semantic_test_broker(&["watch"]);
+        *broker.path_cache.write() = vec!["watch".to_owned()];
+
+        let mut powershell = semantic_test_snapshot("WATCH");
+        powershell.shell_family = ShellFamily::PowerShell;
+        let decorations = broker.command_decorations_for_environment(&powershell, None);
+        assert_eq!(decorations[0].state, CommandValidityState::KnownExecutable);
+
+        let mut bash = semantic_test_snapshot("WATCH");
+        bash.shell_family = ShellFamily::Bash;
+        let decorations = broker.command_decorations_for_environment(&bash, None);
+        assert_eq!(decorations[0].state, CommandValidityState::Missing);
+    }
+
+    #[test]
+    fn powershell_completion_lowercases_the_inserted_command_name() {
+        let candidate = |value: &str| {
+            make_candidate(
+                ByteRange::new(0, 1),
+                value,
+                Some("executable in PATH"),
+                CompletionKind::Command,
+                CompletionGroup::Commands,
+                CompletionSource::Executable,
+                80.0,
+                true,
+                false,
+                None,
+                "w",
+            )
+        };
+        let mut windows = vec![candidate("WATCH")];
+        canonicalize_command_case(&mut windows, ShellFamily::PowerShell);
+        assert_eq!(windows[0].insert_text.as_ref(), "watch");
+        assert_eq!(windows[0].display_text.as_ref(), "watch");
+
+        let mut bash = vec![candidate("WATCH")];
+        canonicalize_command_case(&mut bash, ShellFamily::Bash);
+        assert_eq!(bash[0].insert_text.as_ref(), "WATCH");
+    }
+
+    #[test]
     fn remote_prefix_never_uses_the_local_executable_path() {
         let broker = semantic_test_broker(&["htop"]);
         *broker.path_cache.write() = vec!["htop".to_owned()];
 
         // Without a verified remote catalog the local client PATH must not colour the remote
-        // command. `hto` used to be green from the Mac's brew `htop`, while `htop` itself was
-        // neutral; both are neutral now.
+        // command. `hto` may use the curated remote dictionary as a prefix hint, but the exact
+        // word must come from that dictionary too, not from the Mac's brew PATH. It used to
+        // fall through to `Unknown` (no span) even though the prefix was green.
         let mut remote_prefix = semantic_test_snapshot("hto");
         remote_prefix.remote_context = true;
         let prefix = broker.command_decorations_for_environment(&remote_prefix, None);
-        assert_eq!(prefix[0].state, CommandValidityState::Unknown);
+        assert_eq!(prefix[0].state, CommandValidityState::KnownPrefix);
         let mut remote_exact = semantic_test_snapshot("htop");
         remote_exact.remote_context = true;
         let exact = broker.command_decorations_for_environment(&remote_exact, None);
-        assert_eq!(exact[0].state, CommandValidityState::Unknown);
+        assert_eq!(exact[0].state, CommandValidityState::KnownDictionary);
+        let exact_semantic = broker.semantic_decorations_for_environment(&remote_exact, None);
+        assert!(
+            exact_semantic
+                .spans
+                .iter()
+                .any(|span| { span.kind == InputSemanticKind::CommandExact })
+        );
 
         // A local pane still gets the real PATH answer.
         let local = broker.command_decorations_for_environment(

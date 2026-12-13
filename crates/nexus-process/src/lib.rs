@@ -367,6 +367,76 @@ pub fn exit_immediately(code: i32) -> ! {
     unsafe { libc::_exit(code) }
 }
 
+/// Deliver a real `CTRL_C_EVENT` to the console hosted by a child `ConPTY` shell.
+///
+/// Writing `0x03` to the ConPTY input pipe interrupts programs that read stdin as VT input
+/// (fullscreen TUIs and most cross-platform tools), but the Windows console host does not turn
+/// that byte into a console control event for native console programs such as `ping -t`. Those
+/// read `INPUT_RECORD`s and only stop when the console raises `CTRL_C_EVENT`. The event can only
+/// be raised in the calling process's console, so attach to the child console for the duration
+/// of the call and detach again. Returns `false` when Windows refused the attach or the event;
+/// callers then fall back to the VT byte.
+///
+/// Attach/FreeConsole are process-wide, so a process-wide lock serialises concurrent interrupts
+/// from different panes. The child shell and every descendant share the ConPTY console.
+#[cfg(windows)]
+#[must_use]
+pub fn send_ctrl_c_to_console(pid: u32) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+    };
+    use windows_sys::core::BOOL;
+
+    /// Keep the attached Nexus process alive while the console broadcasts the event to every
+    /// process in the group, including this one. Returning `TRUE` stops the chain for our process
+    /// only; the shell and its foreground child still receive the event.
+    unsafe extern "system" fn ignore_ctrl_c(_ctrl_type: u32) -> BOOL {
+        1
+    }
+
+    static CONSOLE_ATTACH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let Ok(_guard) = CONSOLE_ATTACH_LOCK.get_or_init(|| Mutex::new(())).lock() else {
+        return false;
+    };
+    if pid < 2 {
+        return false;
+    }
+    // A GUI host normally owns no console. A development build may be attached to its launcher's
+    // console; detach first so the event cannot reach the wrong process group.
+    // SAFETY: both calls take no arguments and have no preconditions. Failure is expected when
+    // the process is already console-free and is intentionally ignored.
+    unsafe {
+        FreeConsole();
+        if AttachConsole(pid) == 0 {
+            return false;
+        }
+    }
+    // Attaching puts this process in the same console group as the shell. Without a temporary
+    // ignore handler, `GenerateConsoleCtrlEvent` would also terminate the Nexus process itself;
+    // this was reproduced as STATUS_CONTROL_C_EXIT (0xC000013A) in the visual harness.
+    // SAFETY: the handler matches `PHANDLER_ROUTINE` and has no preconditions.
+    let installed = unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) };
+    if installed == 0 {
+        unsafe {
+            FreeConsole();
+        }
+        return false;
+    }
+    // SAFETY: the process is now attached to the child's console, so a process-group id of 0
+    // addresses exactly the processes in that console (the shell and `ping`).
+    let delivered = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0 };
+    // The event is delivered to the console control thread asynchronously; stay attached and keep
+    // ignoring Ctrl+C until it has passed this process.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // SAFETY: removes the handler installed by this call and detaches from the child console.
+    unsafe {
+        SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0);
+        FreeConsole();
+    }
+    delivered
+}
+
 /// Install the Windows console-control handler that terminates Nexus when the launching
 /// console goes away (Ctrl+C, Ctrl+Break, console close).
 ///

@@ -73,6 +73,15 @@ pub struct ShellIntegrationInfo {
     pub session_matches: bool,
     pub capabilities: BTreeSet<String>,
     pub catalog_generation: u64,
+    /// The remote Readline buffer reported by the `line-report` integration capability. It is
+    /// `None` until the shell answers a report request, and is replaced (never accumulated) on
+    /// every reply. The UI uses it to mirror a host-native completion back into the composer.
+    #[serde(default)]
+    pub line_report: Option<String>,
+    /// Monotonic counter that changes on every accepted line report. A request stores the last
+    /// value it saw so a late reply from an older request cannot overwrite a newer draft.
+    #[serde(default)]
+    pub line_report_generation: u64,
 }
 
 impl Default for ShellIntegrationInfo {
@@ -86,6 +95,8 @@ impl Default for ShellIntegrationInfo {
             session_matches: false,
             capabilities: BTreeSet::new(),
             catalog_generation: 0,
+            line_report: None,
+            line_report_generation: 0,
         }
     }
 }

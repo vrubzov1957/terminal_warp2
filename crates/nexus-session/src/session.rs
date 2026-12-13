@@ -654,6 +654,40 @@ impl SessionHandle {
         self.write_raw(vec![0x03])
     }
 
+    /// Interrupt a native console program rather than a VT-input reader.
+    ///
+    /// Fullscreen TUIs read raw VT input, so one ETX byte is the correct and complete signal and
+    /// [`Self::interrupt`] keeps that behaviour. Native Windows console programs (`ping -t`) read
+    /// `INPUT_RECORD`s: a `0x03` byte on the `ConPTY` input pipe is not turned into a console control
+    /// event, so Ctrl+C never reaches them. Attach to the child console and raise a real
+    /// `CTRL_C_EVENT`; if Windows refuses, fall back to the byte so nothing regresses.
+    pub fn interrupt_native(&self) -> io::Result<()> {
+        if let Self::Remote(remote) = self {
+            return remote.interrupt();
+        }
+        let _ = self
+            .local()
+            .core_tx
+            .try_send(CoreCommand::InterruptRequested);
+        #[cfg(windows)]
+        if let Some(pid) = self.local().child_pid {
+            if nexus_process::send_ctrl_c_to_console(pid) {
+                tracing::debug!(
+                    target: "nexus_session::session",
+                    pid,
+                    "raised a native console Ctrl+C for the child"
+                );
+                return Ok(());
+            }
+            tracing::debug!(
+                target: "nexus_session::session",
+                pid,
+                "native console Ctrl+C was refused; falling back to the ETX byte"
+            );
+        }
+        self.write_raw(vec![0x03])
+    }
+
     pub fn clear_visual_history(&self) -> io::Result<()> {
         if let Self::Remote(remote) = self {
             return remote.clear_visual_history();
@@ -2075,6 +2109,9 @@ fn spawn_projection_worker(
                 );
                 engine.set_retention(retention);
                 engine.set_pane_kind(pane_kind.clone());
+                // Windows ConPTY rewrites the screen and drops `?1049`, so the projection has
+                // to recognise the repaint pattern that a fullscreen program produces.
+                engine.set_screen_takeover_detection(cfg!(windows));
                 let markers_precede_rows = markers_precede_screen_rows(&pane_kind);
                 // Welcome/MOTD bytes are NOT advanced here because the PTY replays
                 // the same bytes shortly after session start. Feeding them to the

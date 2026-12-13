@@ -1022,7 +1022,7 @@ const TIMELINE_TERMINAL_PAINT_CACHE_BYTES: usize = 6 * 1024 * 1024;
 // records are compacted periodically so a very hot viewport cannot grow the queues unbounded.
 const TIMELINE_TERMINAL_SOURCE_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_SOURCE_CACHE_LIMIT * 4;
 const TIMELINE_TERMINAL_PAINT_LRU_TOUCH_LIMIT: usize = TIMELINE_TERMINAL_PAINT_CACHE_LIMIT * 4;
-const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 20.0;
+const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 10.0;
 
 /// Breathing room between the bottom-pinned last output row and the composer.
 ///
@@ -2261,7 +2261,8 @@ impl TerminalGlyphAtlas {
 #[derive(Clone, Debug)]
 struct TimelineScrollbarHandle {
     list: ListState,
-    /// Shared EMA of painted item heights; see `TimelineViewportPipeline::avg_item_height`.
+    /// Shared average of per-index painted item heights; see
+    /// `TimelineViewportPipeline::item_height_samples`.
     avg_item_height: Rc<Cell<Pixels>>,
     /// Row-pitch-based estimate used before the first frame has painted any item bounds.
     fallback_item_height: Pixels,
@@ -2451,12 +2452,23 @@ struct TimelineViewportPipeline {
     // frame-local interaction surface, not a second scroll-position model.
     painted_item_bounds: Vec<(usize, gpui::Bounds<Pixels>)>,
     painted_terminal_scenes: Vec<PaintedTerminalScene>,
-    /// Exponential moving average of the heights of the items painted last frame. The
-    /// timeline scrollbar derives its thumb geometry from item indices × this average
-    /// instead of GPUI's measured-height totals, which only cover the materialized window
-    /// and visibly bounced while scrolling (iteration 134). Shared with the per-frame
-    /// `TimelineScrollbarHandle` so position and content size always use one number.
+    /// Average of every item height measured so far, keyed by list index. The timeline
+    /// scrollbar derives its thumb geometry from item indices × this average instead of
+    /// GPUI's measured-height totals, which only cover the materialized window and visibly
+    /// bounced while scrolling (iteration 134). A plain average over *only the visible*
+    /// window made the thumb drift while the content was unchanged: blocks, headers and
+    /// output rows have very different heights, so scrolling changed the sample set every
+    /// frame. Per-index samples make the average stable at rest and update only when an
+    /// item's painted height actually changes.
+    ///
+    /// Shared with the per-frame `TimelineScrollbarHandle` so position and content size
+    /// always use one number.
     avg_item_height: Rc<Cell<Pixels>>,
+    /// Painted height per list index, `0.0` until the item has been materialised. Bounded by
+    /// the list's item count; cleared with the rest of the model on a rebuild.
+    item_height_samples: Vec<f32>,
+    item_height_sum: f32,
+    item_height_count: usize,
     cache_hits: u64,
     cache_misses: u64,
     cache_evictions: u64,
@@ -3029,6 +3041,21 @@ impl TimelineViewportPipeline {
         self.painted_item_bounds.retain(|(index, _)| *index < start);
         self.painted_terminal_scenes
             .retain(|scene| scene.item_index < start);
+        // Indices at/after `start` may describe different items after the splice. Drop their
+        // height samples so the next paint measures the new content instead of reusing a
+        // stale block-header/output-row height.
+        self.item_height_samples.truncate(start);
+        self.item_height_sum = self
+            .item_height_samples
+            .iter()
+            .copied()
+            .filter(|height| *height > 0.0)
+            .sum();
+        self.item_height_count = self
+            .item_height_samples
+            .iter()
+            .filter(|height| **height > 0.0)
+            .count();
     }
 
     fn clear(&mut self) {
@@ -3047,6 +3074,9 @@ impl TimelineViewportPipeline {
         self.last_materialized = None;
         self.last_visible = None;
         self.painted_item_bounds.clear();
+        self.item_height_samples.clear();
+        self.item_height_sum = 0.0;
+        self.item_height_count = 0;
         self.painted_terminal_scenes.clear();
     }
 
@@ -3068,22 +3098,35 @@ impl TimelineViewportPipeline {
         }
         let mut start = None;
         let mut end = 0usize;
-        // Refresh the item-height average while the previous frame's painted bounds are
-        // still populated (`begin_frame` clears them right after this call).
-        if !self.painted_item_bounds.is_empty() {
-            let total: f32 = self
-                .painted_item_bounds
-                .iter()
-                .map(|(_, bounds)| f32::from(bounds.size.height))
-                .sum();
-            let sample = px(total / self.painted_item_bounds.len() as f32);
-            let previous = self.avg_item_height.get();
-            let smoothed = if previous <= px(0.0) {
-                sample
-            } else {
-                previous * 0.875 + sample * 0.125
-            };
-            self.avg_item_height.set(smoothed.max(px(1.0)));
+        // Refresh the per-index height samples while the previous frame's painted bounds are
+        // still populated (`begin_frame` clears them right after this call). Only an item
+        // whose own height changed updates the total, so scrolling through different item
+        // types no longer moves the scrollbar thumb.
+        #[allow(clippy::cast_precision_loss)]
+        for (index, bounds) in &self.painted_item_bounds {
+            let index = *index;
+            if index >= self.known_item_count {
+                continue;
+            }
+            let height = f32::from(bounds.size.height).max(1.0);
+            if index >= self.item_height_samples.len() {
+                self.item_height_samples.resize(index + 1, 0.0);
+            }
+            let previous = self.item_height_samples[index];
+            if (previous - height).abs() > 0.01 {
+                if previous > 0.0 {
+                    self.item_height_sum -= previous;
+                } else {
+                    self.item_height_count = self.item_height_count.saturating_add(1);
+                }
+                self.item_height_samples[index] = height;
+                self.item_height_sum += height;
+            }
+        }
+        if self.item_height_count > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let average = self.item_height_sum / self.item_height_count as f32;
+            self.avg_item_height.set(px(average.max(1.0)));
         }
         // Use the frame-local bounds captured during GPUI prepaint. This also works at the exact
         // bottom sentinel where `ListState::bounds_for_item` intentionally has no real item bounds.
@@ -5204,6 +5247,8 @@ pub struct PaneView {
     terminal_fallback_fonts: TerminalFallbackFontFamilies,
     composer: Entity<TextareaState>,
     composer_enhanced: bool,
+    /// A Tab completion forwarded to an enhanced-SSH host, awaiting its `line` report.
+    remote_completion_request: Option<RemoteCompletionRequest>,
     composer_focused: bool,
     foreground_input_focus: FocusHandle,
     /// Set by the workspace while a chrome overlay (the command palette) owns the keyboard.
@@ -5297,6 +5342,12 @@ pub struct PaneView {
     pending_timeline_pointer_origin: Option<Point<Pixels>>,
     timeline_scroll: ScrollHandle,
     timeline_list: ListState,
+    /// True when rows were appended through `ListState::splice` and therefore entered the list
+    /// as unmeasured items with a zero-height summary. A pixel `scroll_by` across that region
+    /// crosses it almost instantly, then the lazy measurement pass moves the content under the
+    /// thumb — the fast-scroll blank/jump report. The next wheel or selection drag stamps the
+    /// row-height hint on the whole list before the native scroll runs.
+    timeline_item_heights_stale: bool,
     /// Sub-row pixels carried between wheel events in `line` scroll mode.
     line_scroll_remainder: f32,
     /// Config-derived terminal row height normalized to the device-pixel layout grid. Set on
@@ -6061,6 +6112,7 @@ impl PaneView {
             terminal_fallback_fonts,
             composer: composer.clone(),
             composer_enhanced: false,
+            remote_completion_request: None,
             composer_focused: true,
             foreground_input_focus,
             chrome_overlay_owns_focus: false,
@@ -6136,6 +6188,7 @@ impl PaneView {
             pending_block_click: None,
             pending_timeline_pointer_origin: None,
             timeline_scroll: ScrollHandle::new(),
+            timeline_item_heights_stale: false,
             timeline_list: {
                 let list = ListState::new(
                     0,
@@ -7119,6 +7172,7 @@ impl PaneView {
                         );
                     }
                     this.snapshot = snapshot;
+                    this.apply_pending_remote_completion(window, cx);
                     // Running-output snapshots are ordered deltas. Merge every publication
                     // into the persistent virtual model before deciding whether GPUI needs a
                     // frame. This is the same lossless/coalesced split used by mature terminal
@@ -8334,10 +8388,18 @@ impl PaneView {
     }
 
     fn effective_cwd(&self) -> &Path {
-        self.snapshot
-            .cwd
-            .as_deref()
-            .unwrap_or(self.session_start_cwd.as_path())
+        // A dormant tab restores its archive before the shell integration handshake has a
+        // chance to report the live directory. The persisted tab title already names the
+        // correct folder, so the restored context is the truthful fallback until the pane
+        // activates and the PTY attaches; without it the tab strip named the process cwd
+        // (`/` on macOS, the application folder on Windows) for every inactive tab.
+        preferred_cwd(
+            self.snapshot.cwd.as_deref(),
+            self.restored_context
+                .as_ref()
+                .and_then(|context| context.previous_cwd.as_deref()),
+            self.session_start_cwd.as_path(),
+        )
     }
 
     fn history_session_template_id(&self) -> Option<String> {
@@ -8984,12 +9046,30 @@ impl PaneView {
             );
             return;
         }
-        if let Some(session) = &self.session
-            && let Err(error) = session.interrupt()
-        {
+        self.interrupt_block_session();
+        cx.notify();
+    }
+
+    /// Interrupt the running command with the signal its reader understands: ETX for a VT input
+    /// stream, a native console control event for a Windows block command.
+    fn interrupt_block_session(&mut self) {
+        let native_console = prefers_native_console_interrupt(
+            cfg!(windows),
+            &self.snapshot.pane_kind,
+            self.effective_mode(),
+            self.snapshot.modes.alternate_screen,
+        );
+        let Some(session) = &self.session else {
+            return;
+        };
+        let result = if native_console {
+            session.interrupt_native()
+        } else {
+            session.interrupt()
+        };
+        if let Err(error) = result {
             self.status_message = Some(error.to_string());
         }
-        cx.notify();
     }
 
     fn prepare_running_command_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9012,6 +9092,9 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A submission clears the remote Readline line; a completion reply that arrives after it
+        // must not resurrect the old buffer.
+        self.remote_completion_request = None;
         if command.trim().is_empty() {
             if !submit_phase_accepts_commands(self.session_bootstrap_phase) {
                 return;
@@ -9183,6 +9266,7 @@ impl PaneView {
                     | CommandValidityState::KnownBuiltin
                     | CommandValidityState::KnownAlias
                     | CommandValidityState::KnownFunction
+                    | CommandValidityState::KnownDictionary
                     | CommandValidityState::ExistingExecutablePath
             )
         });
@@ -13390,12 +13474,94 @@ impl PaneView {
         // Completion/Cactus operates on the currently displayed preview as an editable
         // draft, so a recalled preview is committed first.
         self.accept_prompt_history_preview();
+        // Enhanced SSH runs a real host shell with its own Readline. Forward the draft and Tab
+        // there and mirror the buffer it completes to, instead of showing a local selector that
+        // does not know the remote PATH.
+        if self.request_remote_line_completion(window, cx) {
+            return;
+        }
         let anchor = self.composer_completion_anchor(cx);
         let path_target = self.tab_token_targets_path_or_directory(cx, &anchor);
         if anchor.command_position && !path_target && self.accept_intent_tip(window, cx) {
             return;
         }
         self.open_tab_completion(&anchor, window, cx);
+    }
+
+    /// An enhanced-SSH pane with a verified integration that advertises both private Readline
+    /// bindings can run completion on the host. Classic SSH has no block prompt to return to, and
+    /// an unverified shell must never receive the private sequences.
+    fn remote_line_completion_supported(&self) -> bool {
+        let integration = &self.snapshot.shell_integration;
+        remote_line_completion_available(
+            &self.snapshot.pane_kind,
+            self.effective_mode(),
+            self.session.is_some(),
+            integration,
+        )
+    }
+
+    /// Send the current draft and one Tab to the host shell, then ask Readline to report the
+    /// completed buffer. All three writes are ordered in one PTY write, so the report runs after
+    /// completion has been applied. Returns `false` when the local selector should handle Tab.
+    ///
+    /// Completion applies at the end of the line: a caret inside the draft keeps the local
+    /// selector because cursor movement in bytes cannot be mapped to remote display cells.
+    fn request_remote_line_completion(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.remote_line_completion_supported() {
+            return false;
+        }
+        let (draft, cursor) = {
+            let composer = self.composer.read(cx);
+            (composer.value().to_string(), input_cursor_byte(composer))
+        };
+        if draft.is_empty()
+            || draft.len() > MAX_REMOTE_COMPLETION_DRAFT_BYTES
+            || cursor != draft.len()
+        {
+            return false;
+        }
+        let generation = self.snapshot.shell_integration.line_report_generation;
+        let bytes = remote_completion_request_bytes(&draft);
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if let Err(error) = session.write_raw(bytes) {
+            // Falling back to the local selector keeps Tab useful instead of swallowing it.
+            self.status_message = Some(error.to_string());
+            cx.notify();
+            return false;
+        }
+        self.remote_completion_request = Some(RemoteCompletionRequest { draft, generation });
+        cx.notify();
+        true
+    }
+
+    /// Apply one host-native completion reply. A newer generation than the one observed at the
+    /// request, and an unchanged draft, prove the reply belongs to this Tab and that the user has
+    /// not typed during the round trip. Everything else is dropped.
+    fn apply_pending_remote_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.remote_completion_request.clone() else {
+            return;
+        };
+        if self.snapshot.shell_integration.line_report_generation <= request.generation {
+            return;
+        }
+        self.remote_completion_request = None;
+        if !matches!(self.effective_mode(), InteractionMode::NativePrompt)
+            || self.overlay.is_some()
+            || self.composer.read(cx).value() != request.draft
+        {
+            return;
+        }
+        let Some(line) = self.snapshot.shell_integration.line_report.clone() else {
+            return;
+        };
+        self.set_composer_draft(&line, window, cx);
     }
 
     fn composer_completion_anchor(&self, cx: &Context<Self>) -> nexus_ergonomics::CompletionAnchor {
@@ -14574,6 +14740,7 @@ impl PaneView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.ensure_timeline_item_height_hints();
         let item_count = self.timeline_list.item_count();
         if self.timeline_list.logical_scroll_top().item_ix >= item_count {
             // Tail sentinel: the list is bottom-pinned. There is nothing below the tail, and
@@ -14602,6 +14769,35 @@ impl PaneView {
         // The first line is the only content edge for an upward drag; stop the loop instead of
         // ticking a no-op every frame (the tail edge is handled above).
         !(step < px(0.0) && drag_scroll_reached_top(after.item_ix, after.offset_in_item))
+    }
+
+    /// Stamp the measured terminal row height onto every unmeasured item before a user scroll.
+    ///
+    /// End-spliced rows enter GPUI's `SumTree` as `Unmeasured` entries whose summary height is
+    /// zero until the paint pass measures them. A pixel `scroll_by` then crosses that whole
+    /// region in one step, and the following measurement pass relocates the content — the
+    /// fast-scroll blank viewport and the burst of rows at the end of it. The list is
+    /// near-uniform by construction (one timeline item per terminal row), so the row pitch is a
+    /// correct hint; headers and footers are re-measured when they enter the viewport. The
+    /// operation rebuilds the item summaries, so it runs once per append batch on the first
+    /// navigation gesture, never on every frame.
+    fn ensure_timeline_item_height_hints(&mut self) {
+        if !self.timeline_item_heights_stale {
+            return;
+        }
+        let row = self.timeline_row_height();
+        if f32::from(row) <= 0.0 {
+            return;
+        }
+        let items = self.timeline_list.item_count();
+        self.timeline_list.clone().with_uniform_item_height(row);
+        self.timeline_item_heights_stale = false;
+        tracing::debug!(
+            target: "nexus::scroll",
+            items,
+            row = f32::from(row),
+            "applied uniform row-height hints before a user scroll"
+        );
     }
 
     /// Consume a wheel gesture in `line` mode: accumulate pixels, move the timeline by whole
@@ -15988,11 +16184,7 @@ impl PaneView {
                                 "interrupt-inline-capture",
                                 "Interrupt",
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(session) = &this.session
-                                        && let Err(error) = session.interrupt()
-                                    {
-                                        this.status_message = Some(error.to_string());
-                                    }
+                                    this.interrupt_block_session();
                                     cx.notify();
                                 }),
                             ))
@@ -16318,7 +16510,9 @@ impl PaneView {
             model.wrap_columns = wrap_columns;
             model.recalculate_item_starts();
             self.timeline_viewport_pipeline.borrow_mut().clear();
-            self.timeline_list.reset(model.item_count);
+            self.timeline_list
+                .reset_with_uniform_height(model.item_count, self.timeline_row_height());
+            self.timeline_item_heights_stale = false;
             if let Some(anchor) = scroll_anchor {
                 restore_timeline_scroll_anchor(
                     &self.timeline_list,
@@ -16388,7 +16582,9 @@ impl PaneView {
             }
             if typography_changed {
                 self.timeline_viewport_pipeline.borrow_mut().clear();
-                self.timeline_list.reset(model.item_count);
+                self.timeline_list
+                    .reset_with_uniform_height(model.item_count, self.timeline_row_height());
+                self.timeline_item_heights_stale = false;
                 if let Some(anchor) = scroll_anchor {
                     restore_timeline_scroll_anchor(
                         &self.timeline_list,
@@ -16419,6 +16615,12 @@ impl PaneView {
                     // content anchor below re-pins mid-list viewports exactly — including the
                     // count changes above the viewport that an end-splice cannot shift.
                     apply_timeline_item_count_delta(&self.timeline_list, model.item_count);
+                    if model.item_count > previous_item_count {
+                        // End-spliced rows are `Unmeasured` with no height hint until they are
+                        // painted. Mark the list so the next user scroll stamps the row height
+                        // before GPUI converts a wheel pixel delta through the zero-height gap.
+                        self.timeline_item_heights_stale = true;
+                    }
                     if let Some(anchor) = scroll_anchor {
                         // Identity remap: incremental count deltas in this path are tail
                         // appends/removals of block output, so the anchor's chunk K still
@@ -17505,6 +17707,10 @@ impl PaneView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.active_search_block.take().is_some() {
+                        tracing::debug!(
+                            target: "nexus::block_filter",
+                            "timeline mouse-down cleared the open block filter"
+                        );
                         // Do not force composer focus here: the outside click may target another
                         // explicit text owner. Ordinary timeline mouse-up restores prompt focus.
                         cx.notify();
@@ -17667,6 +17873,7 @@ impl PaneView {
                                         }
                                         let consumed = pane
                                             .update(cx, |this, cx| {
+                                                this.ensure_timeline_item_height_hints();
                                                 this.handle_line_wheel(event, cx)
                                             })
                                             .unwrap_or(false);
@@ -18333,6 +18540,12 @@ impl PaneView {
                                     }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        tracing::debug!(
+                                            target: "nexus::block_filter",
+                                            block = %id,
+                                            was_open = this.active_search_block == Some(id),
+                                            "block filter toggle clicked"
+                                        );
                                         if this.active_search_block == Some(id) {
                                             this.active_search_block = None;
                                             this.restore_prompt_focus_after_timeline_interaction(window, cx);
@@ -18453,18 +18666,19 @@ impl PaneView {
                         .id(("block-filter-popover", index))
                         .absolute()
                         .right(px(44.0))
-                        .top(px(34.0))
+                        .top(px(38.0))
                         .w(px(BLOCK_FILTER_POPOVER_WIDTH))
+                        .h(px(BLOCK_FILTER_CONTROL_HEIGHT + 6.0))
                         .flex()
                         .items_center()
                         .gap_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
                         .border_color(Palette::border())
                         .bg(Palette::surface_raised())
                         .shadow_lg()
-                        .px(px(3.0))
-                        .py(px(1.0))
+                        .px(px(4.0))
+                        .py(px(3.0))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
@@ -18967,11 +19181,7 @@ impl PaneView {
                     ("interrupt", index),
                     "Interrupt",
                     cx.listener(|this, _, _, cx| {
-                        if let Some(session) = &this.session
-                            && let Err(error) = session.interrupt()
-                        {
-                            this.status_message = Some(error.to_string());
-                        }
+                        this.interrupt_block_session();
                         this.open_block_menu = None;
                         cx.notify();
                     }),
@@ -22913,7 +23123,7 @@ fn render_timeline_virtual_block_header(
         .flex_col()
         .w_full()
         .min_w_0()
-        .px_2()
+        .px_1()
         .bg(surface_color)
         // Bubble ordinary header clicks instead of capturing them. Child controls (filter,
         // syntax, three-dot menu) can therefore consume their own mouse-down before the header
@@ -22965,7 +23175,7 @@ fn render_timeline_virtual_block_header(
                 .w_full()
                 .min_w_0()
                 .h(status_height)
-                .px_3()
+                .px(px(6.0))
                 .child(
                     div()
                         .id(SharedString::from(format!("virtual-block-focus-{id}")))
@@ -23015,6 +23225,10 @@ fn render_timeline_virtual_block_header(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     window.listener_for(&state.pane, |_, _, _, cx| {
+                                        tracing::debug!(
+                                            target: "nexus::block_filter",
+                                            "virtual block filter button mouse-down"
+                                        );
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -23040,6 +23254,12 @@ fn render_timeline_virtual_block_header(
                                     &pane_for_filter,
                                     move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        tracing::debug!(
+                                            target: "nexus::block_filter",
+                                            block = %id,
+                                            was_open = this.active_search_block == Some(id),
+                                            "virtual block filter toggle clicked"
+                                        );
                                         if this.active_search_block == Some(id) {
                                             this.active_search_block = None;
                                             this.restore_prompt_focus_after_timeline_interaction(
@@ -23168,7 +23388,7 @@ fn render_timeline_virtual_block_header(
                 .w_full()
                 .min_w_0()
                 .h(command_height)
-                .px_3()
+                .px(px(6.0))
                 .mb(command_gap)
                 .children(command_lines)
         })
@@ -23183,19 +23403,23 @@ fn render_timeline_virtual_block_header(
                     )))
                     .absolute()
                     .right(px(40.0))
-                    .top(px(32.0))
+                    // Inside the status band so the list's item stacking and clipping cannot
+                    // cover it. The card keeps the funnel visible to its right and has its own
+                    // close button; an outside click also dismisses it.
+                    .top(px(4.0))
                     .w(px(BLOCK_FILTER_POPOVER_WIDTH))
                     .max_w(px(BLOCK_FILTER_POPOVER_WIDTH))
+                    .h(px(BLOCK_FILTER_CONTROL_HEIGHT + 6.0))
                     .flex()
                     .items_center()
                     .gap_1()
-                    .rounded_md()
+                    .rounded_lg()
                     .border_1()
                     .border_color(Palette::border())
                     .bg(Palette::surface_raised())
                     .shadow_lg()
-                    .px(px(3.0))
-                    .py(px(1.0))
+                    .px(px(4.0))
+                    .py(px(3.0))
                     .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -28850,6 +29074,7 @@ fn composer_validation_color(
             | CommandValidityState::KnownBuiltin
             | CommandValidityState::KnownAlias
             | CommandValidityState::KnownFunction
+            | CommandValidityState::KnownDictionary
             | CommandValidityState::KnownPrefix => Palette::success(),
             CommandValidityState::Missing
             | CommandValidityState::NotExecutablePath
@@ -29346,9 +29571,9 @@ impl BlockFilterMatcher {
     }
 }
 
-const BLOCK_FILTER_POPOVER_WIDTH: f32 = 296.0;
-const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 18.0;
-const BLOCK_FILTER_TEXT_SIZE: f32 = 9.0;
+const BLOCK_FILTER_POPOVER_WIDTH: f32 = 268.0;
+const BLOCK_FILTER_CONTROL_HEIGHT: f32 = 26.0;
+const BLOCK_FILTER_TEXT_SIZE: f32 = 10.5;
 
 const TIMELINE_BLOCK_HEADER_HEIGHT: f32 = 38.0;
 /// Rows occupied by the block status band (`cwd · duration · exit`). Exactly one row: the band
@@ -29646,6 +29871,22 @@ const PATH_VALIDATION_CACHE_TTL: Duration = Duration::from_secs(2);
 const WARP_RUNNING_BLOCK_MIN_HEIGHT: f32 = 80.0;
 const WARP_RUNNING_FOOTER_RESERVE: f32 = 32.0;
 const MAX_FOREGROUND_PASTE_BYTES: usize = 1024 * 1024;
+/// Private Readline bindings installed by the enhanced-SSH integration. `CLEAR` is the existing
+/// line reset used before a native submission; `REPORT` asks the shell to print its buffer.
+const NATIVE_LINE_CLEAR_SEQUENCE: &[u8] = b"\x1b[99;78~";
+const NATIVE_LINE_REPORT_SEQUENCE: &[u8] = b"\x1b\x1f";
+/// Cap on one mirror request. A longer draft is not a completion candidate; forwarding it would
+/// also exceed the report transport bound.
+const MAX_REMOTE_COMPLETION_DRAFT_BYTES: usize = 4_096;
+
+/// One in-flight host-native completion. The reported buffer is applied only when the shell has
+/// published a newer report than the one observed before the request, and only if the user has
+/// not edited the draft in the round trip.
+#[derive(Clone, Debug)]
+struct RemoteCompletionRequest {
+    draft: String,
+    generation: u64,
+}
 
 #[derive(Clone, Debug, Default)]
 enum PromptHistoryNavigation {
@@ -30491,6 +30732,71 @@ fn foreground_input_active_for(
     ) || active_block_running
 }
 
+/// Directory authority for a pane, in decreasing order of freshness.
+///
+/// The live snapshot wins once the shell integration reports. Before that, a dormant restored
+/// tab still has the directory it was archived with; the spawn cwd is only a last resort because
+/// it is the process directory (`/` or the application folder) for a restore that never reattached.
+fn preferred_cwd<'a>(
+    snapshot: Option<&'a Path>,
+    restored: Option<&'a Path>,
+    session_start: &'a Path,
+) -> &'a Path {
+    snapshot.or(restored).unwrap_or(session_start)
+}
+
+/// Native Windows console programs (`ping -t`) read console input records, not VT bytes, so an
+/// ETX byte on the `ConPTY` pipe does not reach them; they need a real `CTRL_C_EVENT`. Fullscreen
+/// programs own a VT input stream and must keep the single ETX byte path (`interrupt()`).
+/// `alternate_screen` covers both the native `?1049` flag and the `ConPTY` screen-takeover fallback.
+/// One ordered PTY write for a host-native completion: reset the remote line, type the draft,
+/// press Tab, then ask for the completed buffer. The order is the contract; the report must be
+/// read after completion, never interleaved with it.
+fn remote_completion_request_bytes(draft: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(draft.len() + 32);
+    bytes.extend_from_slice(NATIVE_LINE_CLEAR_SEQUENCE);
+    bytes.extend_from_slice(draft.as_bytes());
+    bytes.push(b'\t');
+    bytes.extend_from_slice(NATIVE_LINE_REPORT_SEQUENCE);
+    bytes
+}
+
+/// Enhanced SSH with a verified integration that advertises both private Readline bindings can
+/// run completion on the host. Classic SSH has no block prompt to return to, and an unverified
+/// shell must never receive the private sequences.
+fn remote_line_completion_available(
+    pane_kind: &PaneKind,
+    mode: InteractionMode,
+    has_session: bool,
+    integration: &nexus_domain::ShellIntegrationInfo,
+) -> bool {
+    has_session
+        && matches!(
+            pane_kind,
+            PaneKind::Ssh {
+                remote_mode: RemoteInteractionMode::Enhanced,
+                ..
+            }
+        )
+        && mode == InteractionMode::NativePrompt
+        && integration.session_matches
+        && integration.trust == IntegrationTrust::NexusVerified
+        && integration.capabilities.contains("line-clear")
+        && integration.capabilities.contains("line-report")
+}
+
+fn prefers_native_console_interrupt(
+    windows: bool,
+    pane_kind: &PaneKind,
+    mode: InteractionMode,
+    alternate_screen: bool,
+) -> bool {
+    windows
+        && matches!(pane_kind, PaneKind::LocalShell)
+        && !matches!(mode, InteractionMode::AlternateScreenCapture)
+        && !alternate_screen
+}
+
 fn inline_capture_visible_for(mode: InteractionMode, expanded: bool, pane_kind: &PaneKind) -> bool {
     matches!(mode, InteractionMode::InlinePassthrough)
         && (expanded
@@ -30621,9 +30927,11 @@ mod tests {
         is_overlay_enter_artifact, is_right_key, is_tab_key, is_up_key,
         merge_live_and_restored_blocks, move_picker_selection_by_wheel, normalize_foreground_paste,
         output_replacement_damage, pane_owned_reflow_candidates,
-        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, prompt_history_matches,
-        pty_resize_is_material, reflow_output_chunk_rows, reflow_visible_pane_owned_records,
-        remap_timeline_row_index, remove_inserted_newline_before_cursor, replace_restored_blocks,
+        pane_owned_reflow_geometry_settled, picker_is_composer_inverted, preferred_cwd,
+        prefers_native_console_interrupt, prompt_history_matches, pty_resize_is_material,
+        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_row_index,
+        remote_completion_request_bytes, remote_line_completion_available,
+        remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
         shell_diagnostics_enabled, snapped_terminal_cell_width_px,
         snapshot_has_meaningful_activity, snapshot_repaint_required, snapshot_semantic_refreshes,
@@ -30649,10 +30957,10 @@ mod tests {
     use gpui_base::input::NexusCaretShape;
     use gpui_component::input::Position;
     use nexus_domain::{
-        BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, InteractionMode,
-        MouseTracking, PaneId, PaneKind, ProjectionSnapshot, RemoteInteractionMode, SessionId,
-        SessionStatus, StyledLine, StyledRun, TerminalColor, TerminalDimensions, TerminalModes,
-        TextStyle, config::CursorStyle,
+        BlockId, BlockRecord, BlockStatus, ByteRange, CommandSource, IntegrationTrust,
+        InteractionMode, MouseTracking, PaneId, PaneKind, ProjectionSnapshot,
+        RemoteInteractionMode, SessionId, SessionStatus, StyledLine, StyledRun, TerminalColor,
+        TerminalDimensions, TerminalModes, TextStyle, config::CursorStyle,
     };
     use nexus_ergonomics::{
         CommandDecoration, CommandValidityState, CompletionSource, InputSemanticKind,
@@ -31229,6 +31537,26 @@ mod tests {
     }
 
     #[test]
+    fn uniform_height_hints_keep_a_pixel_scroll_on_the_row_grid() {
+        // End-spliced rows have no measured height until painted. With the row-pitch hint the
+        // list's pixel space is complete, so a wheel step lands on the same row a measured list
+        // would show instead of jumping across the zero-height region.
+        let hinted = ListState::new(100, ListAlignment::Bottom, px(0.0));
+        hinted.reset_with_uniform_height(100, px(20.0));
+        hinted.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        hinted.scroll_by(px(200.0));
+        assert_eq!(hinted.logical_scroll_top().item_ix, 10);
+        assert_eq!(hinted.logical_scroll_top().offset_in_item, px(0.0));
+
+        hinted.scroll_by(px(-50.0));
+        assert_eq!(hinted.logical_scroll_top().item_ix, 7);
+        assert_eq!(hinted.logical_scroll_top().offset_in_item, px(10.0));
+    }
+
+    #[test]
     fn timeline_scrollbar_geometry_is_item_index_based() {
         use gpui_component::scroll::ScrollbarHandle;
         use std::{cell::Cell, rc::Rc};
@@ -31286,7 +31614,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_pipeline_averages_painted_item_heights_once_per_frame() {
+    fn viewport_pipeline_averages_each_item_height_once_per_index() {
         let mut pipeline = TimelineViewportPipeline::default();
         pipeline.begin_frame(4);
         pipeline.record_painted_item_bounds(
@@ -31302,21 +31630,60 @@ mod tests {
         // First sample: no previous average, so the raw mean wins.
         assert_eq!(pipeline.avg_item_height.get(), px(30.0));
 
-        // The average survives `begin_frame` (which clears the frame-local bounds) and
-        // smooths subsequent samples instead of snapping.
+        // The average survives `begin_frame` (which clears the frame-local bounds): an idle
+        // frame or a scroll through already-measured items must not change the thumb.
         pipeline.begin_frame(4);
         pipeline.capture_visible_range(&list);
         assert_eq!(pipeline.avg_item_height.get(), px(30.0));
+
+        // Re-painting the same items with the same heights is stable.
+        pipeline.begin_frame(4);
+        pipeline.record_painted_item_bounds(
+            0,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+        );
+        pipeline.capture_visible_range(&list);
+        assert_eq!(pipeline.avg_item_height.get(), px(30.0));
+
+        // A genuinely changed item height updates exactly that index, not an EMA of the
+        // visible window: (50 + 40) / 2.
         pipeline.begin_frame(4);
         pipeline.record_painted_item_bounds(
             0,
             bounds(point(px(0.0), px(0.0)), size(px(100.0), px(50.0))),
         );
         pipeline.capture_visible_range(&list);
-        let smoothed = pipeline.avg_item_height.get();
-        assert!(
-            smoothed > px(30.0) && smoothed < px(50.0),
-            "smoothed {smoothed:?}"
+        assert_eq!(pipeline.avg_item_height.get(), px(45.0));
+
+        // Scrolling to untouched indices adds their real measurements once; re-painting those
+        // same indices does not move the average again.
+        pipeline.begin_frame(4);
+        pipeline.record_painted_item_bounds(
+            2,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(12.0))),
+        );
+        pipeline.record_painted_item_bounds(
+            3,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(12.0))),
+        );
+        pipeline.capture_visible_range(&list);
+        assert_eq!(
+            pipeline.avg_item_height.get(),
+            px((50.0 + 40.0 + 12.0 + 12.0) / 4.0)
+        );
+        pipeline.begin_frame(4);
+        pipeline.record_painted_item_bounds(
+            2,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(12.0))),
+        );
+        pipeline.record_painted_item_bounds(
+            3,
+            bounds(point(px(0.0), px(0.0)), size(px(100.0), px(12.0))),
+        );
+        pipeline.capture_visible_range(&list);
+        assert_eq!(
+            pipeline.avg_item_height.get(),
+            px((50.0 + 40.0 + 12.0 + 12.0) / 4.0)
         );
     }
 
@@ -33124,8 +33491,10 @@ mod tests {
     #[test]
     fn block_filter_popover_geometry_stays_compact() {
         assert!(BLOCK_FILTER_POPOVER_WIDTH <= 320.0);
-        assert!(BLOCK_FILTER_CONTROL_HEIGHT <= 22.0);
-        assert!(BLOCK_FILTER_TEXT_SIZE <= 10.0);
+        // A one-line filter must have room for a normal text field: the old 18 pt control
+        // clipped descenders and looked like a stray strip above the block.
+        assert!((24.0..=30.0).contains(&BLOCK_FILTER_CONTROL_HEIGHT));
+        assert!((10.0..=12.0).contains(&BLOCK_FILTER_TEXT_SIZE));
     }
 
     #[test]
@@ -33623,6 +33992,144 @@ mod tests {
     fn path_byte_ranges_reject_invalid_utf8_boundaries() {
         let text = "é";
         assert!(byte_range_to_input_positions(text, ByteRange { start: 1, end: 2 }).is_none());
+    }
+
+    #[test]
+    fn native_windows_interrupt_is_used_only_for_block_mode_local_commands() {
+        let local = PaneKind::LocalShell;
+        assert!(prefers_native_console_interrupt(
+            true,
+            &local,
+            InteractionMode::InlinePassthrough,
+            false
+        ));
+        assert!(prefers_native_console_interrupt(
+            true,
+            &local,
+            InteractionMode::NativePrompt,
+            false
+        ));
+        // A fullscreen program owns the VT input stream: ETX, never a console control event.
+        assert!(!prefers_native_console_interrupt(
+            true,
+            &local,
+            InteractionMode::AlternateScreenCapture,
+            true
+        ));
+        // The ConPTY screen-takeover fallback also sets the mode flag while the effective mode
+        // is still InlinePassthrough for one frame; the flag must win.
+        assert!(!prefers_native_console_interrupt(
+            true,
+            &local,
+            InteractionMode::InlinePassthrough,
+            true
+        ));
+        // macOS keeps the byte path.
+        assert!(!prefers_native_console_interrupt(
+            false,
+            &local,
+            InteractionMode::InlinePassthrough,
+            false
+        ));
+    }
+
+    #[test]
+    fn host_completion_requires_enhanced_verified_line_report() {
+        let enhanced = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Enhanced,
+        };
+        let classic = PaneKind::Ssh {
+            host_id: "host".to_owned(),
+            connection_id: "connection".to_owned(),
+            remote_mode: RemoteInteractionMode::Classic,
+        };
+        let integration = nexus_domain::ShellIntegrationInfo {
+            session_matches: true,
+            trust: IntegrationTrust::NexusVerified,
+            capabilities: ["osc133", "osc7", "line-clear", "line-report"]
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            ..Default::default()
+        };
+        assert!(remote_line_completion_available(
+            &enhanced,
+            InteractionMode::NativePrompt,
+            true,
+            &integration
+        ));
+        assert!(!remote_line_completion_available(
+            &classic,
+            InteractionMode::NativePrompt,
+            true,
+            &integration
+        ));
+        assert!(!remote_line_completion_available(
+            &enhanced,
+            InteractionMode::InlinePassthrough,
+            true,
+            &integration
+        ));
+        assert!(!remote_line_completion_available(
+            &enhanced,
+            InteractionMode::NativePrompt,
+            false,
+            &integration
+        ));
+
+        let mut no_report = integration.clone();
+        no_report.capabilities.remove("line-report");
+        assert!(!remote_line_completion_available(
+            &enhanced,
+            InteractionMode::NativePrompt,
+            true,
+            &no_report
+        ));
+
+        let mut third_party = integration.clone();
+        third_party.trust = IntegrationTrust::ThirdPartyOsc133;
+        assert!(!remote_line_completion_available(
+            &enhanced,
+            InteractionMode::NativePrompt,
+            true,
+            &third_party
+        ));
+
+        let local = PaneKind::LocalShell;
+        assert!(!remote_line_completion_available(
+            &local,
+            InteractionMode::NativePrompt,
+            true,
+            &integration
+        ));
+    }
+
+    #[test]
+    fn host_completion_request_clears_types_completes_then_reports() {
+        let bytes = remote_completion_request_bytes("cat RE");
+        assert_eq!(
+            bytes,
+            b"\x1b[99;78~cat RE\t\x1b\x1f".to_vec(),
+            "clear, draft, Tab, report must stay one ordered write"
+        );
+    }
+
+    #[test]
+    fn restored_cwd_beats_process_fallback_for_dormant_tabs() {
+        let snapshot = PathBuf::from("/Users/example/project");
+        let restored = PathBuf::from("/Users/example/restored");
+        let process = PathBuf::from("/");
+        assert_eq!(
+            preferred_cwd(Some(&snapshot), Some(&restored), &process),
+            snapshot.as_path()
+        );
+        assert_eq!(
+            preferred_cwd(None, Some(&restored), &process),
+            restored.as_path()
+        );
+        assert_eq!(preferred_cwd(None, None, &process), process.as_path());
     }
 
     #[test]
@@ -34817,9 +35324,9 @@ mod tests {
 
     #[test]
     fn direct_terminal_scene_horizontal_padding_tracks_ui_zoom() {
-        assert_eq!(timeline_output_horizontal_padding_px(1.0), 20.0);
-        assert_eq!(timeline_output_horizontal_padding_px(1.25), 25.0);
-        assert_eq!(timeline_output_horizontal_padding_px(0.8), 16.0);
+        assert_eq!(timeline_output_horizontal_padding_px(1.0), 10.0);
+        assert_eq!(timeline_output_horizontal_padding_px(1.25), 12.5);
+        assert_eq!(timeline_output_horizontal_padding_px(0.8), 8.0);
     }
 
     #[test]

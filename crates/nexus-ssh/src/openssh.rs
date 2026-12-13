@@ -315,7 +315,7 @@ __nexus_osc() {
 
 __nexus_private_event() {
     local event="$1"
-    local caps="${2:-osc133,osc7,line-clear}"
+    local caps="${2:-${__NEXUS_DEFAULT_CAPS:-osc133,osc7,line-clear}}"
     __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;platform=${NEXUS_REMOTE_PLATFORM};event=${event};caps=${caps}"
 }
 
@@ -353,13 +353,25 @@ __nexus_emit_cwd() {
 
 # Nexus native submissions clear the remote Readline buffer through a private
 # key sequence before injecting command bytes. Install it after the user rc so
-# the binding is stable and does not replace any ordinary shortcut.
+# the binding is stable and does not replace any ordinary shortcut. The second
+# private sequence answers a completion request with the current buffer: the
+# composer sends the draft plus Tab, then asks Readline what it completed to,
+# so host-native completion can be mirrored back without guessing at echo.
+__nexus_report_line() {
+    local __nexus_line="${READLINE_LINE:-}"
+    local __nexus_encoded
+    __nexus_encoded="$(printf '%s' "$__nexus_line" | base64 2>/dev/null | tr -d '\n')"
+    __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=${NEXUS_INTEGRATION_VERSION};shell=bash;platform=${NEXUS_REMOTE_PLATFORM};event=line;line=${__nexus_encoded}"
+}
 for __nexus_keymap in emacs-standard emacs-meta vi-insert; do
     bind -m "$__nexus_keymap" '"\e[99;78~": kill-whole-line' 2>/dev/null || true
 done
 for __nexus_keymap in vi-command vi-move; do
     bind -m "$__nexus_keymap" '"\e[99;78~": "0Di"' 2>/dev/null || true
 done
+# bash 3.2 rejects `bind -x` on a CSI sequence ("cannot find keymap for command"),
+# so the report uses a private Meta-Control sequence instead. The binding is installed
+# at the first prompt by __nexus_prompt_command; see the comment there.
 unset __nexus_keymap
 
 __nexus_preexec() {
@@ -376,8 +388,20 @@ __nexus_preexec() {
     fi
 }
 
+__NEXUS_DEFAULT_CAPS="osc133,osc7,line-clear"
+__NEXUS_LINE_REPORT_BOUND=0
 __nexus_prompt_command() {
     local status=$?
+    # A `bind -x` installed straight from the rcfile runs without the line buffer on
+    # bash 3.2, so install it at the first real prompt and advertise the capability only
+    # after the binding exists. Older shells without command bindings keep the base caps.
+    if [[ "${BASH_VERSINFO[0]:-0}" -ge 4 ]] \
+        && [[ "$__NEXUS_LINE_REPORT_BOUND" != "1" ]] \
+        && bind -x '"\e\C-_": __nexus_report_line' 2>/dev/null; then
+        bind -m vi-insert -x '"\e\C-_": __nexus_report_line' 2>/dev/null || true
+        __NEXUS_LINE_REPORT_BOUND=1
+        __NEXUS_DEFAULT_CAPS="osc133,osc7,line-clear,line-report"
+    fi
     __NEXUS_IN_PROMPT=1
     if [[ "$__NEXUS_COMMAND_ACTIVE" == "1" ]]; then
         __nexus_emit_marker D "$status"
@@ -405,7 +429,7 @@ fi
 # OSC sequences inside PS1 must end with BEL: an ST terminator's trailing
 # backslash pairs with the readline `\]` close token and leaks a visible
 # `]` into the rendered prompt, corrupting its width calculation.
-PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,line-clear\a\033]133;B\a\]'
+PS1="${PS1:-}"$'\[\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\033]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps='"\${__NEXUS_DEFAULT_CAPS}"$'\a\033]133;B\a\]'
 
 # Bash offers no fully composable DEBUG trap API. Chain instead of drop: save
 # a pre-existing DEBUG trap action, install ours, and re-eval the saved action
@@ -806,10 +830,7 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
 }
 
 fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabilities> {
-    let candidates = configured.map_or_else(
-        || vec![PathBuf::from("/usr/bin/ssh"), PathBuf::from("ssh")],
-        |path| vec![path.to_path_buf()],
-    );
+    let candidates = configured.map_or_else(openssh_candidates, |path| vec![path.to_path_buf()]);
     let mut failures = Vec::new();
     for executable in candidates {
         let output = match nexus_process::silent_command(&executable)
@@ -861,6 +882,66 @@ fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabili
         "unable to locate a working OpenSSH client: {}",
         failures.join("; ")
     )
+}
+
+/// Every reasonable location for a system OpenSSH client.
+///
+/// The GUI process can inherit a PATH snapshot from before OpenSSH was installed or updated
+/// (Explorer keeps its environment until sign-out), while the user's shell resolves `ssh`
+/// normally. A Go/Electron-style PATH probe therefore produced a false "ssh is not on PATH"
+/// toast on Windows. Probe the inbox and stand-alone install directories explicitly before the
+/// bare name, so the capability report matches what the terminal can actually run.
+fn openssh_candidates() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut candidates = vec![PathBuf::from("/usr/bin/ssh"), PathBuf::from("ssh")];
+    #[cfg(windows)]
+    {
+        use std::env;
+        let mut push_if = |path: Option<PathBuf>| {
+            if let Some(path) = path
+                && !candidates.contains(&path)
+            {
+                candidates.push(path);
+            }
+        };
+        if let Some(windows_dir) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
+            push_if(Some(
+                PathBuf::from(windows_dir)
+                    .join("System32")
+                    .join("OpenSSH")
+                    .join("ssh.exe"),
+            ));
+        }
+        if let Some(program_files) = env::var_os("ProgramFiles") {
+            push_if(Some(
+                PathBuf::from(&program_files)
+                    .join("OpenSSH")
+                    .join("ssh.exe"),
+            ));
+            push_if(Some(
+                PathBuf::from(program_files)
+                    .join("OpenSSH-Win64")
+                    .join("ssh.exe"),
+            ));
+        }
+        if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)") {
+            push_if(Some(
+                PathBuf::from(program_files_x86)
+                    .join("OpenSSH")
+                    .join("ssh.exe"),
+            ));
+        }
+        if let Some(git) = env::var_os("ProgramFiles") {
+            push_if(Some(
+                PathBuf::from(git)
+                    .join("Git")
+                    .join("usr")
+                    .join("bin")
+                    .join("ssh.exe"),
+            ));
+        }
+    }
+    candidates
 }
 
 fn spawn_stderr_drain(
@@ -1136,6 +1217,24 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_explicit_candidates_resolve_an_installed_openssh_client() {
+        let candidates = openssh_candidates();
+        assert!(
+            candidates
+                .iter()
+                .any(|path| path.to_string_lossy().ends_with("ssh.exe")),
+            "the Windows probe must include the inbox/stand-alone ssh.exe locations"
+        );
+        if candidates.iter().any(|path| path.exists()) {
+            assert!(
+                discover_openssh(None).is_ok(),
+                "an installed OpenSSH client must be found without relying on the GUI PATH"
+            );
+        }
+    }
+
     #[test]
     fn socket_name_is_short_and_stable() {
         let key = connection_key(&host());
@@ -1200,10 +1299,14 @@ mod tests {
         // trailing backslash pairs with the readline `\]` close token and
         // leaks a visible `]` into the rendered prompt.
         assert!(launcher.contains(r"caps=bootstrap\a\033]"));
-        assert!(launcher.contains(r"event=B;caps=osc133,osc7,line-clear\a\033]"));
+        assert!(launcher.contains(r"event=B;caps="));
+        assert!(launcher.contains("__NEXUS_DEFAULT_CAPS"));
         assert!(launcher.contains(r"133;B\a\]"));
         assert!(!launcher.contains(r"133;B\033\\"));
         assert!(launcher.contains("line-clear"));
+        assert!(launcher.contains("line-report"));
+        assert!(launcher.contains("__nexus_report_line"));
+        assert!(launcher.contains(r"\e\C-_"));
         assert!(launcher.contains("kill-whole-line"));
         assert!(launcher.contains(r"\e[99;78~"));
         assert!(!launcher.contains("633;NEXUS_REMOTE;1"));

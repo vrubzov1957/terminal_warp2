@@ -14,7 +14,46 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 172 — Windows ConPTY parity, remote command evidence and tab chrome
+
+- **ConPTY strips the alternate-screen switch; Nexus now recognises the repaint.** A raw capture
+  proved `opencode` emits `ESC[?1049h`, but the bytes Nexus receives from its own ConPTY contain
+  only `ESC[?25l ESC[H …`. A hidden cursor plus absolute addressing (or a full-screen erase) after
+  the trusted `C` marker now enters a synthetic `AlternateScreenCapture`; the next prompt marker
+  ends it. Fullscreen TUIs paint the capture surface without a timeline scrollbar on Windows.
+- **Native Windows commands get a real console interrupt.** `ping -t` reads console input records
+  and does not treat an ETX byte as Ctrl+C. Block-mode local commands now use
+  `SessionHandle::interrupt_native()` (`AttachConsole` + `GenerateConsoleCtrlEvent`), with the ETX
+  byte as fallback. Fullscreen capture keeps the single ETX path. The verification run stopped
+  `ping 8.8.8.8 -t` and returned to the prompt.
+- **Restored inactive tabs keep their folder.** `effective_cwd` prefers the live snapshot, then the
+  archived context, then the spawn cwd; the restore loop seeds an empty archive snapshot from the
+  persisted pane kind. An inactive tab no longer shows `/` on macOS or `Nexus Terminal` on Windows.
+- **The scrollbar thumb is stable.** `TimelineViewportPipeline` keeps a painted-height sample per
+  item index instead of an EMA over the visible window, so the thumb no longer drifts after a
+  command or while scrolling.
+- **Fast scrolling no longer crosses a zero-height gap.** End-spliced rows are marked stale; the
+  first wheel or selection drag stamps the terminal row pitch on the list before GPUI converts the
+  delta. The palette reveals its selected row from painted bounds, so arrow keys cannot walk the
+  selection off screen.
+- **Windows finds its OpenSSH client.** Discovery probes `%SystemRoot%\System32\OpenSSH`, the
+  stand-alone OpenSSH directories and Git's `usr/bin` before relying on the GUI PATH.
+- **The tab context menu can toggle vertical tabs.** A checkable “Vertical tabs” row calls the
+  existing action.
+- **Command validity follows the shell family.** PowerShell and cmd match command names without
+  case for highlighting, catalog lookups and completion, and insert the lowercase spelling.
+  POSIX shells stay case-sensitive, including Bash on a Windows host.
+- **Remote exact commands use the curated dictionary.** `KnownDictionary` paints an exact curated
+  word green without claiming a verified executable; the local PATH still never colors remote
+  words. Enhanced-SSH Tab now reaches the host line editor: Nexus clears the draft, sends it plus
+  Tab and a private report key, and the Bash integration answers with the completed Readline
+  buffer, which the composer applies only while the draft is unchanged. The binding is advertised
+  on Bash 4+; Bash 3.2 keeps the local selector. ADR-0091 records the contract.
+- **The block filter matches the other controls.** The popover is 26 pt high with 10.5 pt text,
+  268 pt wide and `rounded_lg`, in both the transcript and virtual block renderers.
+
 # Iteration 169 follow-up — Tab completion is a selector session
+
 
 - **Tab no longer changes the composer before you choose.** `cat ass` + Tab used to auto-accept the
   lone `assets/` match, replace the word with `assets/` and reopen the menu inside it with an empty

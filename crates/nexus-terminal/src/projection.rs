@@ -14,6 +14,10 @@ const DEFAULT_OSC_LIMIT: usize = 32 * 1024;
 const MAX_DIAGNOSTICS: usize = 100;
 const MAX_CATALOG_ITEMS: usize = 10_000;
 const MAX_STARTUP_SNAPSHOT_LINES: usize = 256;
+/// A line report is one shell buffer, not a file. The encoded cap bounds a hostile or run-away
+/// integration without ever materialising a huge base64 string in the snapshot.
+const MAX_LINE_REPORT_ENCODED: usize = 16_384;
+const MAX_LINE_REPORT_BYTES: usize = 8_192;
 /// Fallback retention for callers that do not pass one (`with_defaults`, tests).
 const DEFAULT_RETENTION: BlockRetention = BlockRetention {
     max_blocks: 500,
@@ -107,6 +111,13 @@ impl ProjectionEngine {
             max_output_bytes: retention.max_output_bytes.max(1),
         };
         self
+    }
+
+    /// Enable fallback detection of a fullscreen program for terminals whose pseudo-console
+    /// rewrites the byte stream (Windows `ConPTY`). The native `?1049` signal is preferred and
+    /// remains authoritative when it arrives.
+    pub fn set_screen_takeover_detection(&mut self, enabled: bool) {
+        self.performer.detect_screen_takeover = enabled;
     }
 
     #[must_use]
@@ -209,7 +220,9 @@ impl ProjectionEngine {
         self.performer.snapshot.blocks.push(block);
         self.performer.snapshot.active_block = Some(id);
         self.performer.protocol_state = ProtocolState::Submitted;
-        self.performer.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        self.performer.leave_synthetic_fullscreen();
+        self.performer
+            .set_lifecycle_mode(InteractionMode::InlinePassthrough);
         self.performer.bump_generation(true);
         id
     }
@@ -229,7 +242,8 @@ impl ProjectionEngine {
         self.performer.snapshot.blocks.push(block);
         self.performer.snapshot.active_block = None;
         self.performer.protocol_state = ProtocolState::AwaitingPrompt;
-        self.performer.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        self.performer
+            .set_lifecycle_mode(InteractionMode::NativePrompt);
         self.performer.bump_generation(true);
         id
     }
@@ -614,6 +628,16 @@ struct SemanticPerformer {
     authorized_standard_marker: Option<String>,
     critical_dirty: bool,
     prompt_cells_since_marker: usize,
+    /// Windows `ConPTY` consumes a fullscreen program's `DECSET ?1049` and repaints the visible
+    /// rows instead. The client therefore never receives the alternate-screen signal even though
+    /// the program owns the display. When enabled, a hidden cursor followed by absolute row
+    /// addressing is treated as a screen takeover and the pane switches to capture mode until
+    /// the next prompt marker.
+    detect_screen_takeover: bool,
+    synthetic_fullscreen_active: bool,
+    saw_hidden_cursor: bool,
+    absolute_cursor_moves: u32,
+    saw_full_screen_erase: bool,
 }
 
 impl SemanticPerformer {
@@ -639,6 +663,11 @@ impl SemanticPerformer {
             authorized_standard_marker: None,
             critical_dirty: true,
             prompt_cells_since_marker: 0,
+            detect_screen_takeover: false,
+            synthetic_fullscreen_active: false,
+            saw_hidden_cursor: false,
+            absolute_cursor_moves: 0,
+            saw_full_screen_erase: false,
         }
     }
 
@@ -657,6 +686,76 @@ impl SemanticPerformer {
     fn current_block_mut(&mut self) -> Option<&mut BlockRecord> {
         let id = self.snapshot.active_block?;
         self.snapshot.blocks.iter_mut().find(|block| block.id == id)
+    }
+
+    /// Apply a shell-lifecycle mode change without destroying an active alternate screen.
+    ///
+    /// `ConPTY` delivers the trusted `OSC 133` markers ahead of the screen rows they describe.
+    /// A TUI startup sequence is therefore `C` (command started) → `ESC[?1049h` on a normal
+    /// stream, but `ESC[?1049h` → `C` on Windows. Letting `C` write `InlinePassthrough`
+    /// unconditionally demoted the just-entered alternate screen and left a fullscreen program
+    /// painted as a scrolling block. Lifecycle markers may select a prompt mode only while no
+    /// alternate screen owns the display; the explicit `?1049l` is what leaves it.
+    fn set_lifecycle_mode(&mut self, mode: InteractionMode) {
+        if matches!(
+            self.snapshot.interaction_mode,
+            InteractionMode::AlternateScreenCapture
+        ) {
+            // A real alternate screen is left only by its explicit `?1049l`; prompt and command
+            // markers must not demote it. A synthetic Windows capture has no such sequence, so
+            // the next prompt marker is what ends it.
+            if self.synthetic_fullscreen_active && matches!(mode, InteractionMode::NativePrompt) {
+                self.leave_synthetic_fullscreen();
+                self.snapshot.interaction_mode = mode;
+            }
+            return;
+        }
+        self.snapshot.interaction_mode = mode;
+    }
+
+    fn reset_screen_takeover_evidence(&mut self) {
+        self.saw_hidden_cursor = false;
+        self.absolute_cursor_moves = 0;
+        self.saw_full_screen_erase = false;
+    }
+
+    fn leave_synthetic_fullscreen(&mut self) {
+        if self.synthetic_fullscreen_active {
+            self.synthetic_fullscreen_active = false;
+            self.snapshot.modes.alternate_screen = false;
+            self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+            self.reset_screen_takeover_evidence();
+        }
+    }
+
+    /// Windows `ConPTY` never forwards `?1049`, but it does forward the repaint of the program's
+    /// screen: a hidden cursor, a home/absolute cursor move and line erases. Those three
+    /// together mean the program took over the display rather than appending rows, which is the
+    /// exact presentation contract of the alternate screen.
+    fn maybe_detect_screen_takeover(&mut self) {
+        if !self.detect_screen_takeover
+            || self.synthetic_fullscreen_active
+            || self.snapshot.modes.alternate_screen
+            || self.snapshot.active_block.is_none()
+            || !matches!(self.protocol_state, ProtocolState::Running)
+        {
+            return;
+        }
+        if self.saw_hidden_cursor && (self.absolute_cursor_moves >= 1 || self.saw_full_screen_erase)
+        {
+            self.synthetic_fullscreen_active = true;
+            self.snapshot.modes.alternate_screen = true;
+            self.snapshot.interaction_mode = InteractionMode::AlternateScreenCapture;
+            if let Some(block) = self.current_block_mut() {
+                block.flags.used_alternate_screen = true;
+                block.flags.interactive = true;
+            }
+            self.push_diagnostic(
+                "Detected a fullscreen program from the screen-takeover stream (ConPTY strips ?1049)"
+                    .to_owned(),
+            );
+            self.bump_generation(true);
+        }
     }
 
     fn startup_output_buffer(&mut self) -> Option<&mut TranscriptBuffer> {
@@ -741,6 +840,7 @@ impl SemanticPerformer {
         let mut catalog_batch = None;
         let mut catalog_batch_final = None;
         let mut catalog_values = Vec::new();
+        let mut line = None;
         for field in fields.iter().skip(1) {
             let Some((key, value)) = field.split_once('=') else {
                 continue;
@@ -760,6 +860,7 @@ impl SemanticPerformer {
                 "final" => catalog_final = Some(value != "0"),
                 "batch" => catalog_batch = Some(value != "0"),
                 "batch_final" => catalog_batch_final = Some(value != "0"),
+                "line" => line = Some(value),
                 "values" => {
                     catalog_values.extend(
                         value
@@ -788,6 +889,25 @@ impl SemanticPerformer {
         // compatibility may affect terminal cell geometry. Apply the policy immediately for
         // subsequent bytes, including bootstrap output, but never reflow already retained rows.
         self.apply_verified_shell_width_policy(shell);
+        // A line report is the remote Readline buffer answered only after a completion request.
+        // It is accepted only from the verified session; it never influences command metadata
+        // and never grants trust on its own.
+        if event == Some("line") {
+            if matches!(
+                self.snapshot.shell_integration.trust,
+                IntegrationTrust::NexusVerified
+            ) && let Some(decoded) = line.and_then(decode_line_report)
+            {
+                self.snapshot.shell_integration.line_report = Some(decoded);
+                self.snapshot.shell_integration.line_report_generation = self
+                    .snapshot
+                    .shell_integration
+                    .line_report_generation
+                    .wrapping_add(1);
+                self.bump_generation(true);
+            }
+            return;
+        }
         if let Some(stage) = event.filter(|value| value.starts_with("bootstrap-")) {
             tracing::info!(
                 %self.session_id,
@@ -944,7 +1064,7 @@ impl SemanticPerformer {
         self.in_prompt = true;
         self.in_command_echo = false;
         self.protocol_state = ProtocolState::Prompt;
-        self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        self.set_lifecycle_mode(InteractionMode::NativePrompt);
     }
 
     fn prompt_ready(&mut self) {
@@ -959,7 +1079,7 @@ impl SemanticPerformer {
         self.in_prompt = false;
         self.in_command_echo = true;
         self.protocol_state = ProtocolState::Prompt;
-        self.snapshot.interaction_mode = InteractionMode::NativePrompt;
+        self.set_lifecycle_mode(InteractionMode::NativePrompt);
     }
 
     fn command_started(&mut self) {
@@ -971,11 +1091,12 @@ impl SemanticPerformer {
         }
         self.in_prompt = false;
         self.in_command_echo = false;
+        self.reset_screen_takeover_evidence();
         if let Some(block) = self.current_block_mut() {
             block.mark_running(true);
         }
         self.protocol_state = ProtocolState::Running;
-        self.snapshot.interaction_mode = InteractionMode::InlinePassthrough;
+        self.set_lifecycle_mode(InteractionMode::InlinePassthrough);
     }
 
     fn command_finished(&mut self, exit_code: Option<i32>) {
@@ -986,6 +1107,7 @@ impl SemanticPerformer {
             self.mark_desynchronized("OSC 133 D arrived without an active command");
         }
         self.finish_active_block(exit_code, false);
+        self.leave_synthetic_fullscreen();
         self.protocol_state = ProtocolState::AwaitingPrompt;
     }
 
@@ -1120,6 +1242,10 @@ impl SemanticPerformer {
             match *param {
                 1 => self.snapshot.modes.application_cursor = enabled,
                 47 | 1047 | 1049 => {
+                    if !enabled {
+                        self.leave_synthetic_fullscreen();
+                    }
+                    self.synthetic_fullscreen_active = false;
                     self.snapshot.modes.alternate_screen = enabled;
                     self.snapshot.interaction_mode = if enabled {
                         InteractionMode::AlternateScreenCapture
@@ -1135,7 +1261,16 @@ impl SemanticPerformer {
                         block.flags.interactive = true;
                     }
                 }
-                25 => self.snapshot.modes.cursor_visible = enabled,
+                25 => {
+                    self.snapshot.modes.cursor_visible = enabled;
+                    if !enabled
+                        && self.detect_screen_takeover
+                        && self.snapshot.active_block.is_some()
+                        && matches!(self.protocol_state, ProtocolState::Running)
+                    {
+                        self.saw_hidden_cursor = true;
+                    }
+                }
                 66 => self.snapshot.modes.application_keypad = enabled,
                 1000 | 1002 | 1003 | 1006 => {
                     if *param == 1006 {
@@ -1262,6 +1397,11 @@ impl Perform for SemanticPerformer {
         }
         self.ensure_unconfirmed_running_for_output();
 
+        if matches!(action, 'H' | 'f') && self.detect_screen_takeover {
+            self.absolute_cursor_moves = self.absolute_cursor_moves.saturating_add(1);
+            self.maybe_detect_screen_takeover();
+        }
+
         // Full-display clear is semantic because Nexus intentionally mirrors the terminal's
         // visual-history clear into block visibility. All other active cursor/style operations
         // are already represented by the authoritative terminal model and are ignored here.
@@ -1269,7 +1409,13 @@ impl Perform for SemanticPerformer {
             if action == 'J' {
                 let mode = values.first().copied().unwrap_or(0);
                 if matches!(mode, 2 | 3) && !self.snapshot.modes.alternate_screen {
-                    self.clear_visual_history();
+                    if self.detect_screen_takeover {
+                        self.saw_full_screen_erase = true;
+                        self.maybe_detect_screen_takeover();
+                    }
+                    if !self.snapshot.modes.alternate_screen {
+                        self.clear_visual_history();
+                    }
                 }
             }
             return;
@@ -1372,6 +1518,27 @@ fn sanitize_remote_platform(value: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+/// Decode the base64 Readline buffer from a `line` report. Reject anything that cannot be shown
+/// safely as composer text: oversized payloads, invalid UTF-8 and C0 controls other than tab and
+/// newline. The remote shell, not the UI, owns the buffer contents; this is a transport boundary.
+fn decode_line_report(encoded: &str) -> Option<String> {
+    if encoded.len() > MAX_LINE_REPORT_ENCODED {
+        return None;
+    }
+    let bytes = BASE64.decode(encoded).ok()?;
+    if bytes.len() > MAX_LINE_REPORT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\t' | '\n'))
+    {
+        return None;
+    }
+    Some(text)
 }
 
 fn sanitize_catalog_value(value: &str) -> Option<String> {
@@ -1690,6 +1857,63 @@ mod tests {
     }
 
     #[test]
+    fn remote_line_report_updates_from_a_verified_session_only() {
+        let mut engine = engine();
+        let session = engine.performer.session_id;
+        let verified = osc(&format!(
+            "633;Nexus;session={session};version=2;shell=bash;event=A;\
+             caps=osc133,osc7,line-clear,line-report"
+        ));
+        engine.advance(&verified);
+
+        let completed = BASE64.encode("cat README");
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=bash;event=line;line={completed}"
+        )));
+        let info = &engine.snapshot().shell_integration;
+        assert_eq!(info.line_report.as_deref(), Some("cat README"));
+        let generation = info.line_report_generation;
+
+        // A forged session id must not replace a trusted buffer.
+        engine.advance(&osc(
+            "633;Nexus;session=forged;version=2;shell=bash;event=line;line=Zm9v",
+        ));
+        assert_eq!(
+            engine.snapshot().shell_integration.line_report.as_deref(),
+            Some("cat README")
+        );
+
+        // Invalid base64 and an oversized payload are transport errors, not drafts.
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=bash;event=line;line=%%%"
+        )));
+        assert_eq!(
+            engine.snapshot().shell_integration.line_report_generation,
+            generation
+        );
+
+        // The next valid report is applied and advances the generation.
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={session};version=2;shell=bash;event=line;line={}",
+            BASE64.encode("cat RE")
+        )));
+        let info = &engine.snapshot().shell_integration;
+        assert_eq!(info.line_report.as_deref(), Some("cat RE"));
+        assert!(info.line_report_generation > generation);
+    }
+
+    #[test]
+    fn unverified_line_report_never_reaches_the_snapshot() {
+        let mut engine = engine();
+        engine.advance(&osc(&format!(
+            "633;Nexus;session={};version=2;shell=bash;event=line;line={}",
+            engine.performer.session_id,
+            BASE64.encode("id")
+        )));
+        assert!(engine.snapshot().shell_integration.line_report.is_none());
+    }
+
+    #[test]
     fn trusted_remote_marker_records_bounded_platform_identity() {
         let mut engine = engine();
         let marker = osc(&format!(
@@ -1828,6 +2052,59 @@ mod tests {
             );
             assert!(snapshot.blocks[0].flags.used_alternate_screen);
         }
+    }
+
+    #[test]
+    fn conpty_screen_takeover_enters_capture_without_a_1049_sequence() {
+        // ConPTY consumes ?1049 and repaints the screen as `?25l` + home + rows. A hidden cursor
+        // followed by absolute addressing is the takeover signal the Windows client can observe.
+        let mut engine = engine();
+        engine.set_screen_takeover_detection(true);
+        engine.submit_command(&command("opencode"));
+        advance_trusted_marker(&mut engine, "C");
+        engine.advance(b"\x1b[?25l\x1b[Hrow one\x1b[2;1Hrow two");
+        assert_eq!(
+            engine.snapshot().interaction_mode,
+            InteractionMode::AlternateScreenCapture
+        );
+        assert!(engine.snapshot().modes.alternate_screen);
+
+        // The prompt marker, not a 1049l that ConPTY never sends, leaves the synthetic capture.
+        advance_trusted_marker(&mut engine, "D");
+        advance_trusted_marker(&mut engine, "A");
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.interaction_mode, InteractionMode::NativePrompt);
+        assert!(!snapshot.modes.alternate_screen);
+    }
+
+    #[test]
+    fn screen_takeover_detection_stays_off_without_the_windows_opt_in() {
+        let mut engine = engine();
+        engine.submit_command(&command("opencode"));
+        advance_trusted_marker(&mut engine, "C");
+        engine.advance(b"\x1b[?25l\x1b[Hrow one\x1b[2;1Hrow two");
+        assert_eq!(
+            engine.snapshot().interaction_mode,
+            InteractionMode::InlinePassthrough
+        );
+        assert!(!engine.snapshot().modes.alternate_screen);
+    }
+
+    #[test]
+    fn conpty_late_c_marker_never_demotes_alternate_screen() {
+        // Windows ConPTY may deliver the trusted `C` marker after the TUI's `?1049h` row.
+        // `command_started` used to write InlinePassthrough unconditionally, which turned a
+        // fullscreen program back into a scrolling block.
+        let mut engine = engine();
+        engine.submit_command(&command("opencode"));
+        engine.advance(b"\x1b[?1049h");
+        advance_trusted_marker(&mut engine, "C");
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            snapshot.interaction_mode,
+            InteractionMode::AlternateScreenCapture
+        );
+        assert!(snapshot.modes.alternate_screen);
     }
 
     #[test]

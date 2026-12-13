@@ -2788,6 +2788,22 @@ impl WorkspaceView {
             // window activates. Otherwise a restart would keep the 26 MB archive alive until every
             // tab is visited at least once.
             migrate_snapshot_output_to_store(&mut state.snapshot);
+            // The daemon layout owns the pane kind and cwd, while the archive snapshot owns the
+            // rendered titles. An archive written before the first live snapshot can be empty;
+            // seed its cwd from the layout so an inactive tab names its folder instead of the
+            // process directory until activation.
+            if state.snapshot.cwd.is_none() {
+                state.snapshot.cwd = match &state.pane_kind {
+                    PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd }
+                        if !cwd.as_os_str().is_empty() =>
+                    {
+                        Some(cwd.clone())
+                    }
+                    PersistedPaneKind::Local { .. }
+                    | PersistedPaneKind::Project { .. }
+                    | PersistedPaneKind::Ssh { .. } => None,
+                };
+            }
             let previous_cwd = state.snapshot.cwd.clone();
             let command_count = state.snapshot.blocks.len();
             let restored_context = RestoredSessionContext {
@@ -18005,6 +18021,35 @@ impl WorkspaceView {
         rows
     }
 
+    /// Keep the arrow-key selection inside the palette viewport.
+    ///
+    /// `ScrollHandle::scroll_to_item` is a request for the next prepaint, and on a plain flex
+    /// column of fixed rows it is easy for that request to run before the row bounds exist (the
+    /// first open / first filtered frame). The selection then walked past the visible list and
+    /// disappeared. Reveal the row explicitly from the painted bounds as well; `scroll_to_item`
+    /// remains the fallback for the frames where bounds are not ready yet.
+    fn scroll_palette_row_into_view(handle: &ScrollHandle, index: usize) {
+        handle.scroll_to_item(index);
+        let Some(row) = handle.bounds_for_item(index) else {
+            return;
+        };
+        let viewport = handle.bounds();
+        if viewport.size.height <= px(0.0) {
+            return;
+        }
+        let offset = handle.offset();
+        let delta = palette_reveal_scroll_delta(
+            offset.y,
+            row.origin.y,
+            row.size.height,
+            viewport.origin.y,
+            viewport.size.height,
+        );
+        if delta != px(0.0) {
+            handle.set_offset(point(offset.x, offset.y + delta));
+        }
+    }
+
     fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.filtered_commands(cx).len();
         if len == 0 {
@@ -18018,7 +18063,7 @@ impl WorkspaceView {
             (current + 1).min(len - 1)
         };
         self.command_palette_index = next;
-        self.command_palette_scroll.scroll_to_item(next);
+        Self::scroll_palette_row_into_view(&self.command_palette_scroll, next);
         cx.notify();
     }
 
@@ -18090,6 +18135,7 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .max_h(px(400.0))
+            .min_h(px(0.0))
             .track_scroll(&self.command_palette_scroll)
             .overflow_y_scrollbar()
             .children(rows.iter().cloned().enumerate().map(|(index, entry)| {
@@ -18350,6 +18396,42 @@ impl WorkspaceView {
                             cx.stop_propagation();
                             this.tab_menu = None;
                             this.close_tabs_to_right(menu.tab_id, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tab-context-vertical-tabs")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child("Vertical tabs")
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if self.config.appearance.vertical_tabs {
+                                Palette::accent()
+                            } else {
+                                Palette::faint()
+                            })
+                            .child(if self.config.appearance.vertical_tabs {
+                                "✓"
+                            } else {
+                                ""
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.tab_menu = None;
+                            this.toggle_vertical_tabs_action(&ToggleVerticalTabs, window, cx);
+                            cx.notify();
                         }),
                     ),
             )
@@ -24615,6 +24697,30 @@ impl PaletteEntry {
 ///
 /// The table is 44 static entries, so a linear scan per keystroke is instant and keeps the palette
 /// behaviour obvious; no generic matcher or library patch is involved.
+/// Vertical scroll delta that brings a palette row fully inside the viewport.
+///
+/// `offset` is the current scroll offset, `row_top`/`row_height` are the painted row bounds and
+/// the viewport is given in the same coordinate space as those bounds. A positive delta moves
+/// the content down (reveals rows above); a negative delta moves it up (reveals rows below).
+fn palette_reveal_scroll_delta(
+    offset_y: Pixels,
+    row_top: Pixels,
+    row_height: Pixels,
+    viewport_top: Pixels,
+    viewport_height: Pixels,
+) -> Pixels {
+    let row_top = row_top + offset_y;
+    let row_bottom = row_top + row_height;
+    let viewport_bottom = viewport_top + viewport_height;
+    if row_top < viewport_top {
+        viewport_top - row_top
+    } else if row_bottom > viewport_bottom {
+        viewport_bottom - row_bottom
+    } else {
+        px(0.0)
+    }
+}
+
 fn command_palette_matches(spec: &CommandSpec, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -26691,12 +26797,13 @@ mod tests {
         floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
         hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
         layout_batch_key, lerp_floating_rect, maximize_transition_rects, openssh_version,
-        pane_header_fit, parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout,
-        px, remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, settings_window_enabled_from,
-        side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
-        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
-        tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
+        palette_reveal_scroll_delta, pane_header_fit, parse_ssh_tags,
+        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
+        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
+        settings_window_enabled_from, side_panel_visible_for_terminal_surface,
+        split_axis_child_widths, split_grow_factors, ssh_host_matches_query,
+        ssh_host_platform_from_remote, ssh_presence_status, tab_drag_leading,
+        tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
     };
     #[cfg(feature = "mascot")]
     use super::{
@@ -26716,6 +26823,25 @@ mod tests {
         SshHostPlatform,
     };
     use time::OffsetDateTime;
+
+    #[test]
+    fn palette_reveal_scroll_delta_keeps_the_selected_row_visible() {
+        // Row below the viewport: negative delta scrolls down by exactly the overflow.
+        assert_eq!(
+            palette_reveal_scroll_delta(px(0.0), px(430.0), px(28.0), px(0.0), px(400.0)),
+            px(-58.0)
+        );
+        // Row above the viewport: positive delta scrolls up to the row top.
+        assert_eq!(
+            palette_reveal_scroll_delta(px(-100.0), px(20.0), px(28.0), px(0.0), px(400.0)),
+            px(80.0)
+        );
+        // A fully visible row must not move the offset.
+        assert_eq!(
+            palette_reveal_scroll_delta(px(0.0), px(100.0), px(28.0), px(0.0), px(400.0)),
+            px(0.0)
+        );
+    }
 
     #[test]
     fn iteration_165_command_palette_matches_labels_keywords_and_terms() {
