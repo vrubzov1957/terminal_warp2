@@ -143,7 +143,7 @@ being an explicit partial.
 | Block filter popover | passed | funnel opens the compact 268 pt card (`tmp/visual-filter4/after.png`); the block menu exposes the same action (`tmp/visual-blockctx/after.png`) |
 | Remote Tab protocol (Linux Bash 5.2) | passed | `cat REA` + Tab answered `event=line;line=Y2F0IFJFQURNRS5tZCA=` → `cat README.md` (`tmp/remote-tab-linux.log`) |
 | macOS package | passed | `scripts/package-macos.sh` + `scripts/verify-package.py`: `MACPKG=0`, 19 checks, `dist/Nexus-Terminal-macos-unsigned.zip` = 43,120,674 bytes, SHA-256 `51305452…0a7b` (`tmp/package-mac-172b.log`); packaged `nexus --version` → `nexus 0.1.159` |
-| Windows package | passed | `scripts/package-windows.sh` + `scripts/verify-package.py`: `WINPKG=0`, 16 checks, `dist/Nexus-Terminal-windows-portable.zip` = 42,336,813 bytes, SHA-256 `371bee26…2c5b` (`tmp/package-win-172c.log`); packaged `nexus.exe --version` → `nexus 0.1.159`, `nexus.exe hosts list` works |
+| Windows package | passed | `scripts/package-windows.sh` + `scripts/verify-package.py`: `WINPKG=0`, 16 checks, `dist/Nexus-Terminal-windows-portable.zip` = 42,336,817 bytes, SHA-256 `9910dc0c…4eda` (`tmp/package-win-172d.log`); packaged `nexus.exe --version` → `nexus 0.1.159`, `nexus.exe hosts list` works |
 
 **Pre-existing errors:** none. `tmp/check-172b.log` failed on a transient borrow error in the
 mid-iteration helper refactor; the authoritative gate is `tmp/check-172e.log` (`CHECK=0`) on the final reverted

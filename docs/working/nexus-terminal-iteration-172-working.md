@@ -141,7 +141,7 @@ reproduced or attributed to code here, then either fixed or explicitly left open
 | 2026-12-14 | `nexus-ergonomics` lib tests | 54 passed (`--all-features`) | case-insensitive and remote dictionary tests |
 | 2026-12-14 | `nexus-ssh` lib tests | 29 passed | Windows-only discovery test is compile-checked on macOS and runs on the bench |
 | 2026-12-14 | Full macOS gate | `CHECK=0`, 1093 tests passed, 0 failed | `tmp/check-172e.log` (fmt, check, clippy `-D warnings`, workspace tests, static validation) |
-| 2026-12-14 | Windows package | `WINPKG=0`, 16 checks, zip 42,336,813 bytes, SHA-256 `371bee26…2c5b` | `tmp/package-win-172c.log` |
+| 2026-12-14 | Windows package | `WINPKG=0`, 16 checks, zip 42,336,817 bytes, SHA-256 `9910dc0c…4eda` | `tmp/package-win-172d.log` |
 | 2026-12-14 | macOS package | `MACPKG=0`, 19 checks, zip 43,120,674 bytes, SHA-256 `51305452…0a7b` | `tmp/package-mac-172b.log` |
 
 ## 8. Open questions
