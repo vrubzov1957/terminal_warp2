@@ -6,6 +6,7 @@ set -euo pipefail
 # Current architecture contracts. Point-in-time iteration validators were retired in
 # 156K (ADR-0066); they remain in scripts/ for history but are not a gate.
 python3 scripts/static-validate.py
+python3 scripts/i18n_catalog.py --check
 python3 scripts/validate-current.py
 python3 tools/completion/check-dictionaries.py
 python3 tools/intent-training/evaluate_router.py

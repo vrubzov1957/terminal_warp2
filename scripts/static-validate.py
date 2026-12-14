@@ -1191,7 +1191,9 @@ def iteration_154_contracts() -> None:
         "appearance_mode_preview",
         "SettingsSection::Themes =>",
         "settings_section_icon",
-        'if force_classic { "Classic" } else { "Blocks" }',
+        'if force_classic {',
+        'nexus_i18n::tr("Classic")',
+        'nexus_i18n::tr("Blocks")',
     ):
         if marker not in workspace:
             fail(f"iteration-154 contract: settings marker lost ({marker!r})")
@@ -2903,6 +2905,48 @@ def iteration_173_contracts() -> None:
         fail("iteration-173 contract: build script no longer stamps the package time")
 
 
+def iteration_174_contracts() -> None:
+    """Guard the catalog scanner, the audit gate and the migrated UI surfaces."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    catalog = (ROOT / "scripts/i18n_catalog.py").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    check = (ROOT / "scripts/check.sh").read_text(encoding="utf-8", errors="replace")
+    if "i18n_catalog.py --check" not in check:
+        fail("iteration-174 contract: check.sh no longer gates the translation catalog")
+    for marker in (
+        "SEARCH_TITLE",
+        "SEARCH_KEYWORDS",
+        "SHORTCUT_LABEL",
+        "SHORTCUT_GROUP",
+        "SESSION_MENU_LABEL",
+    ):
+        if marker not in catalog:
+            fail(f"iteration-174 contract: catalog scanner lost ({marker!r})")
+    for marker in (
+        "nexus_i18n::tr_args(",
+        "settings_section_description",
+        "SettingsSearchEntry",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-174 contract: workspace i18n marker lost ({marker!r})")
+    for marker in (
+        "nexus_i18n::tr_args(",
+        "fn running_command_status",
+        "fn output_target_hint",
+        "fn virtual_block_status_text",
+    ):
+        if marker not in pane:
+            fail(f"iteration-174 contract: pane i18n marker lost ({marker!r})")
+    if not (ROOT / "docs/adr/0095-migrate-visible-ui-text-into-the-embedded-catalog.md").is_file():
+        fail("iteration-174 contract: ADR 0095 disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2945,6 +2989,7 @@ def main() -> int:
     iteration_171_contracts()
     iteration_172_contracts()
     iteration_173_contracts()
+    iteration_174_contracts()
     iteration_169_followup_contracts()
     packaging_contracts()
     rust_source_sanity()

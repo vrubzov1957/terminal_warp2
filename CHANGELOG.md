@@ -14,6 +14,25 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 174 — visible UI text moves into the embedded Russian catalog
+
+- **The interface actually changes language.** Settings rows and descriptions, hosts/SSH management,
+  the AI panel, session menus, dialogs, notifications, the pane composer, block menu, mini-app
+  panel, Workspace Search, Git Review and About now render labels and messages through
+  `nexus_i18n::tr` / `tr_args` instead of bare English literals. Technical data — commands, paths,
+  action ids, keycaps, glyphs, logs and terminal output — stays English (ADR-0095).
+- **Dynamic text keeps its values.** Status sentences use named placeholders (`{count}`, `{name}`,
+  `{error}`, `{path}`), so counts, paths and error details are interpolated in Russian rather than
+  frozen into the id. Helper-rendered labels and settings descriptions are translated inside their
+  match arms so the audit still sees the literal id.
+- **The catalog audit sees data labels.** `scripts/i18n_catalog.py` now scans settings search
+  titles/keywords, `shortcut!` labels and groups, and session-menu rows that are translated at
+  render time. The stale `Search commands, tabs and settings…` key is replaced by the real
+  `Search commands…` placeholder.
+- **The audit is a build gate.** `scripts/check.sh` runs `python3 scripts/i18n_catalog.py --check`;
+  missing, empty, duplicate or placeholder-mismatched Russian ids fail the gate. `ru.json` now
+  covers every scanned id instead of the earlier 65-entry sample.
+
 # Iteration 173 — block menu toggle, composer inset, split chrome, SSH probe and build identity
 
 - **The block menu closes on the second click.** The deferred dismiss layer closed the menu on

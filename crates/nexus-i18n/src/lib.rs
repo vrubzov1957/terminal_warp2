@@ -202,8 +202,8 @@ mod tests {
         with_language(Language::En, || {
             assert_eq!(tr("Settings"), "Settings");
             assert_eq!(
-                tr("A message with no catalog entry"),
-                "A message with no catalog entry"
+                tr("test-only: a message with no catalog entry"),
+                "test-only: a message with no catalog entry"
             );
         });
     }
@@ -221,8 +221,8 @@ mod tests {
     fn missing_translation_falls_back_to_english() {
         with_language(Language::Ru, || {
             assert_eq!(
-                tr("This sentence is not translated yet"),
-                "This sentence is not translated yet"
+                tr("test-only: this sentence is not translated yet"),
+                "test-only: this sentence is not translated yet"
             );
         });
     }
@@ -230,8 +230,8 @@ mod tests {
     #[test]
     fn arguments_replace_placeholders_in_the_active_catalog() {
         with_language(Language::Ru, || {
-            let text = tr_args("Hello {name}", &[("name", "Мир")]);
-            assert_eq!(text, "Hello Мир");
+            let text = tr_args("test-only: hello {name}", &[("name", "Мир")]);
+            assert_eq!(text, "test-only: hello Мир");
         });
     }
 

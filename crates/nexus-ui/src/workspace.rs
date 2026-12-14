@@ -771,15 +771,15 @@ impl TabColor {
         Self::Moss,
     ];
 
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Standard => "Standard",
-            Self::Ocean => "Ocean",
-            Self::Teal => "Teal",
-            Self::Violet => "Violet",
-            Self::Rose => "Rose",
-            Self::Amber => "Amber",
-            Self::Moss => "Moss",
+            Self::Standard => nexus_i18n::tr("Standard"),
+            Self::Ocean => nexus_i18n::tr("Ocean"),
+            Self::Teal => nexus_i18n::tr("Teal"),
+            Self::Violet => nexus_i18n::tr("Violet"),
+            Self::Rose => nexus_i18n::tr("Rose"),
+            Self::Amber => nexus_i18n::tr("Amber"),
+            Self::Moss => nexus_i18n::tr("Moss"),
         }
     }
 
@@ -942,13 +942,13 @@ enum PaneHeaderAction {
 }
 
 impl PaneHeaderAction {
-    const fn tooltip(self) -> &'static str {
+    fn tooltip(self) -> &'static str {
         match self {
-            Self::SplitRight => "Split Right  ⌘D",
-            Self::SplitDown => "Split Down  ⇧⌘D",
-            Self::Float => "Float / Dock Pane",
-            Self::Maximize => "Maximize Pane  ⇧⌘↩",
-            Self::Close => "Close Pane",
+            Self::SplitRight => nexus_i18n::tr("Split Right  ⌘D"),
+            Self::SplitDown => nexus_i18n::tr("Split Down  ⇧⌘D"),
+            Self::Float => nexus_i18n::tr("Float / Dock Pane"),
+            Self::Maximize => nexus_i18n::tr("Maximize Pane  ⇧⌘↩"),
+            Self::Close => nexus_i18n::tr("Close Pane"),
         }
     }
 }
@@ -2643,8 +2643,9 @@ impl WorkspaceView {
             self.activate_tab_index(index);
         }
         if skipped > 0 {
-            self.settings_notice = Some(format!(
-                "Kept {skipped} tab(s) with running or unsaved activity; close them individually to confirm."
+            self.settings_notice = Some(nexus_i18n::tr_args(
+                "Kept {count} tab(s) with running or unsaved activity; close them individually to confirm.",
+                &[("count", &skipped.to_string())],
             ));
         }
     }
@@ -2668,8 +2669,9 @@ impl WorkspaceView {
             self.close_tab_at(index, cx);
         }
         if skipped > 0 {
-            self.settings_notice = Some(format!(
-                "Kept {skipped} tab(s) to the right with running or unsaved activity."
+            self.settings_notice = Some(nexus_i18n::tr_args(
+                "Kept {count} tab(s) to the right with running or unsaved activity.",
+                &[("count", &skipped.to_string())],
             ));
         }
     }
@@ -2924,12 +2926,12 @@ impl WorkspaceView {
             );
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search settings")
+                .placeholder(nexus_i18n::tr("Search settings"))
                 .clean_on_escape()
         });
         let shortcut_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter shortcuts")
+                .placeholder(nexus_i18n::tr("Filter shortcuts"))
                 .clean_on_escape()
         });
         cx.subscribe_in(&shortcut_filter, window, |_, _, event, _, cx| {
@@ -2940,7 +2942,7 @@ impl WorkspaceView {
         .detach();
         let terminal_font_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search installed monospace fonts")
+                .placeholder(nexus_i18n::tr("Search installed monospace fonts"))
                 .clean_on_escape()
         });
         cx.subscribe_in(&terminal_font_search, window, |this, _, event, _, cx| {
@@ -2979,7 +2981,7 @@ impl WorkspaceView {
         .detach();
         let project_workspace_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search workspaces")
+                .placeholder(nexus_i18n::tr("Search workspaces"))
                 .clean_on_escape()
         });
         let project_workspace_path = cx.new(|cx| {
@@ -2989,20 +2991,21 @@ impl WorkspaceView {
         });
         let project_workspace_name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional display name")
+                .placeholder(nexus_i18n::tr("Optional display name"))
                 .clean_on_escape()
         });
         let ssh_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search hosts")
+                .placeholder(nexus_i18n::tr("Search hosts"))
                 .clean_on_escape()
         });
         let hosts_manager_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter hosts")
+                .placeholder(nexus_i18n::tr("Filter hosts"))
                 .clean_on_escape()
         });
-        let ssh_label = cx.new(|cx| InputState::new(window, cx).placeholder("Production API"));
+        let ssh_label =
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Production API")));
         let ssh_hostname =
             cx.new(|cx| InputState::new(window, cx).placeholder("server.example.com"));
         let ssh_port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
@@ -3011,7 +3014,7 @@ impl WorkspaceView {
         let ssh_tags = cx.new(|cx| InputState::new(window, cx).placeholder("prod, api, eu-west"));
         let ssh_auth_response = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Authentication response")
+                .placeholder(nexus_i18n::tr("Authentication response"))
                 .masked(true)
                 .clean_on_escape()
         });
@@ -3019,21 +3022,25 @@ impl WorkspaceView {
             TextareaState::new(window, cx)
                 .rows(4)
                 .soft_wrap(true)
-                .placeholder("Ask about the active terminal context…")
+                .placeholder(nexus_i18n::tr("Ask about the active terminal context…"))
         });
         let ai_provider_name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Provider name"));
-        let ai_endpoint = cx.new(|cx| InputState::new(window, cx).placeholder("Provider endpoint"));
-        let ai_model = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Provider name")));
+        let ai_endpoint = cx
+            .new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Provider endpoint")));
+        let ai_model =
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Model ID")));
         let ai_system_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(5)
                 .soft_wrap(true)
-                .placeholder("Optional system prompt for this agent preset")
+                .placeholder(nexus_i18n::tr(
+                    "Optional system prompt for this agent preset",
+                ))
         });
         let ai_api_key = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API key (encrypted local store)")
+                .placeholder(nexus_i18n::tr("API key (encrypted local store)"))
                 .masked(true)
                 .clean_on_escape()
         });
@@ -3043,8 +3050,8 @@ impl WorkspaceView {
             window,
             cx,
         );
-        let session_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter or create…"));
+        let session_filter = cx
+            .new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Filter or create…")));
         cx.subscribe_in(
             &session_filter,
             window,
@@ -3082,8 +3089,8 @@ impl WorkspaceView {
             },
         )
         .detach();
-        let command_palette_query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search commands…"));
+        let command_palette_query = cx
+            .new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Search commands…")));
         cx.subscribe_in(&command_palette_query, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.command_palette_index = 0;
@@ -3443,8 +3450,9 @@ impl WorkspaceView {
                 window,
                 cx,
             );
-            self.settings_notice =
-                Some("Line height must be a finite number from 0.90 to 2.50.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("Line height must be a finite number from 0.90 to 2.50.").to_owned(),
+            );
             cx.notify();
         }
     }
@@ -3554,7 +3562,7 @@ impl WorkspaceView {
                                 .justify_center()
                                 .text_size(px(10.0))
                                 .text_color(Palette::faint())
-                                .child("Loading fonts…"),
+                                .child(nexus_i18n::tr("Loading fonts…")),
                         )
                     })
                     .when(!loading, |this| {
@@ -3613,7 +3621,9 @@ impl WorkspaceView {
                             .px_2()
                             .text_size(px(9.0))
                             .text_color(Palette::faint())
-                            .child("No terminal-capable monospace families were discovered."),
+                            .child(nexus_i18n::tr(
+                                "No terminal-capable monospace families were discovered.",
+                            )),
                     )
                 },
             );
@@ -4953,8 +4963,9 @@ impl WorkspaceView {
             }
             PersistedPaneKind::Ssh { host_id } => {
                 let Ok(host_uuid) = uuid::Uuid::parse_str(&host_id) else {
-                    self.settings_notice =
-                        Some("The archived SSH host identifier is invalid.".to_owned());
+                    self.settings_notice = Some(
+                        nexus_i18n::tr("The archived SSH host identifier is invalid.").to_owned(),
+                    );
                     return;
                 };
                 self.pending_persisted_activation =
@@ -5184,8 +5195,11 @@ impl WorkspaceView {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.push_toast(
-                    "Could not check OpenSSH",
-                    format!("The SSH capability worker is unavailable: {error}"),
+                    nexus_i18n::tr("Could not check OpenSSH"),
+                    nexus_i18n::tr_args(
+                        "The SSH capability worker is unavailable: {error}",
+                        &[("error", &error.to_string())],
+                    ),
                     NotificationLevel::Warning,
                     None,
                 );
@@ -5202,10 +5216,10 @@ impl WorkspaceView {
                             && (major, minor) < MINIMUM_OPENSSH
                         {
                             this.push_toast(
-                                "OpenSSH is out of date",
-                                format!(
-                                    "Found {version}. OpenSSH 8.0 or newer is recommended for \
-                                     reliable SSH sessions."
+                                nexus_i18n::tr("OpenSSH is out of date"),
+                                nexus_i18n::tr_args(
+                                    "Found {version}. OpenSSH 8.0 or newer is recommended for reliable SSH sessions.",
+                                    &[("version", &version)],
                                 ),
                                 NotificationLevel::Warning,
                                 None,
@@ -5219,16 +5233,17 @@ impl WorkspaceView {
                         let message = error.to_string();
                         if message.contains("unable to locate") {
                             this.push_toast(
-                                "OpenSSH client not found",
-                                format!(
-                                    "{message}. Install OpenSSH and make sure `ssh` is on PATH."
+                                nexus_i18n::tr("OpenSSH client not found"),
+                                nexus_i18n::tr_args(
+                                    "{message}. Install OpenSSH and make sure `ssh` is on PATH.",
+                                    &[("message", &message)],
                                 ),
                                 NotificationLevel::Error,
                                 None,
                             );
                         } else {
                             this.push_toast(
-                                "Could not check OpenSSH",
+                                nexus_i18n::tr("Could not check OpenSSH"),
                                 message,
                                 NotificationLevel::Warning,
                                 None,
@@ -5237,8 +5252,8 @@ impl WorkspaceView {
                     }
                     Err(_) => {
                         this.push_toast(
-                            "Could not check OpenSSH",
-                            "The SSH capability worker stopped unexpectedly.",
+                            nexus_i18n::tr("Could not check OpenSSH"),
+                            nexus_i18n::tr("The SSH capability worker stopped unexpectedly."),
                             NotificationLevel::Warning,
                             None,
                         );
@@ -5367,12 +5382,15 @@ impl WorkspaceView {
         let model = self.ai_model.read(cx).value().trim().to_owned();
         let key = self.ai_api_key.read(cx).value().trim().to_owned();
         if name.is_empty() || model.is_empty() {
-            self.ai_notice = Some("Provider name and model ID are required".to_owned());
+            self.ai_notice =
+                Some(nexus_i18n::tr("Provider name and model ID are required").to_owned());
             cx.notify();
             return;
         }
         if self.ai_provider_kind == AiProviderProfileKind::OpenAiCompatible && endpoint.is_empty() {
-            self.ai_notice = Some("OpenAI-compatible providers require a base endpoint".to_owned());
+            self.ai_notice = Some(
+                nexus_i18n::tr("OpenAI-compatible providers require a base endpoint").to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -5388,7 +5406,7 @@ impl WorkspaceView {
         let mut candidate = self.config.ai.clone();
         candidate.providers.push(profile);
         let Some(mut runtime) = candidate.runtime_for_profile(&id) else {
-            self.ai_notice = Some("Provider profile is incomplete".to_owned());
+            self.ai_notice = Some(nexus_i18n::tr("Provider profile is incomplete").to_owned());
             cx.notify();
             return;
         };
@@ -5399,7 +5417,7 @@ impl WorkspaceView {
             return;
         }
         if key.is_empty() && runtime.require_api_key {
-            self.ai_notice = Some("Enter an API key for this provider".to_owned());
+            self.ai_notice = Some(nexus_i18n::tr("Enter an API key for this provider").to_owned());
             cx.notify();
             return;
         }
@@ -5417,8 +5435,9 @@ impl WorkspaceView {
         clear_input(&self.ai_model, window, cx);
         clear_input(&self.ai_api_key, window, cx);
         self.save_config(window, cx);
-        self.ai_notice = Some(format!(
-            "Provider '{name}' saved. API key is encrypted in the local credential store."
+        self.ai_notice = Some(nexus_i18n::tr_args(
+            "Provider '{name}' saved. API key is encrypted in the local credential store.",
+            &[("name", &name)],
         ));
         cx.notify();
     }
@@ -5450,7 +5469,7 @@ impl WorkspaceView {
             self.config.ai.cactus_fallback_provider_id = None;
         }
         self.save_config(window, cx);
-        self.ai_notice = Some("Provider removed".to_owned());
+        self.ai_notice = Some(nexus_i18n::tr("Provider removed").to_owned());
         cx.notify();
     }
 
@@ -5468,12 +5487,15 @@ impl WorkspaceView {
                 .any(|profile| profile.id == *id)
         });
         self.save_config(window, cx);
-        self.ai_notice = Some(format!(
-            "Main chat provider: {}",
-            ai_provider_selection_label(
-                self.config.ai.chat_provider_id.as_deref(),
-                &self.config.ai.providers,
-            )
+        self.ai_notice = Some(nexus_i18n::tr_args(
+            "Main chat provider: {provider}",
+            &[(
+                "provider",
+                &ai_provider_selection_label(
+                    self.config.ai.chat_provider_id.as_deref(),
+                    &self.config.ai.providers,
+                ),
+            )],
         ));
         cx.notify();
     }
@@ -5492,12 +5514,15 @@ impl WorkspaceView {
                 .any(|profile| profile.id == *id)
         });
         self.save_config(window, cx);
-        self.ai_notice = Some(format!(
-            "Cactus fallback provider: {}",
-            ai_provider_selection_label(
-                self.config.ai.cactus_fallback_provider_id.as_deref(),
-                &self.config.ai.providers,
-            )
+        self.ai_notice = Some(nexus_i18n::tr_args(
+            "Cactus fallback provider: {provider}",
+            &[(
+                "provider",
+                &ai_provider_selection_label(
+                    self.config.ai.cactus_fallback_provider_id.as_deref(),
+                    &self.config.ai.providers,
+                ),
+            )],
         ));
         cx.notify();
     }
@@ -5509,7 +5534,7 @@ impl WorkspaceView {
             .trim()
             .clone_into(&mut self.config.ai.system_prompt);
         self.save_config(window, cx);
-        self.ai_notice = Some("AI system prompt saved".to_owned());
+        self.ai_notice = Some(nexus_i18n::tr("AI system prompt saved").to_owned());
         cx.notify();
     }
 
@@ -5520,12 +5545,12 @@ impl WorkspaceView {
         };
         self.ai_notice = Some(
             match self.ai_mode {
-                AiMode::Ask => {
-                    "Ask mode: only the explicit message and explicitly included context are sent."
-                }
-                AiMode::Analyze => {
-                    "Analyze mode: active CWD and Git summary are included; latest block is opt-in."
-                }
+                AiMode::Ask => nexus_i18n::tr(
+                    "Ask mode: only the explicit message and explicitly included context are sent.",
+                ),
+                AiMode::Analyze => nexus_i18n::tr(
+                    "Analyze mode: active CWD and Git summary are included; latest block is opt-in.",
+                ),
                 AiMode::Edit | AiMode::Agent => unreachable!("MVP UI exposes Ask and Analyze only"),
             }
             .to_owned(),
@@ -5553,7 +5578,8 @@ impl WorkspaceView {
 
     fn start_ai_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_active_turn.is_some() {
-            self.ai_notice = Some("Stop the active AI turn before starting another".to_owned());
+            self.ai_notice =
+                Some(nexus_i18n::tr("Stop the active AI turn before starting another").to_owned());
             cx.notify();
             return;
         }
@@ -5561,7 +5587,8 @@ impl WorkspaceView {
             self.settings_section = SettingsSection::Ai;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
-            self.ai_notice = Some("Select an AI provider before sending a message".to_owned());
+            self.ai_notice =
+                Some(nexus_i18n::tr("Select an AI provider before sending a message").to_owned());
             cx.notify();
             return;
         };
@@ -5569,13 +5596,14 @@ impl WorkspaceView {
             self.settings_section = SettingsSection::Ai;
             self.screen = WorkspaceScreen::Settings;
             self.side_panel_open = false;
-            self.ai_notice = Some("Enable AI assistance before sending a message".to_owned());
+            self.ai_notice =
+                Some(nexus_i18n::tr("Enable AI assistance before sending a message").to_owned());
             cx.notify();
             return;
         }
         let prompt = self.ai_prompt.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
-            self.ai_notice = Some("Enter a question first".to_owned());
+            self.ai_notice = Some(nexus_i18n::tr("Enter a question first").to_owned());
             cx.notify();
             return;
         }
@@ -5591,7 +5619,8 @@ impl WorkspaceView {
         self.ai_stream_message_id = Some(assistant_id);
         self.ai_input_tokens = None;
         self.ai_output_tokens = None;
-        self.ai_notice = Some("Sending selected context to the configured provider…".to_owned());
+        self.ai_notice =
+            Some(nexus_i18n::tr("Sending selected context to the configured provider…").to_owned());
         clear_input(&self.ai_prompt, window, cx);
         let request = AiTurnRequest::new(
             self.ai_mode,
@@ -5611,7 +5640,10 @@ impl WorkspaceView {
                     .iter_mut()
                     .find(|message| message.id == assistant_id)
                 {
-                    message.content = format!("AI request could not start: {error}");
+                    message.content = nexus_i18n::tr_args(
+                        "AI request could not start: {error}",
+                        &[("error", &error.to_string())],
+                    );
                 }
                 self.ai_stream_message_id = None;
                 self.ai_notice = Some(error.to_string());
@@ -5643,7 +5675,7 @@ impl WorkspaceView {
     fn handle_ai_event(&mut self, event: AiEvent) {
         match event {
             AiEvent::Started { .. } => {
-                self.ai_notice = Some("AI turn started".to_owned());
+                self.ai_notice = Some(nexus_i18n::tr("AI turn started").to_owned());
             }
             AiEvent::TextDelta { delta, .. } => {
                 if let Some(message_id) = self.ai_stream_message_id
@@ -5654,7 +5686,7 @@ impl WorkspaceView {
                 {
                     message.content.push_str(&delta);
                 }
-                self.ai_notice = Some("Streaming response…".to_owned());
+                self.ai_notice = Some(nexus_i18n::tr("Streaming response…").to_owned());
             }
             AiEvent::Usage {
                 input_tokens,
@@ -5667,12 +5699,12 @@ impl WorkspaceView {
             AiEvent::Completed { .. } => {
                 self.ai_active_turn = None;
                 self.ai_stream_message_id = None;
-                self.ai_notice = Some("AI turn completed".to_owned());
+                self.ai_notice = Some(nexus_i18n::tr("AI turn completed").to_owned());
             }
             AiEvent::Canceled { .. } => {
                 self.ai_active_turn = None;
                 self.ai_stream_message_id = None;
-                self.ai_notice = Some("AI turn canceled".to_owned());
+                self.ai_notice = Some(nexus_i18n::tr("AI turn canceled").to_owned());
             }
             AiEvent::Failed { message, .. } => {
                 if let Some(message_id) = self.ai_stream_message_id
@@ -5682,7 +5714,8 @@ impl WorkspaceView {
                         .find(|response| response.id == message_id)
                     && response.content.is_empty()
                 {
-                    response.content = format!("Provider error: {message}");
+                    response.content =
+                        nexus_i18n::tr_args("Provider error: {message}", &[("message", &message)]);
                 }
                 self.ai_active_turn = None;
                 self.ai_stream_message_id = None;
@@ -5694,7 +5727,7 @@ impl WorkspaceView {
     fn cancel_ai_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(control) = self.ai_active_turn.as_ref() {
             control.cancel();
-            self.ai_notice = Some("Cancellation requested…".to_owned());
+            self.ai_notice = Some(nexus_i18n::tr("Cancellation requested…").to_owned());
             cx.notify();
         }
     }
@@ -5711,7 +5744,8 @@ impl WorkspaceView {
             return;
         }
         self.project_workspace_loading = true;
-        self.project_workspace_notice = Some("Loading project workspace…".to_owned());
+        self.project_workspace_notice =
+            Some(nexus_i18n::tr("Loading project workspace…").to_owned());
         let service = self.services.project_workspaces.clone();
         let app_config = self.config.clone();
         let (sender, receiver) = flume::bounded(1);
@@ -5769,8 +5803,10 @@ impl WorkspaceView {
                     }
                     Err(_) => {
                         this.pending_persisted_activation = None;
-                        this.project_workspace_notice =
-                            Some("Project workspace loader stopped unexpectedly".to_owned());
+                        this.project_workspace_notice = Some(
+                            nexus_i18n::tr("Project workspace loader stopped unexpectedly")
+                                .to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -5793,7 +5829,8 @@ impl WorkspaceView {
             .trim()
             .to_owned();
         if value.is_empty() {
-            self.project_workspace_notice = Some("Enter a project folder path".to_owned());
+            self.project_workspace_notice =
+                Some(nexus_i18n::tr("Enter a project folder path").to_owned());
             cx.notify();
             return;
         }
@@ -5884,8 +5921,10 @@ impl WorkspaceView {
                     }
                     Ok(Err(error)) => this.project_workspace_notice = Some(error),
                     Err(_) => {
-                        this.project_workspace_notice =
-                            Some("Workspace trust operation stopped unexpectedly".to_owned());
+                        this.project_workspace_notice = Some(
+                            nexus_i18n::tr("Workspace trust operation stopped unexpectedly")
+                                .to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -7905,8 +7944,9 @@ impl WorkspaceView {
             match port_text.parse::<u16>() {
                 Ok(port) if port != 0 => port,
                 _ => {
-                    self.settings_notice =
-                        Some("SSH port must be an integer from 1 to 65535.".to_owned());
+                    self.settings_notice = Some(
+                        nexus_i18n::tr("SSH port must be an integer from 1 to 65535.").to_owned(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -7957,7 +7997,8 @@ impl WorkspaceView {
                         clear_input(&this.ssh_tags, window, cx);
                         this.ssh_platform = SshHostPlatform::Auto;
                         this.ssh_favorite = false;
-                        this.settings_notice = Some("SSH host saved locally.".to_owned());
+                        this.settings_notice =
+                            Some(nexus_i18n::tr("SSH host saved locally.").to_owned());
                         cx.notify();
                     }
                     Err(error) => {
@@ -8063,15 +8104,19 @@ impl WorkspaceView {
                         clear_input(&this.ssh_tags, window, cx);
                         this.ssh_platform = SshHostPlatform::Auto;
                         this.ssh_favorite = false;
-                        this.settings_notice = Some("SSH host deleted locally.".to_owned());
+                        this.settings_notice =
+                            Some(nexus_i18n::tr("SSH host deleted locally.").to_owned());
                     }
                     Ok(Ok(false)) => {
-                        this.settings_notice = Some("SSH host was already absent.".to_owned());
+                        this.settings_notice =
+                            Some(nexus_i18n::tr("SSH host was already absent.").to_owned());
                     }
                     Ok(Err(error)) => this.settings_notice = Some(error.to_string()),
                     Err(_) => {
-                        this.settings_notice =
-                            Some("SSH service stopped before deletion completed.".to_owned());
+                        this.settings_notice = Some(
+                            nexus_i18n::tr("SSH service stopped before deletion completed.")
+                                .to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -8971,8 +9016,9 @@ impl WorkspaceView {
             .iter()
             .position(|closed| closed.session_id == active_id)
         else {
-            self.settings_notice =
-                Some("No recently closed tab is available in this session.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("No recently closed tab is available in this session.").to_owned(),
+            );
             cx.notify();
             return;
         };
@@ -9455,7 +9501,8 @@ impl WorkspaceView {
         self.seed_maximize_restore_for_split();
         self.dock_floating_pane();
         if self.tabs[index].dormant.is_some() {
-            self.settings_notice = Some("Restore this tab before splitting it.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("Restore this tab before splitting it.").to_owned());
             cx.notify();
             return None;
         }
@@ -9524,8 +9571,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.ssh_connecting.is_some() {
-            self.settings_notice =
-                Some("Another SSH connection is starting; retry in a moment.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("Another SSH connection is starting; retry in a moment.").to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -9547,7 +9595,8 @@ impl WorkspaceView {
                 PaneKind::LocalShell => None,
             })
         else {
-            self.settings_notice = Some("This pane is not an SSH session.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("This pane is not an SSH session.").to_owned());
             cx.notify();
             return;
         };
@@ -9556,18 +9605,21 @@ impl WorkspaceView {
             .get(&connection_id)
             .is_some_and(|status| *status == ConnectionStatus::Connected)
         {
-            self.settings_notice = Some("This SSH pane is already connected.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("This SSH pane is already connected.").to_owned());
             cx.notify();
             return;
         }
         let Ok(host_uuid) = uuid::Uuid::parse_str(&host_id) else {
-            self.settings_notice = Some("The SSH host identifier is invalid.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("The SSH host identifier is invalid.").to_owned());
             cx.notify();
             return;
         };
         let host_id = SshHostId(host_uuid);
         if !self.ssh_hosts.iter().any(|host| host.id == host_id) {
-            self.settings_notice = Some("The SSH host is no longer saved.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("The SSH host is no longer saved.").to_owned());
             cx.notify();
             return;
         }
@@ -9673,13 +9725,15 @@ impl WorkspaceView {
             .map(|host| host.id)
         else {
             self.settings_notice =
-                Some("The SSH host for this pane is no longer saved.".to_owned());
+                Some(nexus_i18n::tr("The SSH host for this pane is no longer saved.").to_owned());
             cx.notify();
             return;
         };
         if self.ssh_connecting.is_some() {
-            self.settings_notice =
-                Some("Another SSH connection is starting; retry the split in a moment.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("Another SSH connection is starting; retry the split in a moment.")
+                    .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -9755,8 +9809,9 @@ impl WorkspaceView {
             .group
             .split_at(target, axis, pane, [1.0, 1.0])
         else {
-            self.settings_notice =
-                Some("The pane that requested the split is no longer open.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("The pane that requested the split is no longer open.").to_owned(),
+            );
             cx.notify();
             return;
         };
@@ -9773,13 +9828,15 @@ impl WorkspaceView {
             return;
         };
         if tab.ssh_host_id.is_some() {
-            self.settings_notice = Some("Git Review is available for local tabs only.".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("Git Review is available for local tabs only.").to_owned());
             cx.notify();
             return;
         }
         let root = tab.active_pane().read(cx).git_repository_root();
         let Some(root) = root else {
-            self.settings_notice = Some("No Git repository is detected for this tab".to_owned());
+            self.settings_notice =
+                Some(nexus_i18n::tr("No Git repository is detected for this tab").to_owned());
             cx.notify();
             return;
         };
@@ -10482,8 +10539,10 @@ impl WorkspaceView {
 
     fn cancel_shell_integration(&mut self, cx: &mut Context<Self>) {
         self.pending_integration_plan = None;
-        self.settings_notice =
-            Some("Shell integration change cancelled; no files were modified.".to_owned());
+        self.settings_notice = Some(
+            nexus_i18n::tr("Shell integration change cancelled; no files were modified.")
+                .to_owned(),
+        );
         cx.notify();
     }
 
@@ -10606,7 +10665,7 @@ impl WorkspaceView {
                 div()
                     .text_size(px(10.5))
                     .text_color(Palette::foreground())
-                    .child("Logs"),
+                    .child(nexus_i18n::tr("Logs")),
             )
             .child(
                 div()
@@ -10618,8 +10677,8 @@ impl WorkspaceView {
                     ),
             )
             .child(toggle_row(
-                "Write logs to file",
-                "Persist diagnostics to the rotating file below. Records are queued and written by one dedicated thread, so enabling this cannot stall the interface.",
+                nexus_i18n::tr("Write logs to file"),
+                nexus_i18n::tr("Persist diagnostics to the rotating file below. Records are queued and written by one dedicated thread, so enabling this cannot stall the interface."),
                 self.config.logging.file_enabled,
                 "debug-log-file-toggle",
                 cx.listener(|this, _, window, cx| {
@@ -10628,8 +10687,8 @@ impl WorkspaceView {
                 }),
             ))
             .child(toggle_row(
-                "Verbose debug logging",
-                "Raise the level to Debug and add file/line detail plus the high-frequency session, block, pipeline and frame instrumentation. Expect a much larger file; use it to capture a hang, then switch it off.",
+                nexus_i18n::tr("Verbose debug logging"),
+                nexus_i18n::tr("Raise the level to Debug and add file/line detail plus the high-frequency session, block, pipeline and frame instrumentation. Expect a much larger file; use it to capture a hang, then switch it off."),
                 self.config.logging.debug_enabled,
                 "debug-log-debug-toggle",
                 cx.listener(|this, _, window, cx| {
@@ -10638,7 +10697,7 @@ impl WorkspaceView {
                 }),
             ))
             .child(setting_choice_row(
-                "File log level",
+                nexus_i18n::tr("File log level"),
                 self.config.logging.level.label().to_owned(),
                 "debug-log-level-choice",
                 cx.listener(|this, _, window, cx| {
@@ -10650,8 +10709,8 @@ impl WorkspaceView {
                 }),
             ))
             .child(toggle_row(
-                "Mirror to stderr",
-                "Also keep writing to the console that launched Nexus, which is what `just dev` shows. Turn this off when a launcher captures stderr and every record would otherwise appear twice.",
+                nexus_i18n::tr("Mirror to stderr"),
+                nexus_i18n::tr("Also keep writing to the console that launched Nexus, which is what `just dev` shows. Turn this off when a launcher captures stderr and every record would otherwise appear twice."),
                 self.config.logging.stderr_enabled,
                 "debug-log-stderr-toggle",
                 cx.listener(|this, _, window, cx| {
@@ -10659,8 +10718,8 @@ impl WorkspaceView {
                     this.apply_logging_settings(window, cx);
                 }),
             ))
-            .child(setting_value_row("Log folder", folder))
-            .child(setting_value_row("Active file", active))
+            .child(setting_value_row(nexus_i18n::tr("Log folder"), folder))
+            .child(setting_value_row(nexus_i18n::tr("Active file"), active))
             .child(
                 div()
                     .mt_3()
@@ -10676,17 +10735,17 @@ impl WorkspaceView {
                     .mt_3()
                     .child(settings_action_button(
                         "debug-log-refresh",
-                        "Refresh",
+                        nexus_i18n::tr("Refresh"),
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.settings_notice =
-                                Some("Logging status refreshed from the writer thread.".to_owned());
+                                Some(nexus_i18n::tr("Logging status refreshed from the writer thread.").to_owned());
                             cx.notify();
                         }),
                     ))
                     .child(settings_action_button(
                         "debug-log-reveal",
-                        "Reveal log folder",
+                        nexus_i18n::tr("Reveal log folder"),
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.reveal_log_folder(cx);
@@ -10728,7 +10787,7 @@ impl WorkspaceView {
     fn write_diagnostics_snapshot(&mut self, cx: &mut Context<Self>) {
         if self.diagnostics_running {
             self.settings_notice =
-                Some("A diagnostics snapshot is already being written.".to_owned());
+                Some(nexus_i18n::tr("A diagnostics snapshot is already being written.").to_owned());
             cx.notify();
             return;
         }
@@ -10767,8 +10826,9 @@ impl WorkspaceView {
     fn repair_likely_glued_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_clear_pending = false;
         if self.history_repair_running {
-            self.settings_notice =
-                Some("History repair is already running in the background.".to_owned());
+            self.settings_notice = Some(
+                nexus_i18n::tr("History repair is already running in the background.").to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -10784,7 +10844,8 @@ impl WorkspaceView {
 
         self.history_repair_pending = false;
         self.history_repair_running = true;
-        self.settings_notice = Some("Analyzing Nexus and local shell history…".to_owned());
+        self.settings_notice =
+            Some(nexus_i18n::tr("Analyzing Nexus and local shell history…").to_owned());
         let nexus_receiver = self.services.history.repair_likely_concatenated();
         let shell_receiver = self.services.shell_history.repair_likely_concatenated();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -11067,7 +11128,7 @@ impl WorkspaceView {
                             .child(side_panel_tab(
                                 "side-panel-workspaces",
                                 side_panel_workspace_icon(section == SidePanelSection::Workspaces),
-                                "Workspaces",
+                                nexus_i18n::tr("Workspaces"),
                                 workspace_count,
                                 section == SidePanelSection::Workspaces,
                                 cx.listener(|this, _, window, cx| {
@@ -11137,19 +11198,20 @@ impl WorkspaceView {
         let configured = self.config.ai.enabled && chat_runtime.is_some();
         let active = self.ai_active_turn.is_some();
         let mode_label = match self.ai_mode {
-            AiMode::Ask => "Ask",
-            AiMode::Analyze => "Analyze",
-            AiMode::Edit => "Edit",
-            AiMode::Agent => "Agent",
+            AiMode::Ask => nexus_i18n::tr("Ask"),
+            AiMode::Analyze => nexus_i18n::tr("Analyze"),
+            AiMode::Edit => nexus_i18n::tr("Edit"),
+            AiMode::Agent => nexus_i18n::tr("Agent"),
         };
         let context = self.current_ai_context(cx);
         let can_include_latest_block = !context.remote;
         let latest_block_included = self.ai_include_latest_block && can_include_latest_block;
         let context_label = if context.remote {
-            "Remote metadata only; output remains local unless explicitly included".to_owned()
+            nexus_i18n::tr("Remote metadata only; output remains local unless explicitly included")
+                .to_owned()
         } else {
             context.current_directory.as_ref().map_or_else(
-                || "No active terminal context".to_owned(),
+                || nexus_i18n::tr("No active terminal context").to_owned(),
                 |cwd| ellipsize_middle(&cwd.display().to_string(), 42),
             )
         };
@@ -11168,9 +11230,21 @@ impl WorkspaceView {
         });
         let messages = self.ai_messages.clone();
         let usage = match (self.ai_input_tokens, self.ai_output_tokens) {
-            (Some(input), Some(output)) => Some(format!("{input} in · {output} out")),
-            (Some(input), None) => Some(format!("{input} input tokens")),
-            (None, Some(output)) => Some(format!("{output} output tokens")),
+            (Some(input), Some(output)) => Some(nexus_i18n::tr_args(
+                "{input} in · {output} out",
+                &[
+                    ("input", &input.to_string()),
+                    ("output", &output.to_string()),
+                ],
+            )),
+            (Some(input), None) => Some(nexus_i18n::tr_args(
+                "{input} input tokens",
+                &[("input", &input.to_string())],
+            )),
+            (None, Some(output)) => Some(nexus_i18n::tr_args(
+                "{output} output tokens",
+                &[("output", &output.to_string())],
+            )),
             (None, None) => None,
         };
 
@@ -11204,7 +11278,7 @@ impl WorkspaceView {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(Palette::foreground())
-                                            .child("Assistant"),
+                                            .child(nexus_i18n::tr("Assistant")),
                                     )
                                     .child(
                                         div()
@@ -11275,11 +11349,11 @@ impl WorkspaceView {
                                         Palette::faint()
                                     })
                                     .child(if !can_include_latest_block {
-                                        "Remote"
+                                        nexus_i18n::tr("Remote")
                                     } else if latest_block_included {
-                                        "Block ✓"
+                                        nexus_i18n::tr("Block ✓")
                                     } else {
-                                        "Block +"
+                                        nexus_i18n::tr("Block +")
                                     })
                                     .when(can_include_latest_block, |this| {
                                         this.hover(|this| this.bg(Palette::surface_raised()))
@@ -11312,7 +11386,7 @@ impl WorkspaceView {
                                 .flex_1()
                                 .text_size(px(9.5))
                                 .text_color(Palette::muted())
-                                .child("Ask about the active terminal context."),
+                                .child(nexus_i18n::tr("Ask about the active terminal context.")),
                         )
                     })
                     .children(messages.into_iter().enumerate().map(|(index, message)| {
@@ -11348,7 +11422,11 @@ impl WorkspaceView {
                                     } else {
                                         Palette::muted()
                                     })
-                                    .child(if user { "YOU" } else { "NEXUS" }),
+                                    .child(if user {
+                                        nexus_i18n::tr("YOU")
+                                    } else {
+                                        nexus_i18n::tr("NEXUS")
+                                    }),
                             )
                             .child(
                                 div()
@@ -11402,7 +11480,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(8.0))
                                     .text_color(Palette::faint())
-                                    .child("Explicit context only"),
+                                    .child(nexus_i18n::tr("Explicit context only")),
                             )
                             .child(
                                 div()
@@ -11418,7 +11496,11 @@ impl WorkspaceView {
                                     .py_2()
                                     .text_size(px(9.0))
                                     .text_color(Palette::background())
-                                    .child(if active { "Stop" } else { "Send" })
+                                    .child(if active {
+                                        nexus_i18n::tr("Stop")
+                                    } else {
+                                        nexus_i18n::tr("Send")
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if active {
                                             this.cancel_ai_turn(cx);
@@ -11505,9 +11587,9 @@ impl WorkspaceView {
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
                                 .child(if self.ssh_editing_host.is_some() {
-                                    "Edit SSH server"
+                                    nexus_i18n::tr("Edit SSH server")
                                 } else {
-                                    "New SSH server"
+                                    nexus_i18n::tr("New SSH server")
                                 }),
                         )
                         .child(
@@ -11548,7 +11630,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "open-ssh-config-folder",
                                     "⌂",
-                                    "Config",
+                                    nexus_i18n::tr("Config"),
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.open_ssh_configuration_folder(cx);
@@ -11557,7 +11639,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-ssh-search",
                                     "⌕",
-                                    "Search",
+                                    nexus_i18n::tr("Search"),
                                     self.ssh_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.ssh_search_open = !this.ssh_search_open;
@@ -11573,7 +11655,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "import-ssh-config",
                                     "↧",
-                                    "Import",
+                                    nexus_i18n::tr("Import"),
                                     false,
                                     cx.listener(|this, _, window, cx| {
                                         this.import_ssh_config(window, cx);
@@ -11595,12 +11677,12 @@ impl WorkspaceView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(form_input("Label", &self.ssh_label))
-                        .child(form_input("Hostname", &self.ssh_hostname))
-                        .child(form_input("Port", &self.ssh_port))
-                        .child(form_input("Username", &self.ssh_username))
-                        .child(form_input("Folder", &self.ssh_folder))
-                        .child(form_input("Tags (comma separated)", &self.ssh_tags))
+                        .child(form_input(nexus_i18n::tr("Label"), &self.ssh_label))
+                        .child(form_input(nexus_i18n::tr("Hostname"), &self.ssh_hostname))
+                        .child(form_input(nexus_i18n::tr("Port"), &self.ssh_port))
+                        .child(form_input(nexus_i18n::tr("Username"), &self.ssh_username))
+                        .child(form_input(nexus_i18n::tr("Folder"), &self.ssh_folder))
+                        .child(form_input(nexus_i18n::tr("Tags (comma separated)"), &self.ssh_tags))
                         .child(
                             div()
                                 .id("ssh-platform-cycle")
@@ -11618,7 +11700,7 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(9.5))
                                         .text_color(Palette::muted())
-                                        .child("Operating system"),
+                                        .child(nexus_i18n::tr("Operating system")),
                                 )
                                 .child(
                                     div()
@@ -11648,7 +11730,7 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(9.5))
                                         .text_color(Palette::muted())
-                                        .child("Favorite"),
+                                        .child(nexus_i18n::tr("Favorite")),
                                 )
                                 .child(
                                     div()
@@ -11709,15 +11791,15 @@ impl WorkspaceView {
                                             div()
                                                 .text_size(px(10.0))
                                                 .text_color(Palette::foreground())
-                                                .child("Enhanced Bash blocks"),
+                                                .child(nexus_i18n::tr("Enhanced Bash blocks")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(9.0))
                                                 .text_color(Palette::muted())
-                                                .child(
+                                                .child(nexus_i18n::tr(
                                                     "Opt-in ephemeral Bash rcfile enables the native bottom composer and command blocks. No remote dotfiles are changed; unsupported hosts fall back to Classic SSH.",
-                                                ),
+                                                )),
                                         ),
                                 ),
                         )
@@ -11749,9 +11831,9 @@ impl WorkspaceView {
                                         Palette::danger()
                                     })
                                     .child(if confirming {
-                                        "Confirm delete host"
+                                        nexus_i18n::tr("Confirm delete host")
                                     } else {
-                                        "Delete host"
+                                        nexus_i18n::tr("Delete host")
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_ssh_host(host_id, window, cx);
@@ -11823,7 +11905,8 @@ impl WorkspaceView {
                                                         .text_color(Palette::foreground())
                                                         .child(
                                                             remote_host_title.unwrap_or_else(|| {
-                                                                "Remote server".to_owned()
+                                                                nexus_i18n::tr("Remote server")
+                                                                    .to_owned()
                                                             }),
                                                         ),
                                                 )
@@ -11832,7 +11915,7 @@ impl WorkspaceView {
                                                         .mt_1()
                                                         .text_size(px(9.0))
                                                         .text_color(Palette::faint())
-                                                        .child("SFTP browser"),
+                                                        .child(nexus_i18n::tr("SFTP browser")),
                                                 ),
                                         )
                                         .child(
@@ -11848,7 +11931,7 @@ impl WorkspaceView {
                                                 .bg(Palette::surface())
                                                 .text_color(Palette::accent())
                                                 .hover(|this| this.bg(Palette::accent_soft()))
-                                                .child("← Hosts")
+                                                .child(nexus_i18n::tr("← Hosts"))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.remote_browser_host = None;
                                                     this.remote_browser_path = None;
@@ -11939,9 +12022,9 @@ impl WorkspaceView {
                                         .py_2()
                                         .text_size(px(9.2))
                                         .text_color(Palette::muted())
-                                        .child(format!(
-                                            "Drop files here to upload into {}",
-                                            remote_path_display(&drop_destination)
+                                        .child(nexus_i18n::tr_args(
+                                            "Drop files here to upload into {path}",
+                                            &[("path", &remote_path_display(&drop_destination))],
                                         ))
                                         .can_drop(|value, _, _| {
                                             value
@@ -11978,7 +12061,7 @@ impl WorkspaceView {
                                             .text_size(px(10.0))
                                             .text_color(Palette::accent())
                                             .child(Spinner::new())
-                                            .child("Reading remote directory…"),
+                                            .child(nexus_i18n::tr("Reading remote directory…")),
                                     )
                                 })
                                 .when_some(remote_browser_error, |this, error| {
@@ -12004,7 +12087,7 @@ impl WorkspaceView {
                                             .py_4()
                                             .text_size(px(10.0))
                                             .text_color(Palette::faint())
-                                            .child("This directory is empty"),
+                                            .child(nexus_i18n::tr("This directory is empty")),
                                     )
                                 })
                                 .children(
@@ -12074,8 +12157,10 @@ impl WorkspaceView {
                                                             move |this, _, window, cx| {
                                                                 if !operable {
                                                                     this.settings_notice = Some(
-                                                                        "This remote filename is not a safe UTF-8 path component; it is read-only to avoid addressing the wrong remote object."
-                                                                            .to_owned(),
+                                                                        nexus_i18n::tr(
+                                                                            "This remote filename is not a safe UTF-8 path component; it is read-only to avoid addressing the wrong remote object.",
+                                                                        )
+                                                                        .to_owned(),
                                                                     );
                                                                     cx.notify();
                                                                     return;
@@ -12118,7 +12203,10 @@ impl WorkspaceView {
                                                                     .text_color(Palette::accent())
                                                                     .child(Spinner::new())
                                                                     .child(file_transfer_state
-                                                                        .map_or("working", transfer_state_label)),
+                                                                        .map_or(
+                                                                            nexus_i18n::tr("working"),
+                                                                            transfer_state_label,
+                                                                        )),
                                                             )
                                                         })
                                                         .when(
@@ -12141,7 +12229,7 @@ impl WorkspaceView {
                                                                                 Palette::surface_raised(),
                                                                             )
                                                                         })
-                                                                        .child("Edit")
+                                                                        .child(nexus_i18n::tr("Edit"))
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 if let Some(host_id) =
@@ -12182,9 +12270,9 @@ impl WorkspaceView {
                                                                         .child(if file_transfer_state
                                                                             == Some(TransferState::Completed)
                                                                         {
-                                                                            "✓ Saved"
+                                                                            nexus_i18n::tr("✓ Saved")
                                                                         } else {
-                                                                            "↓ Save"
+                                                                            nexus_i18n::tr("↓ Save")
                                                                         })
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
@@ -12481,7 +12569,7 @@ impl WorkspaceView {
                         .text_size(px(10.0))
                         .text_color(Palette::accent())
                         .hover(|this| this.bg(Palette::surface_raised()))
-                        .child("+ SSH Server")
+                        .child(nexus_i18n::tr("+ SSH Server"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.begin_new_ssh_host(window, cx);
                         })),
@@ -12504,13 +12592,13 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
-                                        .child("Transfers"),
+                                        .child(nexus_i18n::tr("Transfers")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.0))
                                         .text_color(Palette::faint())
-                                        .child("SFTP queue"),
+                                        .child(nexus_i18n::tr("SFTP queue")),
                                 ),
                         )
                         .children(transfers.into_iter().take(6).enumerate().map(
@@ -12535,9 +12623,12 @@ impl WorkspaceView {
                                 } else {
                                     String::new()
                                 };
-                                let eta = transfer
-                                    .eta
-                                    .map_or_default(|eta| format!(" · {}s left", eta.as_secs()));
+                                let eta = transfer.eta.map_or_default(|eta| {
+                                    nexus_i18n::tr_args(
+                                        " · {seconds}s left",
+                                        &[("seconds", &eta.as_secs().to_string())],
+                                    )
+                                });
                                 let error = transfer.error.clone();
                                 let transfer_id = transfer.id;
                                 let retry = transfer.clone();
@@ -12620,7 +12711,7 @@ impl WorkspaceView {
                                                                 .hover(|this| {
                                                                     this.bg(Palette::surface_raised())
                                                                 })
-                                                                .child("Cancel")
+                                                                .child(nexus_i18n::tr("Cancel"))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         this.cancel_transfer(
@@ -12652,7 +12743,7 @@ impl WorkspaceView {
                                                                             Palette::surface_raised(),
                                                                         )
                                                                     })
-                                                                    .child("Retry")
+                                                                    .child(nexus_i18n::tr("Retry"))
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             this.retry_transfer(
@@ -12689,7 +12780,13 @@ impl WorkspaceView {
                                             .text_size(px(8.5))
                                             .text_color(Palette::faint())
                                             .child(format!("{amount}{speed}{eta}"))
-                                            .child(format!("attempt {}", transfer.attempts.max(1))),
+                                            .child(nexus_i18n::tr_args(
+                                                "attempt {attempt}",
+                                                &[(
+                                                    "attempt",
+                                                    &transfer.attempts.max(1).to_string(),
+                                                )],
+                                            )),
                                     )
                                     .when_some(error, |this, error| {
                                         this.child(
@@ -12742,7 +12839,7 @@ impl WorkspaceView {
                                 .mt_1()
                                 .text_size(px(10.0))
                                 .text_color(Palette::accent())
-                                .child(format!("Pane · {label}")),
+                                .child(nexus_i18n::tr_args("Pane · {label}", &[("label", &label)])),
                         )
                     })
                     .child(
@@ -12774,9 +12871,9 @@ impl WorkspaceView {
                                 .text_size(px(10.5))
                                 .text_color(Palette::muted())
                                 .child(if self.ssh_remember_password {
-                                    "☑ Remember in system keychain"
+                                    nexus_i18n::tr("☑ Remember in system keychain")
                                 } else {
-                                    "☐ Remember in system keychain"
+                                    nexus_i18n::tr("☐ Remember in system keychain")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ssh_remember_password = !this.ssh_remember_password;
@@ -12792,7 +12889,7 @@ impl WorkspaceView {
                             .gap_2()
                             .child(dialog_button(
                                 "cancel-ssh-auth",
-                                "Cancel",
+                                nexus_i18n::tr("Cancel"),
                                 false,
                                 cx.listener(|this, _, window, cx| {
                                     this.answer_ssh_prompt(false, window, cx);
@@ -12801,9 +12898,9 @@ impl WorkspaceView {
                             .child(dialog_button(
                                 "confirm-ssh-auth",
                                 if prompt.kind == AuthPromptKind::HostKeyConfirmation {
-                                    "Trust and connect"
+                                    nexus_i18n::tr("Trust and connect")
                                 } else {
-                                    "Continue"
+                                    nexus_i18n::tr("Continue")
                                 },
                                 false,
                                 cx.listener(|this, _, window, cx| {
@@ -12853,11 +12950,11 @@ impl WorkspaceView {
             .iter()
             .find(|host| host.id == host_id)
             .map_or_else(
-                || "SSH session".to_owned(),
+                || nexus_i18n::tr("SSH session").to_owned(),
                 |host| format!("{} · {}", host.label, host.display_address()),
             );
         let detail = if disconnected && !connecting {
-            "Interactive SSH channel exited. Press any key to reconnect.".to_owned()
+            nexus_i18n::tr("Interactive SSH channel exited. Press any key to reconnect.").to_owned()
         } else {
             self.ssh_status_detail
                 .get(&host_id)
@@ -12870,9 +12967,9 @@ impl WorkspaceView {
             Palette::warning()
         };
         let title = if connecting {
-            "Restoring SSH connection"
+            nexus_i18n::tr("Restoring SSH connection")
         } else {
-            "SSH connection closed"
+            nexus_i18n::tr("SSH connection closed")
         };
         // Bottom-right alert rather than a centered modal: it matches the reconnect toast, does
         // not blank the whole tab, and stays visible on a direct (classic) SSH tab where the
@@ -12950,9 +13047,13 @@ impl WorkspaceView {
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
                                     .child(if connecting {
-                                        "Keep this tab open; no command will be replayed automatically."
+                                        nexus_i18n::tr(
+                                            "Keep this tab open; no command will be replayed automatically.",
+                                        )
                                     } else {
-                                        "Click this alert or press any key to reconnect in the same tab."
+                                        nexus_i18n::tr(
+                                            "Click this alert or press any key to reconnect in the same tab.",
+                                        )
                                     }),
                             ),
                     )
@@ -13236,7 +13337,7 @@ impl WorkspaceView {
                                 .text_color(color)
                                 .text_size(px(10.5))
                                 .hover(|this| this.bg(rgba_opacity(color, 0.28)))
-                                .child("Retry")
+                                .child(nexus_i18n::tr("Retry"))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
@@ -13310,7 +13411,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(11.5))
                             .text_color(Palette::foreground())
-                            .child("Notifications"),
+                            .child(nexus_i18n::tr("Notifications")),
                     )
                     .when(!items.is_empty(), |this| {
                         this.child(
@@ -13323,7 +13424,7 @@ impl WorkspaceView {
                                 .text_size(px(9.5))
                                 .text_color(Palette::muted())
                                 .hover(|this| this.bg(Palette::surface()))
-                                .child("Clear")
+                                .child(nexus_i18n::tr("Clear"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.notifications.clear();
                                     cx.notify();
@@ -13344,7 +13445,7 @@ impl WorkspaceView {
                                 .py_5()
                                 .text_size(px(10.5))
                                 .text_color(Palette::faint())
-                                .child("No notifications yet"),
+                                .child(nexus_i18n::tr("No notifications yet")),
                         )
                     })
                     .children(items.into_iter().map(|item| {
@@ -14471,7 +14572,7 @@ impl WorkspaceView {
                     })
                     .hover(|this| this.bg(Palette::surface_raised()))
                     .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::element(|_, _| "Hosts / SSH")
+                        gpui_component::tooltip::Tooltip::element(|_, _| nexus_i18n::tr("Hosts / SSH"))
                             .build(window, cx)
                     })
                     .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
@@ -15126,7 +15227,7 @@ impl WorkspaceView {
             .cursor_pointer()
             .hover(|this| this.bg(Palette::surface_raised()))
             .tooltip(|window, cx| {
-                gpui_component::tooltip::Tooltip::element(|_, _| "Session launcher")
+                gpui_component::tooltip::Tooltip::element(|_, _| nexus_i18n::tr("Session launcher"))
                     .build(window, cx)
             })
             .child(action_icon(
@@ -15214,9 +15315,9 @@ impl WorkspaceView {
                                     .cursor_pointer()
                                     .hover(|this| this.bg(Palette::surface_raised()))
                                     .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::element(
-                                            |_, _| "Hosts / SSH",
-                                        )
+                                        gpui_component::tooltip::Tooltip::element(|_, _| {
+                                            nexus_i18n::tr("Hosts / SSH")
+                                        })
                                         .build(window, cx)
                                     })
                                     .child(ssh_icon(self.screen == WorkspaceScreen::Hosts))
@@ -15235,9 +15336,9 @@ impl WorkspaceView {
                                     .cursor_pointer()
                                     .hover(|this| this.bg(Palette::surface_raised()))
                                     .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::element(
-                                            |_, _| "Command palette (⌘P)",
-                                        )
+                                        gpui_component::tooltip::Tooltip::element(|_, _| {
+                                            nexus_i18n::tr("Command palette (⌘P)")
+                                        })
                                         .build(window, cx)
                                     })
                                     .child(action_icon(
@@ -16355,7 +16456,9 @@ impl WorkspaceView {
                                         .tooltip(|window, cx| {
                                             gpui_component::tooltip::Tooltip::element(
                                                 |_, _| {
-                                                    "Open this folder in the system file manager"
+                                                    nexus_i18n::tr(
+                                                        "Open this folder in the system file manager",
+                                                    )
                                                 },
                                             )
                                             .build(window, cx)
@@ -16502,7 +16605,7 @@ impl WorkspaceView {
                                             // activity dot rather than the tab's blue running dot.
                                             .bg(Palette::success()),
                                     )
-                                    .child("Running")
+                                    .child(nexus_i18n::tr("Running"))
                                     .child(
                                         div()
                                             .id((
@@ -16514,7 +16617,7 @@ impl WorkspaceView {
                                             .px_1()
                                             .text_color(Palette::danger())
                                             .hover(|this| this.bg(Palette::danger_soft()))
-                                            .child("Interrupt")
+                                            .child(nexus_i18n::tr("Interrupt"))
                                             .on_click(cx.listener(move |_, _, window, cx| {
                                                 cx.stop_propagation();
                                                 pane.update(cx, |pane, cx| {
@@ -16546,13 +16649,17 @@ impl WorkspaceView {
                                             .as_ref()
                                             .and_then(|restored| restored.previous_cwd.as_ref())
                                             .map_or_else(
-                                                || "not available".to_owned(),
+                                                || nexus_i18n::tr("not available").to_owned(),
                                                 |path| path.display().to_string(),
                                             );
                                         let command_count =
                                             restored.as_ref().map_or(0, |restored| restored.command_count);
-                                        let text = format!(
-                                            "Restored session\nPrevious CWD: {previous_cwd}\n{command_count} commands · previous process not restored"
+                                        let text = nexus_i18n::tr_args(
+                                            "Restored session\nPrevious CWD: {previous_cwd}\n{command_count} commands · previous process not restored",
+                                            &[
+                                                ("previous_cwd", &previous_cwd),
+                                                ("command_count", &command_count.to_string()),
+                                            ],
                                         );
                                         gpui_component::tooltip::Tooltip::element(move |_, _| text.clone())
                                             .build(window, cx)
@@ -16579,7 +16686,9 @@ impl WorkspaceView {
                                     .child("P")
                                     .tooltip(|window, cx| {
                                         gpui_component::tooltip::Tooltip::element(|_, _| {
-                                            "Private mode: commands are excluded from history"
+                                            nexus_i18n::tr(
+                                                "Private mode: commands are excluded from history",
+                                            )
                                         })
                                         .build(window, cx)
                                     }),
@@ -16600,10 +16709,12 @@ impl WorkspaceView {
                                 .text_size(px(9.5 * zoom))
                                 .text_color(Palette::faint())
                                 .bg(rgba_opacity(Palette::foreground(), 0.06))
-                                .child("Classic")
+                                .child(nexus_i18n::tr("Classic"))
                                 .tooltip(|window, cx| {
                                     gpui_component::tooltip::Tooltip::element(|_, _| {
-                                        "Classic SSH: block mode needs Bash integration on the remote host"
+                                        nexus_i18n::tr(
+                                            "Classic SSH: block mode needs Bash integration on the remote host",
+                                        )
                                     })
                                     .build(window, cx)
                                 }),
@@ -16628,7 +16739,11 @@ impl WorkspaceView {
                                     this.bg(Palette::surface_raised())
                                         .text_color(Palette::foreground())
                                 })
-                                .child(if force_classic { "Classic" } else { "Blocks" })
+                                .child(if force_classic {
+                                    nexus_i18n::tr("Classic")
+                                } else {
+                                    nexus_i18n::tr("Blocks")
+                                })
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     cx.stop_propagation();
                                     pane.update(cx, |pane, cx| {
@@ -17266,21 +17381,26 @@ impl WorkspaceView {
                     .py_1()
                     .text_size(px(10.0))
                     .text_color(Palette::accent())
-                    .child(format!(
-                        "Renaming “{}” — Enter saves, Esc cancels",
-                        self.sessions
-                            .iter()
-                            .find(|session| session.id == target)
-                            .map_or("session", |session| session.label.as_str())
+                    .child(nexus_i18n::tr_args(
+                        "Renaming “{label}” — Enter saves, Esc cancels",
+                        &[(
+                            "label",
+                            self.sessions
+                                .iter()
+                                .find(|session| session.id == target)
+                                .map_or(nexus_i18n::tr("session"), |session| {
+                                    session.label.as_str()
+                                }),
+                        )],
                     ))
                     .into_any_element(),
             );
         }
         if filtered.is_empty() {
             let label = if query.is_empty() {
-                "No local session matches".to_owned()
+                nexus_i18n::tr("No local session matches").to_owned()
             } else {
-                format!("Create session “{query}”")
+                nexus_i18n::tr_args("Create session “{query}”", &[("query", &query)])
             };
             rows.push(
                 div()
@@ -17451,9 +17571,11 @@ impl WorkspaceView {
                                 Palette::faint()
                             })
                             .child(if connecting {
-                                "Connecting…".to_owned()
+                                nexus_i18n::tr("Connecting…").to_owned()
                             } else {
-                                host.endpoint().unwrap_or("no endpoint").to_owned()
+                                host.endpoint()
+                                    .unwrap_or(nexus_i18n::tr("no endpoint"))
+                                    .to_owned()
                             }),
                     )
                     .into_any_element(),
@@ -17471,7 +17593,7 @@ impl WorkspaceView {
                         .pb_1()
                         .text_size(px(9.5))
                         .text_color(Palette::faint())
-                        .child("Remote"),
+                        .child(nexus_i18n::tr("Remote")),
                 )
                 .child(div().flex().flex_col().children(remote_rows))
                 .into_any_element()
@@ -17560,7 +17682,7 @@ impl WorkspaceView {
                         0.9,
                         Palette::faint(),
                     ))
-                    .child("This Mac"),
+                    .child(nexus_i18n::tr("This Mac")),
             )
             .child(
                 div()
@@ -17597,7 +17719,7 @@ impl WorkspaceView {
                                 1.0,
                                 Palette::faint(),
                             ))
-                            .child("New Session"),
+                            .child(nexus_i18n::tr("New Session")),
                     )
                     .child(
                         div()
@@ -17645,7 +17767,7 @@ impl WorkspaceView {
                             )
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Add Remote Host…"),
+                            .child(nexus_i18n::tr("Add Remote Host…")),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -17765,7 +17887,7 @@ impl WorkspaceView {
                         Palette::faint()
                     })
                     .child(error.unwrap_or_else(|| {
-                        "Type the address, ssh:// login, or socket path".to_owned()
+                        nexus_i18n::tr("Type the address, ssh:// login, or socket path").to_owned()
                     })),
             )
             .into_any_element()
@@ -17787,7 +17909,7 @@ impl WorkspaceView {
             .h(px(32.0))
             .px_2()
             .rounded_md()
-            .child(text)
+            .child(nexus_i18n::tr(text))
             .child(
                 div()
                     .text_size(px(10.0))
@@ -17937,7 +18059,7 @@ impl WorkspaceView {
                 .map(|session| session.id)
         });
         let mut affected = Vec::new();
-        let mut label = "Session".to_owned();
+        let mut label = nexus_i18n::tr("Session").to_owned();
         if let Some(session) = self
             .sessions
             .iter()
@@ -17976,16 +18098,19 @@ impl WorkspaceView {
                         div()
                             .text_size(px(15.0))
                             .text_color(Palette::foreground())
-                            .child(format!("Close session “{label}”?")),
+                            .child(nexus_i18n::tr_args(
+                                "Close session “{label}”?",
+                                &[("label", &label)],
+                            )),
                     )
                     .child(
                         div()
                             .mt_2()
                             .text_size(px(11.0))
                             .text_color(Palette::muted())
-                            .child(
+                            .child(nexus_i18n::tr(
                                 "Every tab and PTY in this session will be terminated. Other sessions keep running.",
-                            ),
+                            )),
                     )
                     .when(!affected.is_empty(), |this| {
                         this.child(
@@ -17993,7 +18118,10 @@ impl WorkspaceView {
                                 .mt_2()
                                 .text_size(px(10.5))
                                 .text_color(Palette::accent())
-                                .child(format!("Affected: {affected}")),
+                                .child(nexus_i18n::tr_args(
+                                    "Affected: {affected}",
+                                    &[("affected", &affected)],
+                                )),
                         )
                     })
                     .child(
@@ -18004,7 +18132,7 @@ impl WorkspaceView {
                             .mt_5()
                             .child(dialog_button(
                                 "cancel-close-session",
-                                "Cancel",
+                                nexus_i18n::tr("Cancel"),
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.cancel_close_confirmation(cx);
@@ -18012,7 +18140,7 @@ impl WorkspaceView {
                             ))
                             .child(dialog_button(
                                 "confirm-close-session",
-                                "Terminate and close",
+                                nexus_i18n::tr("Terminate and close"),
                                 true,
                                 cx.listener(|this, _, window, cx| {
                                     this.confirm_close_confirmation(window, cx);
@@ -18139,7 +18267,7 @@ impl WorkspaceView {
                 }
                 Err(error) => {
                     self.push_toast(
-                        format!("{} failed", action.title),
+                        nexus_i18n::tr_args("{action} failed", &[("action", &action.title)]),
                         error,
                         NotificationLevel::Error,
                         None,
@@ -18290,8 +18418,8 @@ impl WorkspaceView {
                             .py_2()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("↑↓ navigate   ↩ run")
-                            .child("esc close"),
+                            .child(nexus_i18n::tr("↑↓ navigate   ↩ run"))
+                            .child(nexus_i18n::tr("esc close")),
                     ),
             )
             .into_any_element()
@@ -18341,7 +18469,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("New Tab in Session")
+                    .child(nexus_i18n::tr("New Tab in Session"))
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -18370,7 +18498,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Close Tab")
+                    .child(nexus_i18n::tr("Close Tab"))
                     .child(
                         div()
                             .text_size(px(10.0))
@@ -18400,7 +18528,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Close other tabs")
+                    .child(nexus_i18n::tr("Close other tabs"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -18420,7 +18548,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Close tabs to the right")
+                    .child(nexus_i18n::tr("Close tabs to the right"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -18441,7 +18569,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Vertical tabs")
+                    .child(nexus_i18n::tr("Vertical tabs"))
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -18477,7 +18605,7 @@ impl WorkspaceView {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|this| this.bg(Palette::surface()))
-                    .child("Color")
+                    .child(nexus_i18n::tr("Color"))
                     .child(
                         div()
                             .flex()
@@ -18711,7 +18839,7 @@ impl WorkspaceView {
                                     .text_color(Palette::foreground())
                             })
                             .child("←")
-                            .child("Terminal")
+                            .child(nexus_i18n::tr("Terminal"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_terminal(window, cx);
                             })),
@@ -18753,7 +18881,7 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child("Import SSH config")
+                            .child(nexus_i18n::tr("Import SSH config"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.import_ssh_config(window, cx);
                             })),
@@ -18776,7 +18904,7 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child("Config folder")
+                            .child(nexus_i18n::tr("Config folder"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_ssh_configuration_folder(cx);
                             })),
@@ -18801,7 +18929,7 @@ impl WorkspaceView {
                                     .border_color(rgba_opacity(Palette::accent(), 0.45))
                             })
                             .child("+")
-                            .child("New host")
+                            .child(nexus_i18n::tr("New host"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_new_ssh_host(window, cx);
                             })),
@@ -18824,7 +18952,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(Palette::foreground())
-                                    .child("Hosts"),
+                                    .child(nexus_i18n::tr("Hosts")),
                             )
                             .child(
                                 div()
@@ -18832,9 +18960,18 @@ impl WorkspaceView {
                                     .text_size(px(10.5))
                                     .text_color(Palette::faint())
                                     .child(if query.trim().is_empty() {
-                                        format!("{total_count} saved")
+                                        nexus_i18n::tr_args(
+                                            "{count} saved",
+                                            &[("count", &total_count.to_string())],
+                                        )
                                     } else {
-                                        format!("{filtered_count} of {total_count}")
+                                        nexus_i18n::tr_args(
+                                            "{filtered} of {total}",
+                                            &[
+                                                ("filtered", &filtered_count.to_string()),
+                                                ("total", &total_count.to_string()),
+                                            ],
+                                        )
                                     }),
                             ),
                     )
@@ -18874,18 +19011,22 @@ impl WorkspaceView {
                                         .text_size(px(10.5))
                                         .text_color(Palette::foreground())
                                         .child(if total_count == 0 {
-                                            "No saved hosts yet"
+                                            nexus_i18n::tr("No saved hosts yet")
                                         } else {
-                                            "No hosts match this search"
+                                            nexus_i18n::tr("No hosts match this search")
                                         }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.5))
                                         .child(if total_count == 0 {
-                                            "Create a managed host or import aliases from ~/.ssh/config."
+                                            nexus_i18n::tr(
+                                                "Create a managed host or import aliases from ~/.ssh/config.",
+                                            )
                                         } else {
-                                            "Search by display name, address, user, folder, tag, or operating system."
+                                            nexus_i18n::tr(
+                                                "Search by display name, address, user, folder, tag, or operating system.",
+                                            )
                                         }),
                                 ),
                         )
@@ -18930,15 +19071,28 @@ impl WorkspaceView {
                                     let (status_label, connection_color) =
                                         ssh_presence_status(presence, broker_status, connecting);
                                     let tab_summary = if presence.live_count > 0 {
-                                        Some(format!(
-                                            "{} live {}",
-                                            presence.live_count,
-                                            if presence.live_count == 1 { "tab" } else { "tabs" }
+                                        let label = if presence.live_count == 1 {
+                                            nexus_i18n::tr("tab")
+                                        } else {
+                                            nexus_i18n::tr("tabs")
+                                        };
+                                        Some(nexus_i18n::tr_args(
+                                            "{count} live {kind}",
+                                            &[
+                                                ("count", &presence.live_count.to_string()),
+                                                ("kind", label),
+                                            ],
                                         ))
                                     } else if presence.dormant_count > 0 {
-                                        Some(format!("{} archived", presence.dormant_count))
+                                        Some(nexus_i18n::tr_args(
+                                            "{count} archived",
+                                            &[("count", &presence.dormant_count.to_string())],
+                                        ))
                                     } else if presence.ended_count > 0 {
-                                        Some(format!("{} ended", presence.ended_count))
+                                        Some(nexus_i18n::tr_args(
+                                            "{count} ended",
+                                            &[("count", &presence.ended_count.to_string())],
+                                        ))
                                     } else {
                                         None
                                     };
@@ -19099,9 +19253,9 @@ impl WorkspaceView {
     fn render_ssh_host_editor_drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let editing_host = self.ssh_editing_host;
         let title = if editing_host.is_some() {
-            "Edit SSH host"
+            nexus_i18n::tr("Edit SSH host")
         } else {
-            "New SSH host"
+            nexus_i18n::tr("New SSH host")
         };
         let platform = self.ssh_platform;
         let favorite = self.ssh_favorite;
@@ -19174,8 +19328,8 @@ impl WorkspaceView {
                     .overflow_y_scrollbar()
                     .p_3()
                     .gap_2()
-                    .child(hosts_form_input("Label", &self.ssh_label))
-                    .child(hosts_form_input("Hostname", &self.ssh_hostname))
+                    .child(hosts_form_input(nexus_i18n::tr("Label"), &self.ssh_label))
+                    .child(hosts_form_input(nexus_i18n::tr("Hostname"), &self.ssh_hostname))
                     .child(
                         div()
                             .flex()
@@ -19184,17 +19338,17 @@ impl WorkspaceView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(hosts_form_input("Port", &self.ssh_port)),
+                                    .child(hosts_form_input(nexus_i18n::tr("Port"), &self.ssh_port)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(hosts_form_input("Username", &self.ssh_username)),
+                                    .child(hosts_form_input(nexus_i18n::tr("Username"), &self.ssh_username)),
                             ),
                     )
-                    .child(hosts_form_input("Folder", &self.ssh_folder))
-                    .child(hosts_form_input("Tags (comma separated)", &self.ssh_tags))
+                    .child(hosts_form_input(nexus_i18n::tr("Folder"), &self.ssh_folder))
+                    .child(hosts_form_input(nexus_i18n::tr("Tags (comma separated)"), &self.ssh_tags))
                     .child(
                         div()
                             .flex()
@@ -19204,7 +19358,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(Palette::faint())
-                                    .child("Operating system"),
+                                    .child(nexus_i18n::tr("Operating system")),
                             )
                             .child(
                                 div()
@@ -19277,7 +19431,7 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(Palette::foreground())
-                                    .child("Favorite host"),
+                                    .child(nexus_i18n::tr("Favorite host")),
                             )
                             .child(
                                 div()
@@ -19333,16 +19487,16 @@ impl WorkspaceView {
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(Palette::foreground())
-                                            .child("Enhanced Bash blocks"),
+                                            .child(nexus_i18n::tr("Enhanced Bash blocks")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .line_height(px(15.0))
                                             .text_color(Palette::muted())
-                                            .child(
+                                            .child(nexus_i18n::tr(
                                                 "Native blocks when the host supports Bash; otherwise classic SSH.",
-                                            ),
+                                            )),
                                     ),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -19376,9 +19530,9 @@ impl WorkspaceView {
                                     Palette::danger()
                                 })
                                 .child(if confirming_delete {
-                                    "Confirm delete host"
+                                    nexus_i18n::tr("Confirm delete host")
                                 } else {
-                                    "Delete host"
+                                    nexus_i18n::tr("Delete host")
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.delete_ssh_host(host_id, window, cx);
@@ -19408,7 +19562,7 @@ impl WorkspaceView {
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
                             .hover(|this| this.bg(Palette::surface_raised()))
-                            .child("Cancel")
+                            .child(nexus_i18n::tr("Cancel"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_ssh_host_form(window, cx);
                             })),
@@ -19425,9 +19579,9 @@ impl WorkspaceView {
                             .text_color(Palette::background())
                             .hover(|this| this.opacity(0.9))
                             .child(if editing_host.is_some() {
-                                "Save changes"
+                                nexus_i18n::tr("Save changes")
                             } else {
-                                "Add host"
+                                nexus_i18n::tr("Add host")
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_ssh_host(window, cx);
@@ -19674,7 +19828,7 @@ impl WorkspaceView {
                     .ml_2()
                     .text_size(px(13.0 * zoom))
                     .text_color(Palette::foreground())
-                    .child("Settings"),
+                    .child(nexus_i18n::tr("Settings")),
             )
             .child(div().flex_1().when(cfg!(target_os = "windows"), |this| {
                 // The native title bar is hidden on Windows, so the empty middle of this bar
@@ -19701,9 +19855,9 @@ impl WorkspaceView {
                     .tooltip(move |window, cx| {
                         gpui_component::tooltip::Tooltip::element(move |_, _| {
                             if dark {
-                                "Switch to light theme"
+                                nexus_i18n::tr("Switch to light theme")
                             } else {
-                                "Switch to dark theme"
+                                nexus_i18n::tr("Switch to dark theme")
                             }
                         })
                         .build(window, cx)
@@ -19728,7 +19882,7 @@ impl WorkspaceView {
                         this.text_color(Palette::foreground())
                             .bg(Palette::surface())
                     })
-                    .child("Done")
+                    .child(nexus_i18n::tr("Done"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_settings(window, cx);
                     })),
@@ -19753,7 +19907,7 @@ impl WorkspaceView {
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(Palette::foreground())
-                    .child("Typography"),
+                    .child(nexus_i18n::tr("Typography")),
             )
             .child(
                 div()
@@ -19770,7 +19924,7 @@ impl WorkspaceView {
                             .min_w_0()
                             .text_size(px(11.5))
                             .text_color(Palette::foreground())
-                            .child("Terminal font"),
+                            .child(nexus_i18n::tr("Terminal font")),
                     )
                     .child(
                         div()
@@ -19781,7 +19935,7 @@ impl WorkspaceView {
                     )
                     .child(settings_action_button(
                         "terminal-font-family-picker",
-                        "Choose…",
+                        nexus_i18n::tr("Choose…"),
                         false,
                         cx.listener(|this, _, window, cx| {
                             this.terminal_font_picker_open = !this.terminal_font_picker_open;
@@ -19804,15 +19958,15 @@ impl WorkspaceView {
                     .border_b_1()
                     .border_color(Palette::border())
                     .child(typography_column(
-                        "Font style",
+                        nexus_i18n::tr("Font style"),
                         div()
                             .text_size(px(10.5))
                             .text_color(Palette::foreground())
-                            .child("Regular")
+                            .child(nexus_i18n::tr("Regular"))
                             .into_any_element(),
                     ))
                     .child(typography_column(
-                        "Font size",
+                        nexus_i18n::tr("Font size"),
                         div()
                             .flex()
                             .items_center()
@@ -19853,7 +20007,7 @@ impl WorkspaceView {
                             .into_any_element(),
                     ))
                     .child(typography_column(
-                        "Weight",
+                        nexus_i18n::tr("Weight"),
                         div()
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
@@ -19861,7 +20015,7 @@ impl WorkspaceView {
                             .into_any_element(),
                     ))
                     .child(typography_column(
-                        "Line height",
+                        nexus_i18n::tr("Line height"),
                         div()
                             .flex()
                             .items_center()
@@ -20122,14 +20276,18 @@ impl WorkspaceView {
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(Palette::foreground())
-                            .child(if dark { "Dark Mode" } else { "Light Mode" }),
+                            .child(if dark {
+                                nexus_i18n::tr("Dark Mode")
+                            } else {
+                                nexus_i18n::tr("Light Mode")
+                            }),
                     )
                     .when(active, |this| {
                         this.child(
                             div()
                                 .text_size(px(9.5))
                                 .text_color(Palette::accent())
-                                .child("— Active"),
+                                .child(nexus_i18n::tr("— Active")),
                         )
                     }),
             )
@@ -20182,16 +20340,16 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
-            .child(section_title("Search settings", scale))
+            .child(section_title(nexus_i18n::tr("Search settings"), scale))
             .child(
                 div()
                     .mt_2()
                     .mb_5()
                     .text_size(px(scale.settings()))
                     .text_color(Palette::faint())
-                    .child(format!(
-                        "{count} matching setting{} across all sections",
-                        if count == 1 { "" } else { "s" }
+                    .child(nexus_i18n::tr_args(
+                        "{count} matching settings across all sections",
+                        &[("count", &count.to_string())],
                     )),
             )
             .when(results.is_empty(), |this| {
@@ -20204,7 +20362,9 @@ impl WorkspaceView {
                         .p_5()
                         .text_size(px(scale.settings()))
                         .text_color(Palette::muted())
-                        .child("No setting name or description matches this query."),
+                        .child(nexus_i18n::tr(
+                            "No setting name or description matches this query.",
+                        )),
                 )
             })
             .children(results.into_iter().enumerate().map(|(index, entry)| {
@@ -20236,7 +20396,7 @@ impl WorkspaceView {
                                     .min_w_0()
                                     .text_size(px(scale.tab()))
                                     .text_color(Palette::accent())
-                                    .child(entry.title),
+                                    .child(nexus_i18n::tr(entry.title)),
                             )
                             .child(
                                 div()
@@ -20245,7 +20405,7 @@ impl WorkspaceView {
                                     .min_w_0()
                                     .text_size(px(scale.pane_header()))
                                     .text_color(Palette::muted())
-                                    .child(entry.keywords),
+                                    .child(nexus_i18n::tr(entry.keywords)),
                             ),
                     )
                     .child(
@@ -20261,9 +20421,9 @@ impl WorkspaceView {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings_section = entry.section;
-                        this.settings_notice = Some(format!(
-                            "Selected {} · clear the search field to edit it in context.",
-                            entry.title
+                        this.settings_notice = Some(nexus_i18n::tr_args(
+                            "Selected {title} · clear the search field to edit it in context.",
+                            &[("title", nexus_i18n::tr(entry.title))],
                         ));
                         cx.notify();
                     }))
@@ -20321,14 +20481,22 @@ impl WorkspaceView {
             .collect::<Vec<_>>();
         let lua_status = if crate::keymap::lua_supported() {
             if runtime.lua_fatal() {
-                Some("init.lua has errors; the last valid bindings stay active.".to_owned())
+                Some(
+                    nexus_i18n::tr("init.lua has errors; the last valid bindings stay active.")
+                        .to_owned(),
+                )
             } else if runtime.lua_loaded() {
-                Some(format!(
-                    "init.lua: {} key binding(s).",
-                    runtime.lua_binding_count()
+                Some(nexus_i18n::tr_args(
+                    "init.lua: {count} key binding(s).",
+                    &[("count", &runtime.lua_binding_count().to_string())],
                 ))
             } else {
-                Some("No init.lua next to config.toml; defaults and config.toml apply.".to_owned())
+                Some(
+                    nexus_i18n::tr(
+                        "No init.lua next to config.toml; defaults and config.toml apply.",
+                    )
+                    .to_owned(),
+                )
             }
         } else {
             None
@@ -20379,7 +20547,7 @@ impl WorkspaceView {
                                 .text_size(px(scale.settings()))
                                 .text_color(Palette::danger())
                                 .hover(|this| this.bg(Palette::surface_raised()))
-                                .child("Reset all")
+                                .child(nexus_i18n::tr("Reset all"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_all_shortcuts(cx);
                                 })),
@@ -20434,7 +20602,7 @@ impl WorkspaceView {
                                     this.bg(Palette::surface_raised())
                                         .text_color(Palette::foreground())
                                 })
-                                .child("Reload init.lua")
+                                .child(nexus_i18n::tr("Reload init.lua"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reload_lua_keymap(cx);
                                 })),
@@ -20456,7 +20624,7 @@ impl WorkspaceView {
                                 this.bg(Palette::surface_raised())
                                     .text_color(Palette::foreground())
                             })
-                            .child("Copy as Lua")
+                            .child(nexus_i18n::tr("Copy as Lua"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_shortcuts_as_lua(cx);
                             })),
@@ -20492,7 +20660,7 @@ impl WorkspaceView {
                     .text_size(px(scale.settings() * 0.95))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(Palette::foreground())
-                    .child(group),
+                    .child(nexus_i18n::tr(group)),
             );
             this = this.child(
                 div()
@@ -20510,7 +20678,7 @@ impl WorkspaceView {
                     .mt_4()
                     .text_size(px(scale.settings()))
                     .text_color(Palette::muted())
-                    .child("No shortcut matches this filter."),
+                    .child(nexus_i18n::tr("No shortcut matches this filter.")),
             );
         }
         this = this.when_some(self.shortcut_notice.clone(), |this, notice| {
@@ -20552,9 +20720,11 @@ impl WorkspaceView {
         let accent = custom || lua;
         let source_label = match source {
             "default" => None,
-            "settings" => Some("settings override".to_owned()),
-            "unbound" => Some("unbound".to_owned()),
-            other if other.starts_with("init.lua") => Some(format!("from {other}")),
+            "settings" => Some(nexus_i18n::tr("settings override").to_owned()),
+            "unbound" => Some(nexus_i18n::tr("unbound").to_owned()),
+            other if other.starts_with("init.lua") => {
+                Some(nexus_i18n::tr_args("from {source}", &[("source", other)]))
+            }
             other => Some(other.to_owned()),
         };
         div()
@@ -20578,7 +20748,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(scale.settings() * 1.05))
                             .text_color(Palette::foreground())
-                            .child(spec.label),
+                            .child(nexus_i18n::tr(spec.label)),
                     )
                     .when_some(source_label, |this, label| {
                         this.child(
@@ -20614,7 +20784,7 @@ impl WorkspaceView {
                                     this.bg(Palette::surface_raised())
                                         .text_color(Palette::danger())
                                 })
-                                .child("Reset")
+                                .child(nexus_i18n::tr("Reset"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.reset_shortcut(spec.id, cx);
                                 })),
@@ -20649,14 +20819,16 @@ impl WorkspaceView {
                             })
                             .hover(|this| this.border_color(Palette::accent()))
                             .child(if chord.is_empty() {
-                                "Record Shortcut".to_owned()
+                                nexus_i18n::tr("Record Shortcut").to_owned()
                             } else {
                                 chord.to_owned()
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.shortcut_recording = Some(spec.id);
-                                this.shortcut_notice =
-                                    Some(format!("Press a shortcut for {}…", spec.label));
+                                this.shortcut_notice = Some(nexus_i18n::tr_args(
+                                    "Press a shortcut for {label}…",
+                                    &[("label", nexus_i18n::tr(spec.label))],
+                                ));
                                 window.focus(&this.shortcut_capture, cx);
                                 cx.notify();
                             })),
@@ -20690,14 +20862,19 @@ impl WorkspaceView {
                         div()
                             .text_size(px(scale.settings_title() * 0.7))
                             .text_color(Palette::foreground())
-                            .child(format!("Press a shortcut for {label}")),
+                            .child(nexus_i18n::tr_args(
+                                "Press a shortcut for {label}",
+                                &[("label", nexus_i18n::tr(label))],
+                            )),
                     )
                     .child(
                         div()
                             .mt_2()
                             .text_size(px(scale.settings()))
                             .text_color(Palette::muted())
-                            .child("Esc cancels. Click outside this card to stop recording."),
+                            .child(nexus_i18n::tr(
+                                "Esc cancels. Click outside this card to stop recording.",
+                            )),
                     ),
             )
             .on_mouse_down(
@@ -20721,13 +20898,17 @@ impl WorkspaceView {
                 self.shortcut_recording = None;
                 let label = crate::actions::shortcut_spec(id).map_or(id, |spec| spec.label);
                 let suffix = if runtime.has_lua_binding(id) {
-                    " (overrides init.lua)"
+                    nexus_i18n::tr(" (overrides init.lua)")
                 } else {
                     ""
                 };
-                self.shortcut_notice = Some(format!(
-                    "{label} is now {}{suffix}.",
-                    shortcut_display(chord)
+                self.shortcut_notice = Some(nexus_i18n::tr_args(
+                    "{label} is now {binding}{suffix}.",
+                    &[
+                        ("label", nexus_i18n::tr(label)),
+                        ("binding", &shortcut_display(chord)),
+                        ("suffix", suffix),
+                    ],
                 ));
                 self.save_config_async(cx);
             }
@@ -20745,9 +20926,12 @@ impl WorkspaceView {
             let next = if runtime.has_lua_binding(id) {
                 "init.lua"
             } else {
-                "the built-in default"
+                nexus_i18n::tr("the built-in default")
             };
-            self.shortcut_notice = Some(format!("{label} is back to {next}."));
+            self.shortcut_notice = Some(nexus_i18n::tr_args(
+                "{label} is back to {target}.",
+                &[("label", nexus_i18n::tr(label)), ("target", next)],
+            ));
             self.save_config_async(cx);
         }
     }
@@ -20758,22 +20942,25 @@ impl WorkspaceView {
         }
         self.config.shortcuts.clear();
         let _ = crate::keymap::refresh(cx, &self.config.shortcuts);
-        self.shortcut_notice =
-            Some("All recorded shortcuts are back to init.lua and the defaults.".to_owned());
+        self.shortcut_notice = Some(
+            nexus_i18n::tr("All recorded shortcuts are back to init.lua and the defaults.")
+                .to_owned(),
+        );
         self.save_config_async(cx);
     }
 
     fn reload_lua_keymap(&mut self, cx: &mut Context<Self>) {
         let runtime = crate::keymap::reload(cx, &self.config.shortcuts);
         self.shortcut_notice = Some(if runtime.lua_fatal() {
-            "init.lua has errors; the previous valid bindings stay active.".to_owned()
+            nexus_i18n::tr("init.lua has errors; the previous valid bindings stay active.")
+                .to_owned()
         } else if runtime.lua_loaded() {
-            format!(
-                "Reloaded init.lua: {} key binding(s).",
-                runtime.lua_binding_count()
+            nexus_i18n::tr_args(
+                "Reloaded init.lua: {count} key binding(s).",
+                &[("count", &runtime.lua_binding_count().to_string())],
             )
         } else {
-            "No init.lua found; defaults and recorded settings apply.".to_owned()
+            nexus_i18n::tr("No init.lua found; defaults and recorded settings apply.").to_owned()
         });
         cx.notify();
     }
@@ -20792,7 +20979,8 @@ impl WorkspaceView {
             let _ = writeln!(script, "nexus.bind(\"{chord}\", \"{id}\")");
         }
         cx.write_to_clipboard(ClipboardItem::new_string(script));
-        self.shortcut_notice = Some("Recorded shortcuts copied as init.lua bindings.".to_owned());
+        self.shortcut_notice =
+            Some(nexus_i18n::tr("Recorded shortcuts copied as init.lua bindings.").to_owned());
         cx.notify();
     }
 
@@ -20808,7 +20996,7 @@ impl WorkspaceView {
                     .max_w(px(620.0))
                     .text_size(px(scale.settings()))
                     .text_color(Palette::muted())
-                    .child(nexus_i18n::tr(settings_section_description(section))),
+                    .child(settings_section_description(section)),
             );
         // Rows are appended to this card by every section below, so the existing 11 sections
         // share one Rex-style grouped surface without repeating the container in each arm.
@@ -20836,8 +21024,8 @@ impl WorkspaceView {
             SettingsSection::General => header
                 .when(cfg!(feature = "mascot"), |this| {
                     this.child(toggle_row(
-                        "Show Nexus mascot",
-                        "Display the compact assistant status projection in the title bar.",
+                        nexus_i18n::tr("Show Nexus mascot"),
+                        nexus_i18n::tr("Display the compact assistant status projection in the title bar."),
                         self.config.mascot.enabled,
                         "general-mascot-toggle",
                         cx.listener(|this, _, window, cx| {
@@ -20847,8 +21035,8 @@ impl WorkspaceView {
                         }),
                     ))
                     .child(toggle_row(
-                        "Animate mascot",
-                        "Use the bounded TOML frame sequence with a low refresh budget.",
+                        nexus_i18n::tr("Animate mascot"),
+                        nexus_i18n::tr("Use the bounded TOML frame sequence with a low refresh budget."),
                         self.config.mascot.animation,
                         "general-mascot-animation-toggle",
                         cx.listener(|this, _, window, cx| {
@@ -20859,8 +21047,8 @@ impl WorkspaceView {
                     ))
                 })
                 .child(toggle_row(
-                    "Reduced motion",
-                    "Keep status poses static and disable decorative animation.",
+                    nexus_i18n::tr("Reduced motion"),
+                    nexus_i18n::tr("Keep status poses static and disable decorative animation."),
                     self.config.appearance.reduced_motion,
                     "general-reduced-motion-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -20882,26 +21070,32 @@ impl WorkspaceView {
                     ))
                 })
                 .child(setting_value_row(
-                    "Update channel",
+                    nexus_i18n::tr("Update channel"),
                     format!(
                         "{} · {}",
                         self.config.updates.channel,
                         match self.config.updates.policy {
-                            UpdatePolicy::Manual => "manual checks",
-                            UpdatePolicy::Notify => "notify only",
+                            UpdatePolicy::Manual => nexus_i18n::tr("manual checks"),
+                            UpdatePolicy::Notify => nexus_i18n::tr("notify only"),
                         }
                     ),
                 ))
                 .child(setting_value_row(
-                    "Install mode",
+                    nexus_i18n::tr("Install mode"),
                     update_install_mode_label(self.install_mode),
                 ))
                 .child(setting_value_row(
-                    "Updater foundation",
+                    nexus_i18n::tr("Updater foundation"),
                     if self.config.updates.manifest_url.is_empty() {
-                        "No signed release endpoint configured · self-update disabled".to_owned()
+                        nexus_i18n::tr(
+                            "No signed release endpoint configured · self-update disabled",
+                        )
+                        .to_owned()
                     } else {
-                        "Release endpoint configured · apply still requires verified installer".to_owned()
+                        nexus_i18n::tr(
+                            "Release endpoint configured · apply still requires verified installer",
+                        )
+                        .to_owned()
                     },
                 ))
                 .child(running_command_layout_row(
@@ -20918,8 +21112,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Context Omnibox",
-                    "Keep Shell and Workspace Search as explicit modes with separate drafts.",
+                    nexus_i18n::tr("Context Omnibox"),
+                    nexus_i18n::tr("Keep Shell and Workspace Search as explicit modes with separate drafts."),
                     self.config.omnibox.enabled,
                     "general-omnibox-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -20928,8 +21122,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Workspace Search",
-                    "Enable bounded live project search with ripgrep and a Rust fallback.",
+                    nexus_i18n::tr("Workspace Search"),
+                    nexus_i18n::tr("Enable bounded live project search with ripgrep and a Rust fallback."),
                     self.config.workspace_search.enabled,
                     "general-workspace-search-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -20939,38 +21133,32 @@ impl WorkspaceView {
                 ))
                 .when(cfg!(feature = "skills"), |this| {
                     this.child(toggle_row(
-                        "Skills and mini-apps",
-                        "Enable trusted-local Luau packages and the /skill launcher.",
+                        nexus_i18n::tr("Skills and mini-apps"),
+                        nexus_i18n::tr("Enable trusted-local Luau packages and the /skill launcher."),
                         self.config.skills.enabled,
                         "general-skills-toggle",
                         cx.listener(|this, _, window, cx| {
                             this.config.skills.enabled = !this.config.skills.enabled;
-                            this.settings_notice = Some(
-                                "Skills setting saved; new and reopened terminal tabs use the updated runtime state."
-                                    .to_owned(),
-                            );
+                            this.settings_notice = Some(nexus_i18n::tr("Skills setting saved; new and reopened terminal tabs use the updated runtime state.").to_owned());
                             this.schedule_save_config(window, cx);
                         }),
                     ))
                     .child(toggle_row(
-                        "Mini-app completion blocks",
-                        "After /skill finishes, keep its panel and also append stdout, logs, warnings, and headings as a completed block in the active terminal timeline.",
+                        nexus_i18n::tr("Mini-app completion blocks"),
+                        nexus_i18n::tr("After /skill finishes, keep its panel and also append stdout, logs, warnings, and headings as a completed block in the active terminal timeline."),
                         self.config.skills.emit_completion_block,
                         "general-skill-result-block-toggle",
                         cx.listener(|this, _, window, cx| {
                             this.config.skills.emit_completion_block =
                                 !this.config.skills.emit_completion_block;
-                            this.settings_notice = Some(
-                                "Mini-app completion block preference saved and applied to open terminal tabs."
-                                    .to_owned(),
-                            );
+                            this.settings_notice = Some(nexus_i18n::tr("Mini-app completion block preference saved and applied to open terminal tabs.").to_owned());
                             this.schedule_save_config(window, cx);
                         }),
                     ))
                 })
                 .child(toggle_row(
-                    "Reopen closed sessions",
-                    "Keep bounded session metadata for Cmd+Shift+T; processes are always recreated.",
+                    nexus_i18n::tr("Reopen closed sessions"),
+                    nexus_i18n::tr("Keep bounded session metadata for Cmd+Shift+T; processes are always recreated."),
                     self.config.session_archive.enabled,
                     "general-session-archive-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -20979,100 +21167,93 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Read-only MCP server",
-                    "Expose only explicitly granted local context through the stdio bridge. Restart Nexus after changing this setting.",
+                    nexus_i18n::tr("Read-only MCP server"),
+                    nexus_i18n::tr("Expose only explicitly granted local context through the stdio bridge. Restart Nexus after changing this setting."),
                     self.config.mcp.server.enabled,
                     "general-mcp-server-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.enabled = !this.config.mcp.server.enabled;
-                        this.settings_notice = Some("MCP server setting saved; restart Nexus to apply it.".to_owned());
+                        this.settings_notice = Some(nexus_i18n::tr("MCP server setting saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
-                    "MCP command history",
-                    "Grant the local MCP profile read-only access to redacted user command history.",
+                    nexus_i18n::tr("MCP command history"),
+                    nexus_i18n::tr("Grant the local MCP profile read-only access to redacted user command history."),
                     self.config.mcp.server.allow_command_history,
                     "general-mcp-history-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.allow_command_history =
                             !this.config.mcp.server.allow_command_history;
-                        this.settings_notice = Some(
-                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("MCP data-class grant saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
-                    "MCP workspace search",
-                    "Grant bounded read-only search inside the active Project Workspace.",
+                    nexus_i18n::tr("MCP workspace search"),
+                    nexus_i18n::tr("Grant bounded read-only search inside the active Project Workspace."),
                     self.config.mcp.server.allow_workspace_search,
                     "general-mcp-search-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.allow_workspace_search =
                             !this.config.mcp.server.allow_workspace_search;
-                        this.settings_notice = Some(
-                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("MCP data-class grant saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
-                    "MCP failure summaries",
-                    "Grant access to the latest failed user command metadata; raw scrollback remains unavailable.",
+                    nexus_i18n::tr("MCP failure summaries"),
+                    nexus_i18n::tr("Grant access to the latest failed user command metadata; raw scrollback remains unavailable."),
                     self.config.mcp.server.allow_failure_summary,
                     "general-mcp-failure-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.allow_failure_summary =
                             !this.config.mcp.server.allow_failure_summary;
-                        this.settings_notice = Some(
-                            "MCP data-class grant saved; restart Nexus to apply it.".to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("MCP data-class grant saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
-                    "MCP absolute paths",
-                    "Expose absolute local paths instead of workspace-relative or basename-only context.",
+                    nexus_i18n::tr("MCP absolute paths"),
+                    nexus_i18n::tr("Expose absolute local paths instead of workspace-relative or basename-only context."),
                     self.config.mcp.server.disclose_absolute_paths,
                     "general-mcp-absolute-paths-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.disclose_absolute_paths =
                             !this.config.mcp.server.disclose_absolute_paths;
-                        this.settings_notice = Some(
-                            "MCP path disclosure grant saved; restart Nexus to apply it.".to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("MCP path disclosure grant saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(toggle_row(
-                    "MCP host labels",
-                    "Expose SSH host identifiers in active-context metadata. Disabled keeps host and connection identifiers redacted.",
+                    nexus_i18n::tr("MCP host labels"),
+                    nexus_i18n::tr("Expose SSH host identifiers in active-context metadata. Disabled keeps host and connection identifiers redacted."),
                     self.config.mcp.server.disclose_host_labels,
                     "general-mcp-host-labels-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.mcp.server.disclose_host_labels =
                             !this.config.mcp.server.disclose_host_labels;
-                        this.settings_notice = Some(
-                            "MCP host-label disclosure grant saved; restart Nexus to apply it."
-                                .to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("MCP host-label disclosure grant saved; restart Nexus to apply it.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 ))
                 .child(setting_value_row(
-                    "MCP protocol baseline",
-                    format!("{} · local stdio · read-only", self.config.mcp.server.protocol_baseline),
+                    nexus_i18n::tr("MCP protocol baseline"),
+                    format!(
+                        "{} · {}",
+                        self.config.mcp.server.protocol_baseline,
+                        nexus_i18n::tr("local stdio · read-only")
+                    ),
                 ))
                 .child(setting_value_row(
-                    "Mascot frame asset",
+                    nexus_i18n::tr("Mascot frame asset"),
                     "assets/mascot/nexus-mascot.toml".to_owned(),
                 )),
             SettingsSection::Terminal => header
                 .child(self.render_terminal_typography(cx))
                 .child(toggle_row(
-                    "Smooth scrolling",
-                    "Move through terminal history by pixels instead of whole lines. Off keeps Rex-style line scrolling with momentum.",
+                    nexus_i18n::tr("Smooth scrolling"),
+                    nexus_i18n::tr("Move through terminal history by pixels instead of whole lines. Off keeps Rex-style line scrolling with momentum."),
                     self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Smooth,
                     "terminal-smooth-scroll-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21088,16 +21269,13 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "libghostty-vt engine",
-                    "Use the libghostty-vt backend for new panes. This build reports whether the C library was linked; NEXUS_VT_ENGINE=alacritty is the support kill switch. Existing panes keep their engine.",
+                    nexus_i18n::tr("libghostty-vt engine"),
+                    nexus_i18n::tr("Use the libghostty-vt backend for new panes. This build reports whether the C library was linked; NEXUS_VT_ENGINE=alacritty is the support kill switch. Existing panes keep their engine."),
                     self.config.terminal.vt_engine == VtEngineKind::Ghostty,
                     "terminal-vt-engine-toggle",
                     cx.listener(|this, _, window, cx| {
                         if !cfg!(feature = "vt-ghostty") {
-                            this.settings_notice = Some(
-                                "This build did not link libghostty-vt; rebuild with the vt-ghostty feature."
-                                    .to_owned(),
-                            );
+                            this.settings_notice = Some(nexus_i18n::tr("This build did not link libghostty-vt; rebuild with the vt-ghostty feature.").to_owned());
                             cx.notify();
                             return;
                         }
@@ -21112,17 +21290,22 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_value_row(
-                    "Scrollback",
-                    format!(
-                        "{} logical lines · {} MiB estimated ceiling",
-                        self.config.terminal.scrollback_lines,
-                        self.config.terminal.scrollback_max_estimated_mib
+                    nexus_i18n::tr("Scrollback"),
+                    nexus_i18n::tr_args(
+                        "{lines} logical lines · {mib} MiB estimated ceiling",
+                        &[
+                            ("lines", &self.config.terminal.scrollback_lines.to_string()),
+                            (
+                                "mib",
+                                &self.config.terminal.scrollback_max_estimated_mib.to_string(),
+                            ),
+                        ],
                     ),
                 ))
                 .child(setting_value_row("TERM", self.config.terminal.term.clone()))
                 .child(toggle_row(
-                    "Blink cursor",
-                    "Animate the terminal cursor while the pane owns keyboard focus.",
+                    nexus_i18n::tr("Blink cursor"),
+                    nexus_i18n::tr("Animate the terminal cursor while the pane owns keyboard focus."),
                     self.config.terminal.cursor_blink,
                     "terminal-cursor-blink-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21146,8 +21329,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Block syntax selector",
-                    "Show the optional text/Bash/Python presentation selector in block headers. Disabled keeps the virtualized hot path compact.",
+                    nexus_i18n::tr("Block syntax selector"),
+                    nexus_i18n::tr("Show the optional text/Bash/Python presentation selector in block headers. Disabled keeps the virtualized hot path compact."),
                     self.config.blocks.show_syntax_selector,
                     "terminal-block-syntax-selector-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21157,17 +21340,14 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Restore SSH welcome",
-                    "Replay the captured SSH login banner as a forced welcome block on connect. Disabled keeps classic blocks without welcome restoration.",
+                    nexus_i18n::tr("Restore SSH welcome"),
+                    nexus_i18n::tr("Replay the captured SSH login banner as a forced welcome block on connect. Disabled keeps classic blocks without welcome restoration."),
                     self.config.ssh.restore_welcome_blocks,
                     "terminal-ssh-welcome-toggle",
                     cx.listener(|this, _, window, cx| {
                         this.config.ssh.restore_welcome_blocks =
                             !this.config.ssh.restore_welcome_blocks;
-                        this.settings_notice = Some(
-                            "SSH welcome setting saved; new connections use the updated behavior."
-                                .to_owned(),
-                        );
+                        this.settings_notice = Some(nexus_i18n::tr("SSH welcome setting saved; new connections use the updated behavior.").to_owned());
                         this.schedule_save_config(window, cx);
                     }),
                 )),
@@ -21175,8 +21355,8 @@ impl WorkspaceView {
                 let integration_pending = self.pending_integration_plan.is_some();
                 header
                     .child(toggle_row(
-                        "Enable semantic blocks",
-                        "Use the versioned OSC 133/7/633 integration for command boundaries and CWD.",
+                        nexus_i18n::tr("Enable semantic blocks"),
+                        nexus_i18n::tr("Use the versioned OSC 133/7/633 integration for command boundaries and CWD."),
                         self.config.shell.integration_enabled,
                         "integration-toggle",
                         cx.listener(|this, _, window, cx| {
@@ -21194,9 +21374,9 @@ impl WorkspaceView {
                             .child(settings_action_button(
                                 "install-integration",
                                 if integration_pending {
-                                    "Confirm installation"
+                                    nexus_i18n::tr("Confirm installation")
                                 } else {
-                                    "Preview installation"
+                                    nexus_i18n::tr("Preview installation")
                                 },
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -21206,7 +21386,7 @@ impl WorkspaceView {
                             .when(integration_pending, |this| {
                                 this.child(settings_action_button(
                                     "cancel-integration",
-                                    "Cancel",
+                                    nexus_i18n::tr("Cancel"),
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.cancel_shell_integration(cx);
@@ -21215,7 +21395,7 @@ impl WorkspaceView {
                             })
                             .child(settings_action_button(
                                 "uninstall-integration",
-                                "Uninstall",
+                                nexus_i18n::tr("Uninstall"),
                                 true,
                                 cx.listener(|this, _, _, cx| {
                                     this.uninstall_shell_integration(cx);
@@ -21249,7 +21429,7 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_choice_row(
-                    "Interface font",
+                    nexus_i18n::tr("Interface font"),
                     self.config.appearance.resolved_ui_font_family().to_owned(),
                     "ui-font-family-cycle",
                     cx.listener(|this, _, window, cx| {
@@ -21262,7 +21442,7 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_stepper_row(
-                    "Interface font size",
+                    nexus_i18n::tr("Interface font size"),
                     format!("{:.1} px", self.config.appearance.ui_font_size),
                     "ui-font-size-minus",
                     "ui-font-size-plus",
@@ -21280,7 +21460,7 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_stepper_row(
-                    "Window zoom",
+                    nexus_i18n::tr("Window zoom"),
                     format!("{:.0}%", self.config.appearance.zoom * 100.0),
                     "window-zoom-minus",
                     "window-zoom-plus",
@@ -21301,7 +21481,7 @@ impl WorkspaceView {
                         .border_color(Palette::border())
                         .child(settings_action_button(
                             "window-zoom-reset",
-                            "Reset zoom",
+                            nexus_i18n::tr("Reset zoom"),
                             false,
                             cx.listener(|this, _, window, cx| {
                                 this.config.appearance.zoom = 1.0;
@@ -21310,8 +21490,8 @@ impl WorkspaceView {
                         )),
                 )
                 .child(toggle_row(
-                    "Vertical tabs",
-                    "Use a resizable left tab rail. The terminal and composers shrink to make room.",
+                    nexus_i18n::tr("Vertical tabs"),
+                    nexus_i18n::tr("Use a resizable left tab rail. The terminal and composers shrink to make room."),
                     self.config.appearance.vertical_tabs,
                     "vertical-tabs-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21321,16 +21501,16 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_value_row(
-                    "Window close behavior",
-                    "Keep in Dock; reopen on Dock click".to_owned(),
+                    nexus_i18n::tr("Window close behavior"),
+                    nexus_i18n::tr("Keep in Dock; reopen on Dock click").to_owned(),
                 )),
             SettingsSection::Themes => header
                 .child(self.render_theme_rail(false, cx))
                 .child(self.render_theme_rail(true, cx)),
             SettingsSection::Ergonomics => header
                 .child(toggle_row(
-                    "Enable ergonomics layer",
-                    "Native history, completion, file picker, syntax and Git context.",
+                    nexus_i18n::tr("Enable ergonomics layer"),
+                    nexus_i18n::tr("Native history, completion, file picker, syntax and Git context."),
                     self.config.ergonomics.enabled,
                     "ergonomics-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21339,8 +21519,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Inline suggestions",
-                    "Use local history and completion results as non-executing ghost text.",
+                    nexus_i18n::tr("Inline suggestions"),
+                    nexus_i18n::tr("Use local history and completion results as non-executing ghost text."),
                     self.config.ergonomics.autosuggestions.enabled,
                     "suggestions-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21350,8 +21530,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Contextual next command",
-                    "Predict the next command locally from matching command transitions; no server AI is used.",
+                    nexus_i18n::tr("Contextual next command"),
+                    nexus_i18n::tr("Predict the next command locally from matching command transitions; no server AI is used."),
                     self.config.ergonomics.autosuggestions.contextual_next_command,
                     "contextual-next-command-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21361,8 +21541,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Git context",
-                    "Show repository branch and dirty counts above the command editor.",
+                    nexus_i18n::tr("Git context"),
+                    nexus_i18n::tr("Show repository branch and dirty counts above the command editor."),
                     self.config.ergonomics.git.enabled,
                     "git-context-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21372,8 +21552,8 @@ impl WorkspaceView {
                 )),
             SettingsSection::ReviewSearch => header
                 .child(toggle_row(
-                    "Git Diff Viewer",
-                    "Open local staged, unstaged and untracked changes from the +− chip.",
+                    nexus_i18n::tr("Git Diff Viewer"),
+                    nexus_i18n::tr("Open local staged, unstaged and untracked changes from the +− chip."),
                     self.config.git_review.enabled,
                     "git-review-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21382,8 +21562,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Word-level differences",
-                    "Highlight bounded intra-line edits in addition to line-level colors.",
+                    nexus_i18n::tr("Word-level differences"),
+                    nexus_i18n::tr("Highlight bounded intra-line edits in addition to line-level colors."),
                     self.config.git_review.word_diff,
                     "git-word-diff-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21392,8 +21572,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Search file preview",
-                    "Show the bounded file preview pane after choosing a Workspace Search result.",
+                    nexus_i18n::tr("Search file preview"),
+                    nexus_i18n::tr("Show the bounded file preview pane after choosing a Workspace Search result."),
                     self.config.workspace_search.show_preview,
                     "workspace-search-preview-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21404,8 +21584,8 @@ impl WorkspaceView {
                 )),
             SettingsSection::Ai => header
                 .child(toggle_row(
-                    "AI assistance",
-                    "Enable the native Ask/Analyze panel. Provider requests are still explicit.",
+                    nexus_i18n::tr("AI assistance"),
+                    nexus_i18n::tr("Enable the native Ask/Analyze panel. Provider requests are still explicit."),
                     self.config.ai.enabled,
                     "ai-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21414,8 +21594,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Cactus command tips",
-                    "Use the bundled local Cactus/Needle pipeline for non-executing command recommendations.",
+                    nexus_i18n::tr("Cactus command tips"),
+                    nexus_i18n::tr("Use the bundled local Cactus/Needle pipeline for non-executing command recommendations."),
                     self.config.ergonomics.autosuggestions.intent_tip.enabled,
                     "cactus-tips-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21425,8 +21605,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Show Ctrl+Y Cactus hint",
-                    "Show the explicit Cactus shortcut in the command editor footer.",
+                    nexus_i18n::tr("Show Ctrl+Y Cactus hint"),
+                    nexus_i18n::tr("Show the explicit Cactus shortcut in the command editor footer."),
                     self.config.ergonomics.autosuggestions.intent_tip.show_shortcut_hint,
                     "cactus-shortcut-hint-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21436,8 +21616,8 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(toggle_row(
-                    "Cactus online fallback",
-                    "Only an explicit Ctrl+Y request may use the selected LLM when the local pipeline has no confident command. Automatic tips remain local-only.",
+                    nexus_i18n::tr("Cactus online fallback"),
+                    nexus_i18n::tr("Only an explicit Ctrl+Y request may use the selected LLM when the local pipeline has no confident command. Automatic tips remain local-only."),
                     self.config.ergonomics.autosuggestions.intent_tip.online_fallback_enabled,
                     "cactus-online-fallback-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21466,14 +21646,14 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(Palette::foreground())
-                                        .child("LLM providers"),
+                                        .child(nexus_i18n::tr("LLM providers")),
                                 )
                                 .child(settings_action_button(
                                     "settings-add-ai-provider",
                                     if self.ai_provider_form_open {
-                                        "Cancel"
+                                        nexus_i18n::tr("Cancel")
                                     } else {
-                                        "Add provider"
+                                        nexus_i18n::tr("Add provider")
                                     },
                                     false,
                                     cx.listener(|this, _, window, cx| {
@@ -21490,7 +21670,7 @@ impl WorkspaceView {
                                     .py_2()
                                     .text_size(px(9.5))
                                     .text_color(Palette::muted())
-                                    .child("No providers added. Main chat and online Cactus fallback can remain unselected."),
+                                    .child(nexus_i18n::tr("No providers added. Main chat and online Cactus fallback can remain unselected.")),
                             )
                         })
                         .children(ai_profiles.into_iter().enumerate().map(|(index, profile)| {
@@ -21542,7 +21722,7 @@ impl WorkspaceView {
                                         .gap_1()
                                         .child(settings_action_button(
                                             ("assign-chat-provider", index),
-                                            if used_for_chat { "Main ✓" } else { "Use for Main" },
+                                            if used_for_chat { nexus_i18n::tr("Main ✓") } else { nexus_i18n::tr("Use for Main") },
                                             false,
                                             cx.listener(move |this, _, window, cx| {
                                                 this.set_chat_provider(
@@ -21555,9 +21735,9 @@ impl WorkspaceView {
                                         .child(settings_action_button(
                                             ("assign-cactus-provider", index),
                                             if used_for_cactus {
-                                                "Cactus ✓"
+                                                nexus_i18n::tr("Cactus ✓")
                                             } else {
-                                                "Use for Cactus"
+                                                nexus_i18n::tr("Use for Cactus")
                                             },
                                             false,
                                             cx.listener(move |this, _, window, cx| {
@@ -21570,7 +21750,7 @@ impl WorkspaceView {
                                         ))
                                         .child(settings_action_button(
                                             ("remove-ai-provider", index),
-                                            "Remove",
+                                            nexus_i18n::tr("Remove"),
                                             false,
                                             cx.listener(move |this, _, window, cx| {
                                                 this.remove_ai_provider(
@@ -21603,7 +21783,7 @@ impl WorkspaceView {
                                                 div()
                                                     .text_size(px(10.5))
                                                     .text_color(Palette::foreground())
-                                                    .child("New provider"),
+                                                    .child(nexus_i18n::tr("New provider")),
                                             )
                                             .child(settings_action_button(
                                                 "settings-cycle-ai-provider-kind",
@@ -21614,27 +21794,27 @@ impl WorkspaceView {
                                                 }),
                                             )),
                                     )
-                                    .child(form_input("Name", &self.ai_provider_name))
-                                    .child(form_input("Model ID", &self.ai_model))
+                                    .child(form_input(nexus_i18n::tr("Name"), &self.ai_provider_name))
+                                    .child(form_input(nexus_i18n::tr("Model ID"), &self.ai_model))
                                     .when(
                                         self.ai_provider_kind
                                             == AiProviderProfileKind::OpenAiCompatible,
                                         |this| {
                                             this.child(form_input(
-                                                "Base endpoint",
+                                                nexus_i18n::tr("Base endpoint"),
                                                 &self.ai_endpoint,
                                             ))
                                         },
                                     )
                                     .child(form_input(
-                                        "API key · encrypted local store",
+                                        nexus_i18n::tr("API key · encrypted local store"),
                                         &self.ai_api_key,
                                     ))
                                     .child(
                                         div()
                                             .text_size(px(8.5))
                                             .text_color(Palette::muted())
-                                            .child("Stored outside config with app-local encryption and private file permissions; no macOS Keychain prompt."),
+                                            .child(nexus_i18n::tr("Stored outside config with app-local encryption and private file permissions; no macOS Keychain prompt.")),
                                     )
                                     .child(
                                         div()
@@ -21642,7 +21822,7 @@ impl WorkspaceView {
                                             .justify_end()
                                             .child(settings_action_button(
                                                 "settings-save-ai-provider",
-                                                "Save provider",
+                                                nexus_i18n::tr("Save provider"),
                                                 false,
                                                 cx.listener(|this, _, window, cx| {
                                                     this.save_ai_provider(window, cx);
@@ -21666,13 +21846,17 @@ impl WorkspaceView {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .child("Provider routing")
+                                        .child(nexus_i18n::tr("Provider routing"))
                                         .child(
                                             div()
                                                 .text_size(px(8.5))
                                                 .text_color(Palette::muted())
-                                                .child(format!(
-                                                    "Main: {chat_provider_label} · Cactus: {cactus_provider_label}"
+                                                .child(nexus_i18n::tr_args(
+                                                    "Main: {main} · Cactus: {cactus}",
+                                                    &[
+                                                        ("main", &chat_provider_label),
+                                                        ("cactus", &cactus_provider_label),
+                                                    ],
                                                 )),
                                         ),
                                 )
@@ -21684,7 +21868,7 @@ impl WorkspaceView {
                                         .when(self.config.ai.chat_provider_id.is_some(), |this| {
                                             this.child(settings_action_button(
                                                 "clear-chat-provider",
-                                                "Clear Main",
+                                                nexus_i18n::tr("Clear Main"),
                                                 false,
                                                 cx.listener(|this, _, window, cx| {
                                                     this.set_chat_provider(None, window, cx);
@@ -21696,7 +21880,7 @@ impl WorkspaceView {
                                             |this| {
                                                 this.child(settings_action_button(
                                                     "clear-cactus-provider",
-                                                    "Clear Cactus",
+                                                    nexus_i18n::tr("Clear Cactus"),
                                                     false,
                                                     cx.listener(|this, _, window, cx| {
                                                         this.set_cactus_provider(None, window, cx);
@@ -21707,7 +21891,7 @@ impl WorkspaceView {
                                 ),
                         )
                         .child(form_textarea(
-                            "System prompt · main assistant only",
+                            nexus_i18n::tr("System prompt · main assistant only"),
                             &self.ai_system_prompt,
                         ))
                         .child(
@@ -21716,7 +21900,7 @@ impl WorkspaceView {
                                 .justify_end()
                                 .child(settings_action_button(
                                     "settings-save-ai-system-prompt",
-                                    "Save system prompt",
+                                    nexus_i18n::tr("Save system prompt"),
                                     false,
                                     cx.listener(|this, _, window, cx| {
                                         this.save_ai_system_prompt(window, cx);
@@ -21726,8 +21910,8 @@ impl WorkspaceView {
                 ),
             SettingsSection::HistoryPrivacy => header
                 .child(toggle_row(
-                    "Local command history",
-                    "Persist command metadata locally for history search and suggestions.",
+                    nexus_i18n::tr("Local command history"),
+                    nexus_i18n::tr("Persist command metadata locally for history search and suggestions."),
                     self.config.ergonomics.history.enabled,
                     "history-toggle",
                     cx.listener(|this, _, window, cx| {
@@ -21741,11 +21925,11 @@ impl WorkspaceView {
                     }),
                 ))
                 .child(setting_value_row(
-                    "History database cap",
+                    nexus_i18n::tr("History database cap"),
                     format!("{} MiB", self.config.ergonomics.history.max_database_mib),
                 ))
                 .child(setting_value_row(
-                    "History status",
+                    nexus_i18n::tr("History status"),
                     format!("{:?}", self.services.history.status()),
                 ))
                 .child(
@@ -21757,7 +21941,7 @@ impl WorkspaceView {
                         .mt_4()
                         .child(settings_action_button(
                             "clear-cwd-history",
-                            "Clear current directory",
+                            nexus_i18n::tr("Clear current directory"),
                             false,
                             cx.listener(|this, _, _, cx| {
                                 this.clear_history_current_directory(cx);
@@ -21765,7 +21949,7 @@ impl WorkspaceView {
                         ))
                         .child(settings_action_button(
                             "clear-repo-history",
-                            "Clear current repository",
+                            nexus_i18n::tr("Clear current repository"),
                             false,
                             cx.listener(|this, _, _, cx| {
                                 this.clear_history_repository(cx);
@@ -21774,9 +21958,9 @@ impl WorkspaceView {
                         .child(settings_action_button(
                             "clear-all-history",
                             if self.history_clear_pending {
-                                "Confirm clear Nexus history"
+                                nexus_i18n::tr("Confirm clear Nexus history")
                             } else {
-                                "Clear Nexus history only"
+                                nexus_i18n::tr("Clear Nexus history only")
                             },
                             true,
                             cx.listener(|this, _, _, cx| {
@@ -21801,13 +21985,13 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
-                                .child("Diagnostics snapshot"),
+                                .child(nexus_i18n::tr("Diagnostics snapshot")),
                         )
                         .child(
                             div()
                                 .text_size(px(8.5))
                                 .text_color(Palette::muted())
-                                .child("Writes a JSON snapshot of the running application: every tab's session phase, interaction mode, bounded pipeline queue depths, timeline cache occupancy, block counts and process memory. Take it while the problem is happening — restarting the application is what destroys this evidence. The file path is shown below after saving."),
+                                .child(nexus_i18n::tr("Writes a JSON snapshot of the running application: every tab's session phase, interaction mode, bounded pipeline queue depths, timeline cache occupancy, block counts and process memory. Take it while the problem is happening — restarting the application is what destroys this evidence. The file path is shown below after saving.")),
                         )
                         .child(
                             div()
@@ -21817,9 +22001,9 @@ impl WorkspaceView {
                                 .child(settings_action_button(
                                     "debug-write-diagnostics-snapshot",
                                     if self.diagnostics_running {
-                                        "Writing snapshot…"
+                                        nexus_i18n::tr("Writing snapshot…")
                                     } else {
-                                        "Save diagnostics snapshot"
+                                        nexus_i18n::tr("Save diagnostics snapshot")
                                     },
                                     false,
                                     cx.listener(|this, _, _, cx| {
@@ -21845,13 +22029,13 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
-                                .child("History integrity repair"),
+                                .child(nexus_i18n::tr("History integrity repair")),
                         )
                         .child(
                             div()
                                 .text_size(px(8.5))
                                 .text_color(Palette::muted())
-                                .child("Scans the full Nexus SQLite history and local bash/zsh history files. Only high-confidence no-space concatenations are removed; ambiguous commands are retained. Shell files are never followed through symlinks and are rewritten only if unchanged during the scan."),
+                                .child(nexus_i18n::tr("Scans the full Nexus SQLite history and local bash/zsh history files. Only high-confidence no-space concatenations are removed; ambiguous commands are retained. Shell files are never followed through symlinks and are rewritten only if unchanged during the scan.")),
                         )
                         .child(
                             div()
@@ -21861,9 +22045,9 @@ impl WorkspaceView {
                                 .child(settings_action_button(
                                     "debug-clear-nexus-history",
                                     if self.history_clear_pending {
-                                        "Confirm clear Nexus history"
+                                        nexus_i18n::tr("Confirm clear Nexus history")
                                     } else {
-                                        "Clear Nexus history only"
+                                        nexus_i18n::tr("Clear Nexus history only")
                                     },
                                     true,
                                     cx.listener(|this, _, _, cx| {
@@ -21873,11 +22057,11 @@ impl WorkspaceView {
                                 .child(settings_action_button(
                                     "repair-glued-history",
                                     if self.history_repair_running {
-                                        "Repairing history…"
+                                        nexus_i18n::tr("Repairing history…")
                                     } else if self.history_repair_pending {
-                                        "Confirm repair glued history"
+                                        nexus_i18n::tr("Confirm repair glued history")
                                     } else {
-                                        "Repair glued history"
+                                        nexus_i18n::tr("Repair glued history")
                                     },
                                     false,
                                     cx.listener(|this, _, window, cx| {
@@ -21891,32 +22075,38 @@ impl WorkspaceView {
             SettingsSection::About => {
                 let build = crate::build_info::build_info();
                 header
-                    .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
-                    .child(setting_value_row("Version", build.version.to_owned()))
                     .child(setting_value_row(
-                        "Build",
+                        nexus_i18n::tr("Application"),
+                        nexus_i18n::tr("Nexus Terminal").to_owned(),
+                    ))
+                    .child(setting_value_row(nexus_i18n::tr("Version"), build.version.to_owned()))
+                    .child(setting_value_row(
+                        nexus_i18n::tr("Build"),
                         crate::build_info::commit_label(build),
                     ))
-                    .child(setting_value_row("Built", build.built_at.to_owned()))
+                    .child(setting_value_row(nexus_i18n::tr("Built"), build.built_at.to_owned()))
                     .child(setting_value_row(
-                        "Profile",
+                        nexus_i18n::tr("Profile"),
                         crate::build_info::profile_label(build),
                     ))
                     .child(setting_value_row(
-                        "Modules",
+                        nexus_i18n::tr("Modules"),
                         crate::build_info::modules_label(build),
                     ))
-                    .child(setting_value_row("Package", build.form.clone()))
-                    .child(setting_value_row("UI runtime", "Rust + GPUI".to_owned()))
+                    .child(setting_value_row(nexus_i18n::tr("Package"), build.form.clone()))
                     .child(setting_value_row(
-                        "VT engine",
+                        nexus_i18n::tr("UI runtime"),
+                        nexus_i18n::tr("Rust + GPUI").to_owned(),
+                    ))
+                    .child(setting_value_row(
+                        nexus_i18n::tr("VT engine"),
                         format!(
                             "{} · libghostty-vt {}",
                             self.config.terminal.vt_engine.label(),
                             if cfg!(feature = "vt-ghostty") {
-                                "linked"
+                                nexus_i18n::tr("linked")
                             } else {
-                                "not in this build"
+                                nexus_i18n::tr("not in this build")
                             }
                         ),
                     ))
@@ -21930,9 +22120,9 @@ impl WorkspaceView {
                             .p_4()
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
-                            .child(
+                            .child(nexus_i18n::tr(
                                 "Local-first terminal UI. Git Review stays useful when AI is disabled.",
-                            ),
+                            )),
                     )
             }
         };
@@ -21990,7 +22180,8 @@ impl WorkspaceView {
                 .trim()
                 .to_owned();
             if name.is_empty() {
-                self.project_workspace_notice = Some("Workspace name is required.".to_owned());
+                self.project_workspace_notice =
+                    Some(nexus_i18n::tr("Workspace name is required.").to_owned());
                 cx.notify();
                 return;
             }
@@ -21998,7 +22189,8 @@ impl WorkspaceView {
                 return;
             }
             self.project_workspace_loading = true;
-            self.project_workspace_notice = Some("Saving workspace definition…".to_owned());
+            self.project_workspace_notice =
+                Some(nexus_i18n::tr("Saving workspace definition…").to_owned());
             let service = self.services.project_workspaces.clone();
             let (sender, receiver) = flume::bounded(1);
             let spawn = std::thread::Builder::new()
@@ -22034,8 +22226,10 @@ impl WorkspaceView {
                         }
                         Ok(Err(error)) => this.project_workspace_notice = Some(error),
                         Err(_) => {
-                            this.project_workspace_notice =
-                                Some("Workspace update worker stopped unexpectedly.".to_owned());
+                            this.project_workspace_notice = Some(
+                                nexus_i18n::tr("Workspace update worker stopped unexpectedly.")
+                                    .to_owned(),
+                            );
                         }
                     }
                     cx.notify();
@@ -22093,7 +22287,8 @@ impl WorkspaceView {
         }
         self.project_workspace_delete_pending = None;
         self.project_workspace_loading = true;
-        self.project_workspace_notice = Some("Deleting workspace definition…".to_owned());
+        self.project_workspace_notice =
+            Some(nexus_i18n::tr("Deleting workspace definition…").to_owned());
         let service = self.services.project_workspaces.clone();
         let (sender, receiver) = flume::bounded(1);
         let spawn = std::thread::Builder::new()
@@ -22128,13 +22323,16 @@ impl WorkspaceView {
                         this.refresh_project_workspaces(window, cx);
                     }
                     Ok(Ok(false)) => {
-                        this.project_workspace_notice =
-                            Some("Workspace definition was already absent.".to_owned());
+                        this.project_workspace_notice = Some(
+                            nexus_i18n::tr("Workspace definition was already absent.").to_owned(),
+                        );
                     }
                     Ok(Err(error)) => this.project_workspace_notice = Some(error),
                     Err(_) => {
-                        this.project_workspace_notice =
-                            Some("Workspace deletion worker stopped unexpectedly.".to_owned());
+                        this.project_workspace_notice = Some(
+                            nexus_i18n::tr("Workspace deletion worker stopped unexpectedly.")
+                                .to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -22223,9 +22421,9 @@ impl WorkspaceView {
                                 .text_size(px(10.5))
                                 .text_color(Palette::foreground())
                                 .child(if editing_workspace_id.is_some() {
-                                    "Edit project workspace"
+                                    nexus_i18n::tr("Edit project workspace")
                                 } else {
-                                    "Add project workspace"
+                                    nexus_i18n::tr("Add project workspace")
                                 }),
                         )
                         .child(
@@ -22269,7 +22467,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "toggle-project-workspace-search",
                                     "⌕",
-                                    "Search",
+                                    nexus_i18n::tr("Search"),
                                     self.project_workspace_search_open,
                                     cx.listener(|this, _, window, cx| {
                                         this.project_workspace_search_open =
@@ -22292,7 +22490,7 @@ impl WorkspaceView {
                                 .child(side_panel_icon_button(
                                     "refresh-project-workspaces",
                                     "↻",
-                                    "Refresh",
+                                    nexus_i18n::tr("Refresh"),
                                     loading,
                                     cx.listener(|this, _, window, cx| {
                                         this.refresh_project_workspaces(window, cx);
@@ -22316,7 +22514,7 @@ impl WorkspaceView {
                         .gap_2()
                         .when(editing_workspace_id.is_none(), |this| {
                             this.child(form_input(
-                                "Project folder",
+                                nexus_i18n::tr("Project folder"),
                                 &self.project_workspace_path,
                             ))
                         })
@@ -22330,7 +22528,7 @@ impl WorkspaceView {
                                         div()
                                             .text_size(px(8.5))
                                             .text_color(Palette::muted())
-                                            .child("Project folder"),
+                                            .child(nexus_i18n::tr("Project folder")),
                                     )
                                     .child(
                                         div()
@@ -22348,9 +22546,9 @@ impl WorkspaceView {
                         })
                         .child(form_input(
                             if editing_workspace_id.is_some() {
-                                "Display name"
+                                nexus_i18n::tr("Display name")
                             } else {
-                                "Display name (optional)"
+                                nexus_i18n::tr("Display name (optional)")
                             },
                             &self.project_workspace_name,
                         ))
@@ -22359,9 +22557,13 @@ impl WorkspaceView {
                                 .text_size(px(8.8))
                                 .text_color(Palette::faint())
                                 .child(if editing_workspace_id.is_some() {
-                                    "The project root is fixed. Changes are written atomically to .nexus/workspace.toml."
+                                    nexus_i18n::tr(
+                                        "The project root is fixed. Changes are written atomically to .nexus/workspace.toml.",
+                                    )
                                 } else {
-                                    "Existing config is opened; otherwise a minimal .nexus/workspace.toml is created."
+                                    nexus_i18n::tr(
+                                        "Existing config is opened; otherwise a minimal .nexus/workspace.toml is created.",
+                                    )
                                 }),
                         )
                         .when_some(edit_config_path, |this, config_path| {
@@ -22386,7 +22588,7 @@ impl WorkspaceView {
                                         this.bg(Palette::surface_raised())
                                             .text_color(Palette::foreground())
                                     })
-                                    .child("Open configuration file")
+                                    .child(nexus_i18n::tr("Open configuration file"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_project_workspace_config(
                                             config_path.clone(),
@@ -22424,9 +22626,9 @@ impl WorkspaceView {
                                         Palette::danger()
                                     })
                                     .child(if confirming {
-                                        "Confirm delete workspace"
+                                        nexus_i18n::tr("Confirm delete workspace")
                                     } else {
-                                        "Delete workspace"
+                                        nexus_i18n::tr("Delete workspace")
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_project_workspace_definition(
@@ -22477,9 +22679,9 @@ impl WorkspaceView {
                                     .text_size(px(9.5))
                                     .text_color(Palette::muted())
                                     .child(if query.is_empty() {
-                                        "No project workspaces yet."
+                                        nexus_i18n::tr("No project workspaces yet.")
                                     } else {
-                                        "No workspace matches this search."
+                                        nexus_i18n::tr("No workspace matches this search.")
                                     }),
                             )
                         },
@@ -22568,11 +22770,11 @@ impl WorkspaceView {
                                                                 Palette::muted()
                                                             })
                                                             .child(if invalid {
-                                                                "invalid"
+                                                                nexus_i18n::tr("invalid")
                                                             } else if open {
-                                                                "open"
+                                                                nexus_i18n::tr("open")
                                                             } else {
-                                                                "ready"
+                                                                nexus_i18n::tr("ready")
                                                             }),
                                                     )
                                                     .child(
@@ -22627,7 +22829,7 @@ impl WorkspaceView {
                         .text_size(px(10.0))
                         .text_color(Palette::accent())
                         .hover(|this| this.bg(Palette::surface_raised()))
-                        .child("+ Workspace")
+                        .child(nexus_i18n::tr("+ Workspace"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let active_cwd = this.tabs.get(this.active_tab).and_then(|tab| {
                                 let pane = tab.active_pane().read(cx);
@@ -22689,7 +22891,10 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(16.0))
                                 .text_color(Palette::foreground())
-                                .child(format!("Trust project workspace ‘{}’?", definition.name)),
+                                .child(nexus_i18n::tr_args(
+                                    "Trust project workspace ‘{name}’?",
+                                    &[("name", &definition.name)],
+                                )),
                         )
                         .child(
                             div()
@@ -22703,9 +22908,16 @@ impl WorkspaceView {
                                 .mt_3()
                                 .text_size(px(11.0))
                                 .text_color(Palette::foreground())
-                                .child(format!(
-                                    "Executable configuration: {environment_count} environment variables, {} startup steps, {session_count} session templates.",
-                                    definition.startup.steps.len()
+                                .child(nexus_i18n::tr_args(
+                                    "Executable configuration: {env_count} environment variables, {step_count} startup steps, {session_count} session templates.",
+                                    &[
+                                        ("env_count", &environment_count.to_string()),
+                                        (
+                                            "step_count",
+                                            &definition.startup.steps.len().to_string(),
+                                        ),
+                                        ("session_count", &session_count.to_string()),
+                                    ],
                                 )),
                         )
                         .when(!startup.is_empty(), |this| {
@@ -22731,7 +22943,7 @@ impl WorkspaceView {
                                 .mt_3()
                                 .text_size(px(10.0))
                                 .text_color(Palette::muted())
-                                .child("Restricted mode opens a plain shell in the project root without workspace environment, secrets, startup commands, tasks, or SSH auto-connect."),
+                                .child(nexus_i18n::tr("Restricted mode opens a plain shell in the project root without workspace environment, secrets, startup commands, tasks, or SSH auto-connect.")),
                         )
                         .child(
                             div()
@@ -22741,7 +22953,7 @@ impl WorkspaceView {
                                 .mt_5()
                                 .child(dialog_button(
                                     "cancel-workspace-review",
-                                    "Cancel",
+                                    nexus_i18n::tr("Cancel"),
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         this.pending_project_workspace = None;
@@ -22751,7 +22963,7 @@ impl WorkspaceView {
                                 ))
                                 .child(dialog_button(
                                     "open-workspace-restricted",
-                                    "Open restricted",
+                                    nexus_i18n::tr("Open restricted"),
                                     false,
                                     cx.listener(|this, _, window, cx| {
                                         this.resolve_pending_project_workspace(false, window, cx);
@@ -22759,7 +22971,7 @@ impl WorkspaceView {
                                 ))
                                 .child(dialog_button(
                                     "trust-open-workspace",
-                                    if loading { "Opening…" } else { "Trust and open" },
+                                    if loading { nexus_i18n::tr("Opening…") } else { nexus_i18n::tr("Trust and open") },
                                     true,
                                     cx.listener(|this, _, window, cx| {
                                         this.resolve_pending_project_workspace(true, window, cx);
@@ -22854,14 +23066,14 @@ impl WorkspaceView {
                         div()
                             .text_size(px(15.0))
                             .text_color(Palette::foreground())
-                            .child("Close tab with a running foreground job?"),
+                            .child(nexus_i18n::tr("Close tab with a running foreground job?")),
                     )
                     .child(
                         div()
                             .mt_2()
                             .text_size(px(11.0))
                             .text_color(Palette::muted())
-                            .child("The PTY and its process group will be terminated. This cannot be restored."),
+                            .child(nexus_i18n::tr("The PTY and its process group will be terminated. This cannot be restored.")),
                     )
                     .when(!affected.is_empty(), |this| {
                         this.child(
@@ -22869,7 +23081,10 @@ impl WorkspaceView {
                                 .mt_2()
                                 .text_size(px(10.5))
                                 .text_color(Palette::accent())
-                                .child(format!("Affected: {affected}")),
+                                .child(nexus_i18n::tr_args(
+                                    "Affected: {affected}",
+                                    &[("affected", &affected)],
+                                )),
                         )
                     })
                     .child(
@@ -22880,7 +23095,7 @@ impl WorkspaceView {
                             .mt_5()
                             .child(dialog_button(
                                 "cancel-close",
-                                "Cancel",
+                                nexus_i18n::tr("Cancel"),
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.cancel_close_confirmation(cx);
@@ -22888,7 +23103,7 @@ impl WorkspaceView {
                             ))
                             .child(dialog_button(
                                 "confirm-close",
-                                "Terminate and close",
+                                nexus_i18n::tr("Terminate and close"),
                                 true,
                                 cx.listener(|this, _, window, cx| {
                                     this.confirm_close_confirmation(window, cx);
@@ -23161,9 +23376,17 @@ fn is_activation_key(event: &KeyDownEvent) -> bool {
 
 fn persisted_pane_kind_label(kind: &PersistedPaneKind) -> String {
     match kind {
-        PersistedPaneKind::Local { cwd } => format!("local shell at {}", cwd.display()),
-        PersistedPaneKind::Project { root } => format!("project workspace at {}", root.display()),
-        PersistedPaneKind::Ssh { host_id } => format!("SSH host {host_id}"),
+        PersistedPaneKind::Local { cwd } => nexus_i18n::tr_args(
+            "local shell at {path}",
+            &[("path", &cwd.display().to_string())],
+        ),
+        PersistedPaneKind::Project { root } => nexus_i18n::tr_args(
+            "project workspace at {path}",
+            &[("path", &root.display().to_string())],
+        ),
+        PersistedPaneKind::Ssh { host_id } => {
+            nexus_i18n::tr_args("SSH host {host_id}", &[("host_id", host_id)])
+        }
     }
 }
 
@@ -24113,14 +24336,14 @@ fn tab_tooltip_content(cwd: String, command: Option<String>, remote: bool) -> An
         .max_w(px(560.0))
         .child(labelled(
             if remote {
-                "Remote directory"
+                nexus_i18n::tr("Remote directory")
             } else {
-                "Working directory"
+                nexus_i18n::tr("Working directory")
             },
             cwd,
         ));
     if let Some(command) = command {
-        column = column.child(labelled("Running command", command));
+        column = column.child(labelled(nexus_i18n::tr("Running command"), command));
     }
     column.into_any_element()
 }
@@ -24523,42 +24746,49 @@ fn brief_ssh_detail(detail: &str) -> String {
 fn ai_provider_selection_label(current: Option<&str>, providers: &[AiProviderProfile]) -> String {
     current
         .and_then(|id| providers.iter().find(|profile| profile.id == id))
-        .map_or_else(|| "None".to_owned(), |profile| profile.name.clone())
+        .map_or_else(
+            || nexus_i18n::tr("None").to_owned(),
+            |profile| profile.name.clone(),
+        )
 }
 
 fn settings_section_description(section: SettingsSection) -> &'static str {
     match section {
-        SettingsSection::General => {
-            "Core application controls that take effect immediately and persist locally."
+        SettingsSection::General => nexus_i18n::tr(
+            "Core application controls that take effect immediately and persist locally.",
+        ),
+        SettingsSection::Terminal => nexus_i18n::tr(
+            "Terminal rendering and scrollback values used by current and future panes.",
+        ),
+        SettingsSection::ShellIntegration => nexus_i18n::tr(
+            "Manage the explicit shell integration used for semantic blocks and CWD metadata.",
+        ),
+        SettingsSection::Appearance => {
+            nexus_i18n::tr("Appearance mode, typography, zoom and window composition.")
         }
-        SettingsSection::Terminal => {
-            "Terminal rendering and scrollback values used by current and future panes."
-        }
-        SettingsSection::ShellIntegration => {
-            "Manage the explicit shell integration used for semantic blocks and CWD metadata."
-        }
-        SettingsSection::Appearance => "Appearance mode, typography, zoom and window composition.",
-        SettingsSection::Themes => {
-            "Dark and light terminal themes with live previews. The Merino pair is the default."
-        }
-        SettingsSection::Ergonomics => {
-            "Native history, completion, suggestions, path highlighting and Git context."
-        }
-        SettingsSection::ReviewSearch => {
-            "Read-only Git review and the presentation of bounded Workspace Search file previews."
-        }
-        SettingsSection::Ai => {
-            "Explicit AI assistance, local Cactus tips, optional online fallback and named provider profiles."
-        }
+        SettingsSection::Themes => nexus_i18n::tr(
+            "Dark and light terminal themes with live previews. The Merino pair is the default.",
+        ),
+        SettingsSection::Ergonomics => nexus_i18n::tr(
+            "Native history, completion, suggestions, path highlighting and Git context.",
+        ),
+        SettingsSection::ReviewSearch => nexus_i18n::tr(
+            "Read-only Git review and the presentation of bounded Workspace Search file previews.",
+        ),
+        SettingsSection::Ai => nexus_i18n::tr(
+            "Explicit AI assistance, local Cactus tips, optional online fallback and named provider profiles.",
+        ),
         SettingsSection::HistoryPrivacy => {
-            "Local history retention, status and destructive cleanup controls."
+            nexus_i18n::tr("Local history retention, status and destructive cleanup controls.")
         }
-        SettingsSection::Debug => {
-            "Persisted logging, diagnostics snapshots and conservative repair tools for terminal/history state."
+        SettingsSection::Debug => nexus_i18n::tr(
+            "Persisted logging, diagnostics snapshots and conservative repair tools for terminal/history state.",
+        ),
+        SettingsSection::KeyboardShortcuts => {
+            nexus_i18n::tr("Primary navigation and command-editor shortcuts.")
         }
-        SettingsSection::KeyboardShortcuts => "Primary navigation and command-editor shortcuts.",
         SettingsSection::About => {
-            "Build identity and architecture summary for this Nexus installation."
+            nexus_i18n::tr("Build identity and architecture summary for this Nexus installation.")
         }
     }
 }
@@ -24568,7 +24798,7 @@ fn settings_section_matches(section: SettingsSection, label: &str, search: &str)
         || nexus_i18n::tr(section.title())
             .to_lowercase()
             .contains(search)
-        || nexus_i18n::tr(settings_section_description(section))
+        || settings_section_description(section)
             .to_lowercase()
             .contains(search)
         || SETTINGS_SEARCH_ENTRIES
@@ -24580,7 +24810,14 @@ fn settings_section_matches(section: SettingsSection, label: &str, search: &str)
 fn settings_entry_matches(entry: SettingsSearchEntry, search: &str) -> bool {
     entry.title.to_lowercase().contains(search)
         || entry.keywords.to_lowercase().contains(search)
+        || nexus_i18n::tr(entry.title).to_lowercase().contains(search)
+        || nexus_i18n::tr(entry.keywords)
+            .to_lowercase()
+            .contains(search)
         || entry.section.title().to_lowercase().contains(search)
+        || nexus_i18n::tr(entry.section.title())
+            .to_lowercase()
+            .contains(search)
 }
 
 /// Split a `nexus-completion:<session>:<pane>` tag into its two stable ids.
@@ -24832,7 +25069,7 @@ fn appearance_mode_row(
                     div()
                         .text_size(px(11.5))
                         .text_color(Palette::foreground())
-                        .child("Appearance"),
+                        .child(nexus_i18n::tr("Appearance")),
                 )
                 .child(
                     div()
@@ -24850,21 +25087,21 @@ fn appearance_mode_row(
                 .gap_3()
                 .child(appearance_mode_card(
                     "appearance-mode-system",
-                    "System",
+                    nexus_i18n::tr("System"),
                     AppearanceMode::System,
                     selected == AppearanceMode::System,
                     system,
                 ))
                 .child(appearance_mode_card(
                     "appearance-mode-light",
-                    "Light",
+                    nexus_i18n::tr("Light"),
                     AppearanceMode::Light,
                     selected == AppearanceMode::Light,
                     light,
                 ))
                 .child(appearance_mode_card(
                     "appearance-mode-dark",
-                    "Dark",
+                    nexus_i18n::tr("Dark"),
                     AppearanceMode::Dark,
                     selected == AppearanceMode::Dark,
                     dark,
@@ -25053,7 +25290,9 @@ fn language_row(
                         .max_w(px(500.0))
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
-                        .child("Interface language. Missing translations fall back to English."),
+                        .child(nexus_i18n::tr(
+                            "Interface language. Missing translations fall back to English.",
+                        )),
                 ),
         )
         .child(
@@ -25067,13 +25306,13 @@ fn language_row(
                 .p_1()
                 .child(running_command_layout_option(
                     "settings-language-en",
-                    "English",
+                    nexus_i18n::tr("English"),
                     selected == nexus_i18n::Language::En,
                     english_listener,
                 ))
                 .child(running_command_layout_option(
                     "settings-language-ru",
-                    "Русский",
+                    nexus_i18n::tr("Русский"),
                     selected == nexus_i18n::Language::Ru,
                     russian_listener,
                 )),
@@ -25104,14 +25343,14 @@ fn running_command_layout_row(
                     div()
                         .text_size(px(11.5))
                         .text_color(Palette::foreground())
-                        .child("Running command layout"),
+                        .child(nexus_i18n::tr("Running command layout")),
                 )
                 .child(
                     div()
                         .max_w(px(500.0))
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
-                        .child("Choose a locked command bar with full PTY key routing, or a Warp-style block flow that hides only the editor while a command runs."),
+                        .child(nexus_i18n::tr("Choose a locked command bar with full PTY key routing, or a Warp-style block flow that hides only the editor while a command runs.")),
                 ),
         )
         .child(
@@ -25125,13 +25364,13 @@ fn running_command_layout_row(
                 .p_1()
                 .child(running_command_layout_option(
                     "running-layout-persistent",
-                    "Pinned command bar",
+                    nexus_i18n::tr("Pinned command bar"),
                     matches!(selected, RunningCommandPresentation::PersistentComposer),
                     persistent_listener,
                 ))
                 .child(running_command_layout_option(
                     "running-layout-warp",
-                    "Warp-style blocks",
+                    nexus_i18n::tr("Warp-style blocks"),
                     matches!(selected, RunningCommandPresentation::WarpLike),
                     warp_listener,
                 )),
@@ -25163,7 +25402,7 @@ fn cursor_style_row(
                     div()
                         .text_size(px(11.5))
                         .text_color(Palette::foreground())
-                        .child("Cursor style"),
+                        .child(nexus_i18n::tr("Cursor style")),
                 )
                 .child(
                     div()
@@ -25187,19 +25426,19 @@ fn cursor_style_row(
                 .p_1()
                 .child(running_command_layout_option(
                     "cursor-style-beam",
-                    "Beam",
+                    nexus_i18n::tr("Beam"),
                     matches!(selected, CursorStyle::Beam),
                     beam_listener,
                 ))
                 .child(running_command_layout_option(
                     "cursor-style-block",
-                    "Block",
+                    nexus_i18n::tr("Block"),
                     matches!(selected, CursorStyle::Block),
                     block_listener,
                 ))
                 .child(running_command_layout_option(
                     "cursor-style-underline",
-                    "Underline",
+                    nexus_i18n::tr("Underline"),
                     matches!(selected, CursorStyle::Underline),
                     underline_listener,
                 )),
@@ -25240,15 +25479,17 @@ const UI_FONT_CHOICES: &[&str] = &[".SystemUIFont", "Helvetica Neue", "Inter"];
 fn update_install_mode_label(mode: InstallMode) -> String {
     match mode {
         InstallMode::AppBundle => {
-            "Application bundle · staged self-update boundary available".to_owned()
+            nexus_i18n::tr("Application bundle · staged self-update boundary available").to_owned()
         }
         InstallMode::Portable => {
-            "Portable executable · staged replacement boundary available".to_owned()
+            nexus_i18n::tr("Portable executable · staged replacement boundary available").to_owned()
         }
         InstallMode::ManagedPackage => {
-            "Managed package · built-in updater will never overwrite it".to_owned()
+            nexus_i18n::tr("Managed package · built-in updater will never overwrite it").to_owned()
         }
-        InstallMode::Unknown => "Unknown install mode · self-update disabled".to_owned(),
+        InstallMode::Unknown => {
+            nexus_i18n::tr("Unknown install mode · self-update disabled").to_owned()
+        }
     }
 }
 
@@ -26175,7 +26416,7 @@ fn host_meta_chip(label: String) -> impl IntoElement {
                     .h(px(10.0))
                     .text_color(Palette::faint()),
             )
-            .child("imported")
+            .child(nexus_i18n::tr("imported"))
         })
         .when(!imported, |this| this.child(label))
 }
@@ -26375,19 +26616,19 @@ const fn next_ssh_host_platform(platform: SshHostPlatform) -> SshHostPlatform {
     }
 }
 
-const fn ssh_host_platform_editor_label(platform: SshHostPlatform) -> &'static str {
+fn ssh_host_platform_editor_label(platform: SshHostPlatform) -> &'static str {
     match platform {
-        SshHostPlatform::Auto => "Auto detect",
-        SshHostPlatform::Linux => "Linux",
-        SshHostPlatform::Ubuntu => "Ubuntu",
-        SshHostPlatform::Debian => "Debian",
-        SshHostPlatform::Fedora => "Fedora",
-        SshHostPlatform::Rhel => "RHEL",
-        SshHostPlatform::Centos => "CentOS",
-        SshHostPlatform::Alpine => "Alpine",
-        SshHostPlatform::Arch => "Arch Linux",
-        SshHostPlatform::Macos => "macOS",
-        SshHostPlatform::Windows => "Windows",
+        SshHostPlatform::Auto => nexus_i18n::tr("Auto detect"),
+        SshHostPlatform::Linux => nexus_i18n::tr("Linux"),
+        SshHostPlatform::Ubuntu => nexus_i18n::tr("Ubuntu"),
+        SshHostPlatform::Debian => nexus_i18n::tr("Debian"),
+        SshHostPlatform::Fedora => nexus_i18n::tr("Fedora"),
+        SshHostPlatform::Rhel => nexus_i18n::tr("RHEL"),
+        SshHostPlatform::Centos => nexus_i18n::tr("CentOS"),
+        SshHostPlatform::Alpine => nexus_i18n::tr("Alpine"),
+        SshHostPlatform::Arch => nexus_i18n::tr("Arch Linux"),
+        SshHostPlatform::Macos => nexus_i18n::tr("macOS"),
+        SshHostPlatform::Windows => nexus_i18n::tr("Windows"),
     }
 }
 
@@ -26420,9 +26661,9 @@ fn hosts_grid_card_width(window_width: f32) -> f32 {
     (((available - HOSTS_GRID_GAP * (columns_f - 1.0)) / columns_f) - 1.0).max(HOSTS_GRID_MIN_CARD)
 }
 
-const fn ssh_host_platform_card_label(platform: SshHostPlatform) -> &'static str {
+fn ssh_host_platform_card_label(platform: SshHostPlatform) -> &'static str {
     if matches!(platform, SshHostPlatform::Auto) {
-        "Server"
+        nexus_i18n::tr("Server")
     } else {
         ssh_host_platform_editor_label(platform)
     }
@@ -26571,15 +26812,15 @@ fn clear_input<M: InputModeKind>(
 
 fn connection_status_label(status: ConnectionStatus) -> &'static str {
     match status {
-        ConnectionStatus::Offline => "offline",
-        ConnectionStatus::Resolving => "resolving",
-        ConnectionStatus::TrustRequired => "trust required",
-        ConnectionStatus::Authenticating => "authenticating",
-        ConnectionStatus::Connected => "connected",
-        ConnectionStatus::Degraded => "degraded",
-        ConnectionStatus::Reconnecting => "reconnecting",
-        ConnectionStatus::Failed => "failed",
-        ConnectionStatus::Closing => "closing",
+        ConnectionStatus::Offline => nexus_i18n::tr("offline"),
+        ConnectionStatus::Resolving => nexus_i18n::tr("resolving"),
+        ConnectionStatus::TrustRequired => nexus_i18n::tr("trust required"),
+        ConnectionStatus::Authenticating => nexus_i18n::tr("authenticating"),
+        ConnectionStatus::Connected => nexus_i18n::tr("connected"),
+        ConnectionStatus::Degraded => nexus_i18n::tr("degraded"),
+        ConnectionStatus::Reconnecting => nexus_i18n::tr("reconnecting"),
+        ConnectionStatus::Failed => nexus_i18n::tr("failed"),
+        ConnectionStatus::Closing => nexus_i18n::tr("closing"),
     }
 }
 
@@ -26589,16 +26830,16 @@ fn ssh_presence_status(
     connecting: bool,
 ) -> (&'static str, gpui::Rgba) {
     if connecting {
-        return ("connecting", Palette::warning());
+        return (nexus_i18n::tr("connecting"), Palette::warning());
     }
     if presence.has_live_session() && broker_status == ConnectionStatus::Connected {
-        return ("connected", Palette::success());
+        return (nexus_i18n::tr("connected"), Palette::success());
     }
     if presence.ended_count > 0 {
-        return ("disconnected", Palette::muted());
+        return (nexus_i18n::tr("disconnected"), Palette::muted());
     }
     if presence.dormant_count > 0 {
-        return ("archived", Palette::muted());
+        return (nexus_i18n::tr("archived"), Palette::muted());
     }
     if broker_status != ConnectionStatus::Connected {
         return (
@@ -26606,7 +26847,7 @@ fn ssh_presence_status(
             status_color(broker_status),
         );
     }
-    ("ready", Palette::accent())
+    (nexus_i18n::tr("ready"), Palette::accent())
 }
 
 fn status_color(status: ConnectionStatus) -> gpui::Rgba {
@@ -26623,22 +26864,22 @@ fn status_color(status: ConnectionStatus) -> gpui::Rgba {
 
 fn connection_status_stage(status: ConnectionStatus) -> &'static str {
     match status {
-        ConnectionStatus::Offline => "Connection is offline",
-        ConnectionStatus::Resolving => "Resolving SSH profile",
-        ConnectionStatus::TrustRequired => "Waiting for host-key confirmation",
-        ConnectionStatus::Authenticating => "Authenticating with OpenSSH",
-        ConnectionStatus::Connected => "Managed SSH connection is ready",
-        ConnectionStatus::Degraded => "SSH connection is degraded",
-        ConnectionStatus::Reconnecting => "Reconnecting managed SSH connection",
-        ConnectionStatus::Failed => "SSH connection failed",
-        ConnectionStatus::Closing => "Closing SSH connection",
+        ConnectionStatus::Offline => nexus_i18n::tr("Connection is offline"),
+        ConnectionStatus::Resolving => nexus_i18n::tr("Resolving SSH profile"),
+        ConnectionStatus::TrustRequired => nexus_i18n::tr("Waiting for host-key confirmation"),
+        ConnectionStatus::Authenticating => nexus_i18n::tr("Authenticating with OpenSSH"),
+        ConnectionStatus::Connected => nexus_i18n::tr("Managed SSH connection is ready"),
+        ConnectionStatus::Degraded => nexus_i18n::tr("SSH connection is degraded"),
+        ConnectionStatus::Reconnecting => nexus_i18n::tr("Reconnecting managed SSH connection"),
+        ConnectionStatus::Failed => nexus_i18n::tr("SSH connection failed"),
+        ConnectionStatus::Closing => nexus_i18n::tr("Closing SSH connection"),
     }
 }
 
 fn transfer_direction_label(direction: TransferDirection) -> &'static str {
     match direction {
-        TransferDirection::Upload => "Upload",
-        TransferDirection::Download => "Download",
+        TransferDirection::Upload => nexus_i18n::tr("Upload"),
+        TransferDirection::Download => nexus_i18n::tr("Download"),
     }
 }
 
@@ -26692,13 +26933,13 @@ fn transfer_state_is_active(state: TransferState) -> bool {
 
 fn transfer_state_label(state: TransferState) -> &'static str {
     match state {
-        TransferState::Queued => "queued",
-        TransferState::Connecting => "connecting",
-        TransferState::Running => "transferring",
-        TransferState::Finalizing => "finalizing",
-        TransferState::Completed => "completed",
-        TransferState::Failed => "failed",
-        TransferState::Cancelled => "cancelled",
+        TransferState::Queued => nexus_i18n::tr("queued"),
+        TransferState::Connecting => nexus_i18n::tr("connecting"),
+        TransferState::Running => nexus_i18n::tr("transferring"),
+        TransferState::Finalizing => nexus_i18n::tr("finalizing"),
+        TransferState::Completed => nexus_i18n::tr("completed"),
+        TransferState::Failed => nexus_i18n::tr("failed"),
+        TransferState::Cancelled => nexus_i18n::tr("cancelled"),
     }
 }
 
@@ -26807,12 +27048,12 @@ fn auth_prompt_log(kind: AuthPromptKind, message: &str) -> String {
 
 fn auth_prompt_title(kind: AuthPromptKind) -> &'static str {
     match kind {
-        AuthPromptKind::Password => "SSH password",
-        AuthPromptKind::Passphrase => "Private-key passphrase",
-        AuthPromptKind::OneTimeCode => "One-time authentication code",
-        AuthPromptKind::HostKeyConfirmation => "Verify SSH host key",
-        AuthPromptKind::SecurityKeyTouch => "Touch security key",
-        AuthPromptKind::Other => "SSH authentication",
+        AuthPromptKind::Password => nexus_i18n::tr("SSH password"),
+        AuthPromptKind::Passphrase => nexus_i18n::tr("Private-key passphrase"),
+        AuthPromptKind::OneTimeCode => nexus_i18n::tr("One-time authentication code"),
+        AuthPromptKind::HostKeyConfirmation => nexus_i18n::tr("Verify SSH host key"),
+        AuthPromptKind::SecurityKeyTouch => nexus_i18n::tr("Touch security key"),
+        AuthPromptKind::Other => nexus_i18n::tr("SSH authentication"),
     }
 }
 

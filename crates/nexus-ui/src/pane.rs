@@ -337,10 +337,10 @@ enum GitReviewLayout {
 }
 
 impl GitReviewLayout {
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Unified => "Unified",
-            Self::Split => "Split",
+            Self::Unified => nexus_i18n::tr("Unified"),
+            Self::Split => nexus_i18n::tr("Split"),
         }
     }
 }
@@ -3702,10 +3702,10 @@ fn desktop_completion_notification(
             body.push_str("finished with exit code ");
             body.push_str(&code.to_string());
         }
-        (BlockStatus::Completed, _) => body.push_str("completed successfully"),
-        (BlockStatus::Cancelled, _) => body.push_str("was cancelled"),
-        (BlockStatus::Interrupted, _) => body.push_str("was interrupted"),
-        (BlockStatus::FailedToSubmit, _) => body.push_str("failed to start"),
+        (BlockStatus::Completed, _) => body.push_str(nexus_i18n::tr("completed successfully")),
+        (BlockStatus::Cancelled, _) => body.push_str(nexus_i18n::tr("was cancelled")),
+        (BlockStatus::Interrupted, _) => body.push_str(nexus_i18n::tr("was interrupted")),
+        (BlockStatus::FailedToSubmit, _) => body.push_str(nexus_i18n::tr("failed to start")),
         (BlockStatus::Submitted | BlockStatus::Running | BlockStatus::RunningUnconfirmed, _) => {
             return None;
         }
@@ -5076,16 +5076,16 @@ impl SessionBootstrapPhase {
         )
     }
 
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Dormant => "Archived session",
-            Self::Spawning | Self::Attaching => "Connecting to terminal",
+            Self::Dormant => nexus_i18n::tr("Archived session"),
+            Self::Spawning | Self::Attaching => nexus_i18n::tr("Connecting to terminal"),
             // The session is already attached here (possibly running a TUI); only prompt
             // detection is pending, so "starting shell" would describe an earlier phase.
-            Self::WaitingForPrompt => "Waiting for prompt",
-            Self::ClassicFallbackReady => "Warming up terminal",
-            Self::Ready => "Ready",
-            Self::Failed => "Session failed",
+            Self::WaitingForPrompt => nexus_i18n::tr("Waiting for prompt"),
+            Self::ClassicFallbackReady => nexus_i18n::tr("Warming up terminal"),
+            Self::Ready => nexus_i18n::tr("Ready"),
+            Self::Failed => nexus_i18n::tr("Session failed"),
         }
     }
 }
@@ -5682,7 +5682,10 @@ fn spawn_pane_io(
             Err(error) if backend.is_remote() => {
                 // Never turn a failed remote attach into a local shell: the user asked for the
                 // remote host, and a silent local pane would be a data-loss surprise.
-                return Err(format!("remote session failed: {error}"));
+                return Err(nexus_i18n::tr_args(
+                    "remote session failed: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
             Err(error) => {
                 // A local daemon that died after launch must not make new tabs fail. The pane runs
@@ -5696,7 +5699,7 @@ fn spawn_pane_io(
         }
     }
     if backend.is_remote() {
-        return Err("remote session has no daemon client".to_owned());
+        return Err(nexus_i18n::tr("remote session has no daemon client").to_owned());
     }
     match session_command {
         Some(command) => SessionManager::spawn_command(config, command),
@@ -6072,12 +6075,14 @@ impl PaneView {
             composer
         });
         let foreground_input_focus = cx.focus_handle();
-        let overlay_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter results"));
-        let block_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter output"));
+        let overlay_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Filter results")));
+        let block_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Filter output")));
         #[cfg(feature = "skills")]
         let mini_app_launch_args = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Additional arguments (quotes supported)")
+                .placeholder(nexus_i18n::tr("Additional arguments (quotes supported)"))
                 .clean_on_escape()
         });
         let initial_session = SessionId::new();
@@ -6331,7 +6336,7 @@ impl PaneView {
         // dormant until the user explicitly activates them.
         if spawn_session {
             view.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            view.status_message = Some("Connecting to terminal…".to_owned());
+            view.status_message = Some(nexus_i18n::tr("Connecting to terminal…").to_owned());
             tracing::info!(
                 managed_command = session_command.is_some(),
                 "terminal bootstrap requested"
@@ -6394,7 +6399,10 @@ impl PaneView {
                                 }
                                 Err(_) => {
                                     this.status_message = Some(
-                                        "Session bootstrap channel closed unexpectedly".to_owned(),
+                                        nexus_i18n::tr(
+                                            "Session bootstrap channel closed unexpectedly",
+                                        )
+                                        .to_owned(),
                                     );
                                     this.snapshot.status = SessionStatus::Failed;
                                     this.session_bootstrap_phase = SessionBootstrapPhase::Failed;
@@ -6410,8 +6418,10 @@ impl PaneView {
                     view.arm_bootstrap_watchdog(window, cx);
                 }
                 Err(error) => {
-                    view.status_message =
-                        Some(format!("failed to start session bootstrap: {error}"));
+                    view.status_message = Some(nexus_i18n::tr_args(
+                        "failed to start session bootstrap: {error}",
+                        &[("error", &error.to_string())],
+                    ));
                     view.snapshot.status = SessionStatus::Failed;
                     view.session_bootstrap_phase = SessionBootstrapPhase::Failed;
                 }
@@ -6420,7 +6430,7 @@ impl PaneView {
             view.snapshot.active_block = None;
             view.snapshot.status = SessionStatus::Exited;
             view.snapshot.interaction_mode = InteractionMode::NativePrompt;
-            view.status_message = Some("Restored history".to_owned());
+            view.status_message = Some(nexus_i18n::tr("Restored history").to_owned());
         }
 
         Self::subscribe_composer(&composer, window, cx);
@@ -7529,9 +7539,9 @@ impl PaneView {
         };
         self.reattached = reused;
         self.status_message = Some(if reused {
-            "Reattached to the running session".to_owned()
+            nexus_i18n::tr("Reattached to the running session").to_owned()
         } else {
-            "PTY connected · starting shell…".to_owned()
+            nexus_i18n::tr("PTY connected · starting shell…").to_owned()
         });
         self.update_editor_snapshot(window, cx);
         self.route_focus(self.effective_mode(), window, cx);
@@ -7549,8 +7559,10 @@ impl PaneView {
             return;
         }
         if matches!(self.session_bootstrap_phase, SessionBootstrapPhase::Failed) {
-            runtime.failed =
-                Some("Workspace startup was not run because the shell session failed".to_owned());
+            runtime.failed = Some(
+                nexus_i18n::tr("Workspace startup was not run because the shell session failed")
+                    .to_owned(),
+            );
             self.status_message.clone_from(&runtime.failed);
             cx.notify();
             return;
@@ -7598,10 +7610,12 @@ impl PaneView {
                         if let Some(session) = &self.session {
                             let _ = session.interrupt();
                         }
-                        runtime.failed = Some(format!(
-                            "Workspace startup step '{}' timed out after {} seconds",
-                            step.label,
-                            step.timeout.as_secs()
+                        runtime.failed = Some(nexus_i18n::tr_args(
+                            "Workspace startup step '{step}' timed out after {seconds} seconds",
+                            &[
+                                ("step", &step.label),
+                                ("seconds", &step.timeout.as_secs().to_string()),
+                            ],
                         ));
                         self.status_message.clone_from(&runtime.failed);
                     }
@@ -7616,23 +7630,27 @@ impl PaneView {
                 let succeeded = block.exit_code.unwrap_or(1) == 0;
                 if !succeeded {
                     let Some(step) = step else {
-                        runtime.failed =
-                            Some("Workspace startup state became inconsistent".to_owned());
+                        runtime.failed = Some(
+                            nexus_i18n::tr("Workspace startup state became inconsistent")
+                                .to_owned(),
+                        );
                         self.status_message.clone_from(&runtime.failed);
                         return;
                     };
                     match step.failure {
                         StartupFailurePolicy::Continue => {
-                            self.status_message = Some(format!(
-                                "Workspace startup step '{}' failed; continuing by policy",
-                                step.label
+                            self.status_message = Some(nexus_i18n::tr_args(
+                                "Workspace startup step '{step}' failed; continuing by policy",
+                                &[("step", &step.label)],
                             ));
                         }
                         StartupFailurePolicy::Stop | StartupFailurePolicy::Ask => {
-                            runtime.failed = Some(format!(
-                                "Workspace startup stopped after '{}' (exit {})",
-                                step.label,
-                                block.exit_code.unwrap_or(-1)
+                            runtime.failed = Some(nexus_i18n::tr_args(
+                                "Workspace startup stopped after '{step}' (exit {exit})",
+                                &[
+                                    ("step", &step.label),
+                                    ("exit", &block.exit_code.unwrap_or(-1).to_string()),
+                                ],
                             ));
                             self.status_message.clone_from(&runtime.failed);
                             return;
@@ -7648,7 +7666,7 @@ impl PaneView {
         }
         if runtime.next_step >= runtime.steps.len() {
             runtime.completed = true;
-            self.status_message = Some("Workspace is ready".to_owned());
+            self.status_message = Some(nexus_i18n::tr("Workspace is ready").to_owned());
             cx.notify();
             return;
         }
@@ -7660,7 +7678,7 @@ impl PaneView {
         };
         let index = runtime.next_step;
         let Some(step) = runtime.steps.get(index) else {
-            runtime.failed = Some("Workspace startup plan is invalid".to_owned());
+            runtime.failed = Some(nexus_i18n::tr("Workspace startup plan is invalid").to_owned());
             self.status_message.clone_from(&runtime.failed);
             return;
         };
@@ -7668,13 +7686,16 @@ impl PaneView {
             Ok(()) => {
                 runtime.active_step = Some(index);
                 runtime.submitted_at = Some(Instant::now());
-                self.status_message = Some(format!("Workspace startup: {}", step.label));
+                self.status_message = Some(nexus_i18n::tr_args(
+                    "Workspace startup: {step}",
+                    &[("step", &step.label)],
+                ));
                 self.pending_scroll_to_tail = true;
             }
             Err(error) => {
-                runtime.failed = Some(format!(
-                    "Could not submit workspace startup step '{}': {error}",
-                    step.label
+                runtime.failed = Some(nexus_i18n::tr_args(
+                    "Could not submit workspace startup step '{step}': {error}",
+                    &[("step", &step.label), ("error", &error.to_string())],
                 ));
                 self.status_message.clone_from(&runtime.failed);
             }
@@ -8510,13 +8531,15 @@ impl PaneView {
     /// exercise the real submit → engine → PTY → timeline path without synthetic key events.
     pub fn run_programmatic_command(&mut self, command: &str, cx: &mut Context<Self>) -> bool {
         if !submit_phase_accepts_commands(self.session_bootstrap_phase) {
-            self.status_message =
-                Some("Shell startup is still running; the command was not submitted".to_owned());
+            self.status_message = Some(
+                nexus_i18n::tr("Shell startup is still running; the command was not submitted")
+                    .to_owned(),
+            );
             cx.notify();
             return false;
         }
         let Some(session) = &self.session else {
-            self.status_message = Some("No live session is attached".to_owned());
+            self.status_message = Some(nexus_i18n::tr("No live session is attached").to_owned());
             cx.notify();
             return false;
         };
@@ -8727,7 +8750,8 @@ impl PaneView {
             return;
         }
         let Some(quoter) = quoter_for(self.shell_family()) else {
-            self.status_message = Some("Cannot quote dropped paths for this shell".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Cannot quote dropped paths for this shell").to_owned());
             cx.notify();
             return;
         };
@@ -8740,7 +8764,10 @@ impl PaneView {
             match quoter.quote_path(path.as_os_str(), context) {
                 Ok(value) => quoted_paths.push(value),
                 Err(error) => {
-                    self.status_message = Some(format!("Cannot insert dropped path: {error}"));
+                    self.status_message = Some(nexus_i18n::tr_args(
+                        "Cannot insert dropped path: {error}",
+                        &[("error", &error.to_string())],
+                    ));
                     cx.notify();
                     return;
                 }
@@ -8779,7 +8806,10 @@ impl PaneView {
                 );
             }
         });
-        self.status_message = Some(format!("Inserted {} dropped path(s)", paths.paths().len()));
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Inserted {count} dropped path(s)",
+            &[("count", &paths.paths().len().to_string())],
+        ));
         self.update_editor_snapshot(window, cx);
         cx.notify();
     }
@@ -8828,9 +8858,12 @@ impl PaneView {
                 .invalidate_next_command(NextCommandSuppressReason::Stale);
         }
         self.status_message = Some(if self.history_incognito {
-            "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.".to_owned()
+            nexus_i18n::tr(
+                "Private mode enabled; commands remain visible in this tab but are excluded from Nexus and shell history.",
+            )
+            .to_owned()
         } else {
-            "Private mode disabled for this tab.".to_owned()
+            nexus_i18n::tr("Private mode disabled for this tab.").to_owned()
         });
         cx.notify();
     }
@@ -8895,19 +8928,21 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         if !self.config.git_review.enabled {
-            self.status_message = Some("Git Review is disabled in settings".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Git Review is disabled in settings").to_owned());
             cx.notify();
             return;
         }
         if self.snapshot.cwd_is_remote {
-            self.status_message =
-                Some("Git Review currently supports local repositories only".to_owned());
+            self.status_message = Some(
+                nexus_i18n::tr("Git Review currently supports local repositories only").to_owned(),
+            );
             cx.notify();
             return;
         }
         self.git_review_open = true;
         self.git_review_error = None;
-        self.status_message = Some("Opening Git Review…".to_owned());
+        self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
@@ -9021,10 +9056,15 @@ impl PaneView {
                 .remote_platform
                 .as_deref()
                 .map_or_else(
-                    || "Remote server welcome".to_owned(),
-                    |platform| format!("{} server welcome", remote_platform_label(platform)),
+                    || nexus_i18n::tr("Remote server welcome").to_owned(),
+                    |platform| {
+                        nexus_i18n::tr_args(
+                            "{platform} server welcome",
+                            &[("platform", &remote_platform_label(platform))],
+                        )
+                    },
                 ),
-            PaneKind::LocalShell => "Shell startup".to_owned(),
+            PaneKind::LocalShell => nexus_i18n::tr("Shell startup").to_owned(),
         }
     }
 
@@ -9217,7 +9257,7 @@ impl PaneView {
             }
         } else {
             self.status_message =
-                Some("Shell is still starting; the draft was preserved".to_owned());
+                Some(nexus_i18n::tr("Shell is still starting; the draft was preserved").to_owned());
         }
         cx.notify();
     }
@@ -10449,24 +10489,27 @@ impl PaneView {
 
     fn open_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.git_review.enabled {
-            self.status_message = Some("Git Review is disabled in settings".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Git Review is disabled in settings").to_owned());
             cx.notify();
             return;
         }
         if self.snapshot.cwd_is_remote {
-            self.status_message =
-                Some("Git Review currently supports local repositories only".to_owned());
+            self.status_message = Some(
+                nexus_i18n::tr("Git Review currently supports local repositories only").to_owned(),
+            );
             cx.notify();
             return;
         }
         let Some(root) = self.controller.git_context.repository_root.clone() else {
-            self.status_message = Some("No Git repository is detected for this tab".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("No Git repository is detected for this tab").to_owned());
             cx.notify();
             return;
         };
         self.git_review_open = true;
         self.git_review_error = None;
-        self.status_message = Some("Opening Git Review…".to_owned());
+        self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
@@ -10520,7 +10563,7 @@ impl PaneView {
         };
         let Ok(receiver) = self.services.git_review.request(request) else {
             self.git_review_loading = false;
-            self.git_review_error = Some("Git Review service is busy".to_owned());
+            self.git_review_error = Some(nexus_i18n::tr("Git Review service is busy").to_owned());
             cx.notify();
             return;
         };
@@ -10547,8 +10590,9 @@ impl PaneView {
                         this.git_review_error = Some(error.to_string());
                     }
                     Err(_) => {
-                        this.git_review_error =
-                            Some("Git Review worker stopped unexpectedly".to_owned());
+                        this.git_review_error = Some(
+                            nexus_i18n::tr("Git Review worker stopped unexpectedly").to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -11273,15 +11317,16 @@ impl PaneView {
                     session.acknowledge_clipboard_request(request.id);
                 }
                 self.status_message =
-                    Some("Blocked an OSC 52 clipboard write by policy.".to_owned());
+                    Some(nexus_i18n::tr("Blocked an OSC 52 clipboard write by policy.").to_owned());
             }
             Osc52Policy::Allow => {
                 cx.write_to_clipboard(ClipboardItem::new_string(request.text));
                 if let Some(session) = &self.session {
                     session.acknowledge_clipboard_request(request.id);
                 }
-                self.status_message =
-                    Some("Copied terminal-provided text to the clipboard.".to_owned());
+                self.status_message = Some(
+                    nexus_i18n::tr("Copied terminal-provided text to the clipboard.").to_owned(),
+                );
             }
             Osc52Policy::Ask => {
                 if self
@@ -11302,9 +11347,10 @@ impl PaneView {
         if allow {
             cx.write_to_clipboard(ClipboardItem::new_string(request.text));
             self.status_message =
-                Some("Copied terminal-provided text to the clipboard.".to_owned());
+                Some(nexus_i18n::tr("Copied terminal-provided text to the clipboard.").to_owned());
         } else {
-            self.status_message = Some("Declined the OSC 52 clipboard request.".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Declined the OSC 52 clipboard request.").to_owned());
         }
         if let Some(session) = &self.session {
             session.acknowledge_clipboard_request(request.id);
@@ -11337,16 +11383,16 @@ impl PaneView {
                         div()
                             .text_size(px(14.0))
                             .text_color(Palette::foreground())
-                            .child("Allow terminal clipboard write?"),
+                            .child(nexus_i18n::tr("Allow terminal clipboard write?")),
                     )
                     .child(
                         div()
                             .mt_2()
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
-                            .child(format!(
-                                "The foreground program requested OSC 52 selection {}.",
-                                request.selection
+                            .child(nexus_i18n::tr_args(
+                                "The foreground program requested OSC 52 selection {selection}.",
+                                &[("selection", request.selection.as_str())],
                             )),
                     )
                     .child(
@@ -11370,14 +11416,14 @@ impl PaneView {
                             .gap_2()
                             .child(action_button(
                                 "deny-osc52",
-                                "Deny",
+                                nexus_i18n::tr("Deny"),
                                 cx.listener(|this, _, _, cx| {
                                     this.resolve_clipboard_request(false, cx);
                                 }),
                             ))
                             .child(action_button(
                                 "allow-osc52",
-                                "Allow once",
+                                nexus_i18n::tr("Allow once"),
                                 cx.listener(|this, _, _, cx| {
                                     this.resolve_clipboard_request(true, cx);
                                 }),
@@ -11404,8 +11450,11 @@ impl PaneView {
                 self.snapshot.status = SessionStatus::Exited;
                 self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
                 self.status_message = Some(match code {
-                    Some(code) => format!("Shell exited with code {code}"),
-                    None => "Shell exited".to_owned(),
+                    Some(code) => nexus_i18n::tr_args(
+                        "Shell exited with code {code}",
+                        &[("code", &code.to_string())],
+                    ),
+                    None => nexus_i18n::tr("Shell exited").to_owned(),
                 });
             }
             SessionEvent::ReaderClosed => {
@@ -11432,7 +11481,7 @@ impl PaneView {
                     self.snapshot.status = SessionStatus::Disconnected;
                     self.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
                 }
-                self.status_message = Some("PTY output stream closed".to_owned());
+                self.status_message = Some(nexus_i18n::tr("PTY output stream closed").to_owned());
             }
             SessionEvent::Warning(message) => {
                 self.status_message = Some(message);
@@ -11476,7 +11525,10 @@ impl PaneView {
             attempts: policy.attempts,
             failure: None,
         });
-        self.status_message = Some(format!("Reconnecting to {host_label}…"));
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Reconnecting to {host}…",
+            &[("host", &host_label)],
+        ));
         self.services.emit_toast(AppToast::Reconnecting {
             host_id: host_id.clone(),
             host_label: host_label.clone(),
@@ -11534,7 +11586,10 @@ impl PaneView {
             });
         if let Err(error) = spawn {
             if let Some(notice) = self.remote_reconnect.as_mut() {
-                notice.failure = Some(format!("could not start the reconnect worker: {error}"));
+                notice.failure = Some(nexus_i18n::tr_args(
+                    "could not start the reconnect worker: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
             self.snapshot.status = SessionStatus::Disconnected;
             cx.notify();
@@ -11557,14 +11612,27 @@ impl PaneView {
                                     attempts: notice.attempts,
                                 });
                             }
-                            this.status_message = Some(format!(
-                                "Reconnecting to {} (attempt {attempt} of {})…",
-                                this.remote_reconnect
-                                    .as_ref()
-                                    .map_or("remote host", |notice| notice.host_label.as_str()),
-                                this.remote_reconnect
-                                    .as_ref()
-                                    .map_or(0, |notice| notice.attempts),
+                            this.status_message = Some(nexus_i18n::tr_args(
+                                "Reconnecting to {host} (attempt {attempt} of {attempts})…",
+                                &[
+                                    (
+                                        "host",
+                                        this.remote_reconnect
+                                            .as_ref()
+                                            .map_or(nexus_i18n::tr("remote host"), |notice| {
+                                                notice.host_label.as_str()
+                                            }),
+                                    ),
+                                    ("attempt", &attempt.to_string()),
+                                    (
+                                        "attempts",
+                                        &this
+                                            .remote_reconnect
+                                            .as_ref()
+                                            .map_or(0, |notice| notice.attempts)
+                                            .to_string(),
+                                    ),
+                                ],
                             ));
                             cx.notify();
                             true
@@ -11593,13 +11661,14 @@ impl PaneView {
                                 });
                             }
                             this.snapshot.status = SessionStatus::Disconnected;
-                            this.status_message = Some(format!(
-                                "Remote connection lost{}",
-                                if detail.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(": {detail}")
-                                }
+                            let suffix = if detail.is_empty() {
+                                String::new()
+                            } else {
+                                nexus_i18n::tr_args(": {detail}", &[("detail", &detail)])
+                            };
+                            this.status_message = Some(nexus_i18n::tr_args(
+                                "Remote connection lost{detail}",
+                                &[("detail", &suffix)],
                             ));
                             cx.notify();
                             false
@@ -11875,9 +11944,9 @@ impl PaneView {
         self.close_overlay(false, window, cx);
         self.mini_app_panel = Some(MiniAppPanelState::Preparing {
             id: "skill-command".to_owned(),
-            name: "Skills".to_owned(),
+            name: nexus_i18n::tr("Skills").to_owned(),
         });
-        self.status_message = Some("Processing skill command…".to_owned());
+        self.status_message = Some(nexus_i18n::tr("Processing skill command…").to_owned());
         let (sender, receiver) = flume::bounded(1);
         let spawn = std::thread::Builder::new()
             .name("host-skill-command".to_owned())
@@ -11886,8 +11955,11 @@ impl PaneView {
             });
         if let Err(error) = spawn {
             self.mini_app_panel = Some(MiniAppPanelState::Failed {
-                name: "Skills".to_owned(),
-                message: format!("Could not start skill command worker: {error}"),
+                name: nexus_i18n::tr("Skills").to_owned(),
+                message: nexus_i18n::tr_args(
+                    "Could not start skill command worker: {error}",
+                    &[("error", &error.to_string())],
+                ),
             });
             cx.notify();
             return;
@@ -11912,15 +11984,16 @@ impl PaneView {
                     Ok(Err(error)) => {
                         this.status_message = Some(brief_status(&error.to_string()));
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
-                            name: "Skills".to_owned(),
+                            name: nexus_i18n::tr("Skills").to_owned(),
                             message: error.to_string(),
                         });
                     }
                     Err(_) => {
-                        let message = "Skill command worker stopped unexpectedly".to_owned();
+                        let message =
+                            nexus_i18n::tr("Skill command worker stopped unexpectedly").to_owned();
                         this.status_message = Some(message.clone());
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
-                            name: "Skills".to_owned(),
+                            name: nexus_i18n::tr("Skills").to_owned(),
                             message,
                         });
                     }
@@ -11980,9 +12053,12 @@ impl PaneView {
                 }
             };
         if arguments.len() < launch.summary.minimum_argument_count {
-            self.status_message = Some(format!(
-                "{} requires at least {} arguments",
-                launch.summary.name, launch.summary.minimum_argument_count
+            self.status_message = Some(nexus_i18n::tr_args(
+                "{name} requires at least {count} arguments",
+                &[
+                    ("name", &launch.summary.name),
+                    ("count", &launch.summary.minimum_argument_count.to_string()),
+                ],
             ));
             self.mini_app_panel = Some(MiniAppPanelState::Launch(launch));
             cx.notify();
@@ -12012,7 +12088,8 @@ impl PaneView {
     fn add_skill_gui_argument(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.mini_app_launch_args.read(cx).value().trim().to_owned();
         if value.is_empty() {
-            self.status_message = Some("Enter an argument before adding it".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Enter an argument before adding it").to_owned());
             cx.notify();
             return;
         }
@@ -12024,7 +12101,7 @@ impl PaneView {
                 arguments
             }
             Ok(_) => {
-                self.status_message = Some("No argument was parsed".to_owned());
+                self.status_message = Some(nexus_i18n::tr("No argument was parsed").to_owned());
                 cx.notify();
                 return;
             }
@@ -12088,8 +12165,9 @@ impl PaneView {
             }
         }
         if rejected > 0 {
-            self.status_message = Some(format!(
-                "Ignored {rejected} path(s) that are not accepted by this mini-app form"
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Ignored {rejected} path(s) that are not accepted by this mini-app form",
+                &[("rejected", &rejected.to_string())],
             ));
         }
         cx.notify();
@@ -12109,7 +12187,10 @@ impl PaneView {
                 let _ = sender.send(choose_local_skill_paths(directories));
             });
         if let Err(error) = spawn {
-            self.status_message = Some(format!("Could not open file picker: {error}"));
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Could not open file picker: {error}",
+                &[("error", &error.to_string())],
+            ));
             cx.notify();
             return;
         }
@@ -12122,7 +12203,8 @@ impl PaneView {
                     cx.notify();
                 }
                 Err(_) => {
-                    this.status_message = Some("File picker stopped unexpectedly".to_owned());
+                    this.status_message =
+                        Some(nexus_i18n::tr("File picker stopped unexpectedly").to_owned());
                     cx.notify();
                 }
             });
@@ -12157,7 +12239,10 @@ impl PaneView {
             id: id.clone(),
             name: name.clone(),
         });
-        self.status_message = Some(format!("Inspecting {name}…"));
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Inspecting {name}…",
+            &[("name", &name)],
+        ));
         let service = self.services.skills.clone();
         let (sender, receiver) = flume::bounded(1);
         let spawn = std::thread::Builder::new()
@@ -12171,7 +12256,10 @@ impl PaneView {
         if let Err(error) = spawn {
             self.mini_app_panel = Some(MiniAppPanelState::Failed {
                 name,
-                message: format!("Could not start mini-app validation: {error}"),
+                message: nexus_i18n::tr_args(
+                    "Could not start mini-app validation: {error}",
+                    &[("error", &error.to_string())],
+                ),
             });
             cx.notify();
             return;
@@ -12184,15 +12272,17 @@ impl PaneView {
                     Ok(Err(error)) => {
                         this.status_message = Some(brief_status(&error.to_string()));
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
-                            name: "Mini-app".to_owned(),
+                            name: nexus_i18n::tr("Mini-app").to_owned(),
                             message: error.to_string(),
                         });
                     }
                     Err(_) => {
-                        let message = "Mini-app validation worker stopped unexpectedly".to_owned();
+                        let message =
+                            nexus_i18n::tr("Mini-app validation worker stopped unexpectedly")
+                                .to_owned();
                         this.status_message = Some(message.clone());
                         this.mini_app_panel = Some(MiniAppPanelState::Failed {
-                            name: "Mini-app".to_owned(),
+                            name: nexus_i18n::tr("Mini-app").to_owned(),
                             message,
                         });
                     }
@@ -12211,13 +12301,17 @@ impl PaneView {
             return;
         };
         if prompt.allow_once() {
-            self.status_message = Some(format!("Continuing {name}…"));
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Continuing {name}…",
+                &[("name", &name)],
+            ));
             self.mini_app_panel = Some(MiniAppPanelState::Running { name });
         } else {
-            self.status_message = Some("Permission request expired".to_owned());
+            self.status_message = Some(nexus_i18n::tr("Permission request expired").to_owned());
             self.mini_app_panel = Some(MiniAppPanelState::Failed {
                 name,
-                message: "Permission request expired before it could be approved".to_owned(),
+                message: nexus_i18n::tr("Permission request expired before it could be approved")
+                    .to_owned(),
             });
         }
         cx.notify();
@@ -12230,11 +12324,16 @@ impl PaneView {
             return;
         };
         let _ = prompt.deny();
-        self.status_message = Some(format!("Denied permission for {name}"));
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Denied permission for {name}",
+            &[("name", &name)],
+        ));
         self.mini_app_panel = Some(MiniAppPanelState::Failed {
             name,
-            message: "The requested operation was denied. No higher privilege was granted."
-                .to_owned(),
+            message: nexus_i18n::tr(
+                "The requested operation was denied. No higher privilege was granted.",
+            )
+            .to_owned(),
         });
         cx.notify();
     }
@@ -12249,13 +12348,16 @@ impl PaneView {
     ) {
         let name = prepared.package.manifest.name.clone();
         self.mini_app_panel = Some(MiniAppPanelState::Running { name: name.clone() });
-        self.status_message = Some(format!("Running {name}…"));
+        self.status_message = Some(nexus_i18n::tr_args("Running {name}…", &[("name", &name)]));
         let receiver = match prepared.start() {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.mini_app_panel = Some(MiniAppPanelState::Failed {
                     name,
-                    message: format!("Could not start mini-app runtime: {error}"),
+                    message: nexus_i18n::tr_args(
+                        "Could not start mini-app runtime: {error}",
+                        &[("error", &error.to_string())],
+                    ),
                 });
                 cx.notify();
                 return;
@@ -12271,18 +12373,20 @@ impl PaneView {
                     match event {
                         MiniAppRuntimeEvent::PermissionRequested(prompt) => {
                             let name = prompt.request.package_name.clone();
-                            this.status_message = Some(format!(
-                                "{name} is waiting for permission: {}",
-                                prompt.request.operation
+                            this.status_message = Some(nexus_i18n::tr_args(
+                                "{name} is waiting for permission: {operation}",
+                                &[("name", &name), ("operation", &prompt.request.operation)],
                             ));
                             this.mini_app_panel =
                                 Some(MiniAppPanelState::Permission { name, prompt });
                         }
                         MiniAppRuntimeEvent::Completed(result) => {
-                            this.status_message = Some(format!(
-                                "{} completed in {} ms",
-                                result.package_name,
-                                result.duration.as_millis()
+                            this.status_message = Some(nexus_i18n::tr_args(
+                                "{name} completed in {duration} ms",
+                                &[
+                                    ("name", &result.package_name),
+                                    ("duration", &result.duration.as_millis().to_string()),
+                                ],
                             ));
                             if this.config.skills.emit_completion_block {
                                 this.append_mini_app_result_block(result.as_ref());
@@ -12293,8 +12397,10 @@ impl PaneView {
                             package_name,
                             message,
                         } => {
-                            this.status_message =
-                                Some(format!("{package_name} failed · see the mini-app panel"));
+                            this.status_message = Some(nexus_i18n::tr_args(
+                                "{name} failed · see the mini-app panel",
+                                &[("name", &package_name)],
+                            ));
                             this.mini_app_panel = Some(MiniAppPanelState::Failed {
                                 name: package_name,
                                 message,
@@ -12340,9 +12446,9 @@ impl PaneView {
             .take(self.config.blocks.max_materialized_lines_per_block.max(1))
             .collect::<Vec<_>>();
         if lines.is_empty() {
-            lines.push(format!(
-                "{} completed without textual output.",
-                result.package_name
+            lines.push(nexus_i18n::tr_args(
+                "{name} completed without textual output.",
+                &[("name", &result.package_name)],
             ));
         }
         block.output = Arc::new(
@@ -12499,8 +12605,10 @@ impl PaneView {
         }
         if matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. }) || self.snapshot.cwd_is_remote {
             self.status_message = Some(
-                "Workspace file search is disabled in SSH sessions until remote search is available."
-                    .to_owned(),
+                nexus_i18n::tr(
+                    "Workspace file search is disabled in SSH sessions until remote search is available.",
+                )
+                .to_owned(),
             );
             cx.notify();
             return;
@@ -12719,13 +12827,15 @@ impl PaneView {
                 WorkspaceSearchCompletionState::Completed
                 | WorkspaceSearchCompletionState::Canceled => {}
                 WorkspaceSearchCompletionState::TimedOut => {
-                    self.status_message =
-                        Some("Workspace search timed out; partial results are shown".to_owned());
+                    self.status_message = Some(
+                        nexus_i18n::tr("Workspace search timed out; partial results are shown")
+                            .to_owned(),
+                    );
                 }
                 WorkspaceSearchCompletionState::Failed => {
                     self.status_message = batch
                         .error
-                        .or_else(|| Some("Workspace search failed".to_owned()));
+                        .or_else(|| Some(nexus_i18n::tr("Workspace search failed").to_owned()));
                 }
             }
         }
@@ -12740,7 +12850,8 @@ impl PaneView {
             return;
         }
         let Some(root) = overlay.workspace_search_root.clone() else {
-            self.status_message = Some("Workspace search root is unavailable".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("Workspace search root is unavailable").to_owned());
             self.overlay = Some(overlay);
             cx.notify();
             return;
@@ -12846,7 +12957,10 @@ impl PaneView {
             });
         if let Err(error) = spawn {
             review.preview_loading = false;
-            review.preview_error = Some(format!("Could not start search preview: {error}"));
+            review.preview_error = Some(nexus_i18n::tr_args(
+                "Could not start search preview: {error}",
+                &[("error", &error.to_string())],
+            ));
             cx.notify();
             return;
         }
@@ -12875,8 +12989,9 @@ impl PaneView {
                     }
                     Ok(Err(error)) => review.preview_error = Some(error),
                     Err(_) => {
-                        review.preview_error =
-                            Some("Search preview worker stopped unexpectedly".to_owned());
+                        review.preview_error = Some(
+                            nexus_i18n::tr("Search preview worker stopped unexpectedly").to_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -12920,7 +13035,12 @@ impl PaneView {
             }
             .map_or_else(
                 |error| error,
-                |()| format!("Opening {}", found.relative_path.display()),
+                |()| {
+                    nexus_i18n::tr_args(
+                        "Opening {path}",
+                        &[("path", &found.relative_path.display().to_string())],
+                    )
+                },
             ),
         );
         cx.notify();
@@ -12936,7 +13056,12 @@ impl PaneView {
         let target = review.root.join(&found.relative_path);
         self.status_message = Some(reveal_local_target(&target).map_or_else(
             |error| error,
-            |()| format!("Revealing {}", found.relative_path.display()),
+            |()| {
+                nexus_i18n::tr_args(
+                    "Revealing {path}",
+                    &[("path", &found.relative_path.display().to_string())],
+                )
+            },
         ));
         cx.notify();
     }
@@ -13851,11 +13976,13 @@ impl PaneView {
                 if is_internal_command_draft(&command) && !known_internal_command(&command) =>
             {
                 let name = command.split_whitespace().next().unwrap_or("/");
-                let message =
-                    format!("Unknown internal command {name}. Type / to see available commands.");
+                let message = nexus_i18n::tr_args(
+                    "Unknown internal command {name}. Type / to see available commands.",
+                    &[("name", name)],
+                );
                 self.status_message = Some(message.clone());
                 self.mini_app_panel = Some(MiniAppPanelState::Failed {
-                    name: "Internal command".to_owned(),
+                    name: nexus_i18n::tr("Internal command").to_owned(),
                     message,
                 });
                 cx.notify();
@@ -13866,7 +13993,7 @@ impl PaneView {
                 let message = error.to_string();
                 self.status_message = Some(brief_status(&message));
                 self.mini_app_panel = Some(MiniAppPanelState::Failed {
-                    name: "Skills".to_owned(),
+                    name: nexus_i18n::tr("Skills").to_owned(),
                     message,
                 });
                 cx.notify();
@@ -13926,7 +14053,7 @@ impl PaneView {
         // empty buffer instead of the previous generation.
         self.set_composer_draft("", window, cx);
         self.controller.hide_suggestion();
-        self.status_message = Some("Draft cleared".to_owned());
+        self.status_message = Some(nexus_i18n::tr("Draft cleared").to_owned());
         cx.notify();
     }
 
@@ -13962,7 +14089,8 @@ impl PaneView {
             self.pending_block_click = None;
             self.pending_timeline_pointer_origin = None;
         }
-        self.status_message = Some("Selection cleared · press again to clear the draft".to_owned());
+        self.status_message =
+            Some(nexus_i18n::tr("Selection cleared · press again to clear the draft").to_owned());
         cx.notify();
         true
     }
@@ -14322,7 +14450,10 @@ impl PaneView {
             #[cfg(not(feature = "skills"))]
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-            self.status_message = Some(format!("Selected internal command {}", command.name));
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Selected internal command {name}",
+                &[("name", command.name)],
+            ));
             cx.notify();
             return;
         }
@@ -14354,9 +14485,9 @@ impl PaneView {
             self.reset_prompt_history_navigation();
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
-            self.status_message = Some(format!(
-                "Selected {} · add arguments or press Enter to run",
-                summary.name
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Selected {name} · add arguments or press Enter to run",
+                &[("name", &summary.name)],
             ));
             cx.notify();
             return;
@@ -14457,8 +14588,10 @@ impl PaneView {
         if !confirmed {
             self.pending_history_delete = Some((id, Instant::now() + Duration::from_secs(4)));
             self.status_message = Some(
-                "Press Shift+Delete again within four seconds to remove this history record."
-                    .to_owned(),
+                nexus_i18n::tr(
+                    "Press Shift+Delete again within four seconds to remove this history record.",
+                )
+                .to_owned(),
             );
             cx.notify();
             return;
@@ -15164,9 +15297,9 @@ impl PaneView {
         });
         self.timeline_selection_transcript = Some(Arc::clone(&transcript));
         self.open_block_menu = None;
-        self.status_message = Some(format!(
-            "Selected terminal text from {} blocks",
-            transcript.blocks.len()
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Selected terminal text from {count} blocks",
+            &[("count", &transcript.blocks.len().to_string())],
         ));
         cx.notify();
         true
@@ -15191,7 +15324,10 @@ impl PaneView {
         };
         let selected_count = selected_timeline_block_ids_for(&transcript, &selection).len();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.status_message = Some(format!("Copied terminal text from {selected_count} blocks"));
+        self.status_message = Some(nexus_i18n::tr_args(
+            "Copied terminal text from {count} blocks",
+            &[("count", &selected_count.to_string())],
+        ));
         cx.notify();
         true
     }
@@ -15232,7 +15368,7 @@ impl PaneView {
     fn copy_preferred_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(text) = self.composer_selected_text(window, cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_message = Some("Copied input selection".to_owned());
+            self.status_message = Some(nexus_i18n::tr("Copied input selection").to_owned());
             cx.notify();
             return true;
         }
@@ -15692,9 +15828,15 @@ impl PaneView {
         drop(blocks);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.status_message = Some(if commands_only {
-            format!("Copied commands from {block_count} block(s)")
+            nexus_i18n::tr_args(
+                "Copied commands from {count} block(s)",
+                &[("count", &block_count.to_string())],
+            )
         } else {
-            format!("Copied {block_count} block(s)")
+            nexus_i18n::tr_args(
+                "Copied {count} block(s)",
+                &[("count", &block_count.to_string())],
+            )
         });
         cx.notify();
         true
@@ -15720,7 +15862,8 @@ impl PaneView {
             return;
         };
         let Ok(host_uuid) = uuid::Uuid::parse_str(host_id) else {
-            self.status_message = Some("The managed SSH host identifier is invalid.".to_owned());
+            self.status_message =
+                Some(nexus_i18n::tr("The managed SSH host identifier is invalid.").to_owned());
             cx.notify();
             return;
         };
@@ -15736,15 +15879,18 @@ impl PaneView {
                 return;
             }
         };
-        self.status_message = Some("Disconnecting SSH connection…".to_owned());
+        self.status_message = Some(nexus_i18n::tr("Disconnecting SSH connection…").to_owned());
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = receiver.recv_async().await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.status_message = Some(match result {
-                    Ok(Ok(true)) => "SSH connection disconnected.".to_owned(),
-                    Ok(Ok(false)) => "SSH connection was already offline.".to_owned(),
+                    Ok(Ok(true)) => nexus_i18n::tr("SSH connection disconnected.").to_owned(),
+                    Ok(Ok(false)) => {
+                        nexus_i18n::tr("SSH connection was already offline.").to_owned()
+                    }
                     Ok(Err(error)) => error.to_string(),
-                    Err(_) => "SSH service stopped before disconnect completed.".to_owned(),
+                    Err(_) => nexus_i18n::tr("SSH service stopped before disconnect completed.")
+                        .to_owned(),
                 });
                 cx.notify();
             });
@@ -16179,7 +16325,7 @@ impl PaneView {
             .active_block
             .and_then(|id| self.snapshot.blocks.iter().find(|block| block.id == id));
         let command = block.map_or_else(
-            || "interactive command".to_owned(),
+            || nexus_i18n::tr("interactive command").to_owned(),
             |block| block.command.clone(),
         );
         let cwd = block
@@ -16194,9 +16340,9 @@ impl PaneView {
             .into();
         let is_ssh = matches!(&self.snapshot.pane_kind, PaneKind::Ssh { .. });
         let capture_label = if is_ssh {
-            "SSH classic session"
+            nexus_i18n::tr("SSH classic session")
         } else {
-            "interactive capture"
+            nexus_i18n::tr("interactive capture")
         };
         div()
             .flex()
@@ -16227,7 +16373,10 @@ impl PaneView {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child(format!("{cwd} · {capture_label}")),
+                                    .child(nexus_i18n::tr_args(
+                                        "{cwd} · {capture}",
+                                        &[("cwd", &cwd), ("capture", capture_label)],
+                                    )),
                             )
                             .child(
                                 div()
@@ -16245,7 +16394,7 @@ impl PaneView {
                             .when(!is_ssh, |this| {
                                 this.child(action_button(
                                     "collapse-inline-capture",
-                                    "Blocks",
+                                    nexus_i18n::tr("Blocks"),
                                     cx.listener(|this, _, _, cx| {
                                         this.collapse_inline_capture(cx);
                                     }),
@@ -16253,7 +16402,7 @@ impl PaneView {
                             })
                             .child(interrupt_action_button(
                                 "interrupt-inline-capture",
-                                "Interrupt",
+                                nexus_i18n::tr("Interrupt"),
                                 cx.listener(|this, _, _, cx| {
                                     this.interrupt_block_session();
                                     cx.notify();
@@ -16262,7 +16411,7 @@ impl PaneView {
                             .when(is_ssh, |this| {
                                 this.child(action_button(
                                     "disconnect-inline-ssh",
-                                    "Disconnect",
+                                    nexus_i18n::tr("Disconnect"),
                                     cx.listener(|this, _, window, cx| {
                                         this.disconnect_managed_ssh(window, cx);
                                     }),
@@ -18255,8 +18404,9 @@ impl PaneView {
                                 .py_2()
                                 .text_size(px(10.5))
                                 .text_color(Palette::faint())
-                                .child(format!(
-                                    "{omitted_blocks} older blocks virtualized · use history search to retrieve commands"
+                                .child(nexus_i18n::tr_args(
+                                    "{count} older blocks virtualized · use history search to retrieve commands",
+                                    &[("count", &omitted_blocks.to_string())],
                                 )),
                         )
                     })
@@ -18401,24 +18551,30 @@ impl PaneView {
             }
         };
         let status_text = match block.status {
-            BlockStatus::Completed => block
-                .exit_code
-                .map_or_else(|| "done".to_owned(), |code| format!("exit {code}")),
-            BlockStatus::Running => "running".to_owned(),
-            BlockStatus::RunningUnconfirmed => "running · metadata unconfirmed".to_owned(),
-            BlockStatus::Submitted => "submitted".to_owned(),
-            BlockStatus::Cancelled => "cancelled".to_owned(),
-            BlockStatus::Interrupted => "interrupted".to_owned(),
-            BlockStatus::FailedToSubmit => "submit failed".to_owned(),
+            BlockStatus::Completed => block.exit_code.map_or_else(
+                || nexus_i18n::tr("done").to_owned(),
+                |code| nexus_i18n::tr_args("exit {code}", &[("code", &code.to_string())]),
+            ),
+            BlockStatus::Running => nexus_i18n::tr("running").to_owned(),
+            BlockStatus::RunningUnconfirmed => {
+                nexus_i18n::tr("running · metadata unconfirmed").to_owned()
+            }
+            BlockStatus::Submitted => nexus_i18n::tr("submitted").to_owned(),
+            BlockStatus::Cancelled => nexus_i18n::tr("cancelled").to_owned(),
+            BlockStatus::Interrupted => nexus_i18n::tr("interrupted").to_owned(),
+            BlockStatus::FailedToSubmit => nexus_i18n::tr("submit failed").to_owned(),
         };
         let status_text = if block.flags.desynchronized {
-            format!("{status_text} · integration desynchronized")
+            nexus_i18n::tr_args(
+                "{status} · integration desynchronized",
+                &[("status", &status_text)],
+            )
         } else {
             status_text
         };
         let duration = block
             .duration_ms
-            .map_or_else(|| "running".to_owned(), format_duration);
+            .map_or_else(|| nexus_i18n::tr("running").to_owned(), format_duration);
         let cwd = block
             .cwd_before
             .as_ref()
@@ -18572,9 +18728,24 @@ impl PaneView {
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
                                     .child(if block.is_running() {
-                                        format!("{cwd}  ·  {status_text}{diagnostics}")
+                                        nexus_i18n::tr_args(
+                                            "{cwd}  ·  {status}{diagnostics}",
+                                            &[
+                                                ("cwd", &cwd),
+                                                ("status", &status_text),
+                                                ("diagnostics", &diagnostics),
+                                            ],
+                                        )
                                     } else {
-                                        format!("{cwd}  ·  {duration}  ·  {status_text}{diagnostics}")
+                                        nexus_i18n::tr_args(
+                                            "{cwd}  ·  {duration}  ·  {status}{diagnostics}",
+                                            &[
+                                                ("cwd", &cwd),
+                                                ("duration", &duration),
+                                                ("status", &status_text),
+                                                ("diagnostics", &diagnostics),
+                                            ],
+                                        )
                                     }),
                             ),
                     )
@@ -18924,8 +19095,9 @@ impl PaneView {
                                     .pb_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
-                                    .child(format!(
-                                        "{visible_start} older lines are above this view"
+                                    .child(nexus_i18n::tr_args(
+                                        "{count} older lines are above this view",
+                                        &[("count", &visible_start.to_string())],
                                     )),
                             )
                         })
@@ -18981,8 +19153,9 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
-                                    .child(format!(
-                                        "{visible_start} older lines are above this view"
+                                    .child(nexus_i18n::tr_args(
+                                        "{count} older lines are above this view",
+                                        &[("count", &visible_start.to_string())],
                                     )),
                             )
                         })
@@ -19024,8 +19197,9 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::faint())
-                                    .child(format!(
-                                        "{visible_start} older lines are above this view"
+                                    .child(nexus_i18n::tr_args(
+                                        "{count} older lines are above this view",
+                                        &[("count", &visible_start.to_string())],
                                     )),
                             )
                         })
@@ -19059,9 +19233,9 @@ impl PaneView {
                                         .mt_2()
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
-                                        .child(
+                                        .child(nexus_i18n::tr(
                                             "Output was truncated by the configured retention limit",
-                                        ),
+                                        )),
                                 )
                             },
                         ),
@@ -19178,7 +19352,8 @@ impl PaneView {
                     output_target_copy_label(&target_menu.candidate),
                     cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        this.status_message = Some("Output target copied".to_owned());
+                        this.status_message =
+                            Some(nexus_i18n::tr("Output target copied").to_owned());
                         this.open_block_menu = None;
                         cx.notify();
                     }),
@@ -19187,9 +19362,9 @@ impl PaneView {
             .child(block_menu_action(
                 ("collapse", index),
                 if collapsed {
-                    "Expand output"
+                    nexus_i18n::tr("Expand output")
                 } else {
-                    "Collapse output"
+                    nexus_i18n::tr("Collapse output")
                 },
                 cx.listener(move |this, _, _, cx| {
                     if !this.collapsed.insert(id) {
@@ -19201,7 +19376,7 @@ impl PaneView {
             ))
             .child(block_menu_action(
                 ("copy", index),
-                "Copy",
+                nexus_i18n::tr("Copy"),
                 cx.listener(move |this, _, _, cx| {
                     this.copy_block_actions(id, false, cx);
                     this.open_block_menu = None;
@@ -19210,7 +19385,7 @@ impl PaneView {
             ))
             .child(block_menu_action(
                 ("copy-commands", index),
-                "Copy commands",
+                nexus_i18n::tr("Copy commands"),
                 cx.listener(move |this, _, _, cx| {
                     this.copy_block_actions(id, true, cx);
                     this.open_block_menu = None;
@@ -19221,9 +19396,9 @@ impl PaneView {
                 this.child(block_menu_action(
                     ("select-text", index),
                     if selectable {
-                        "Use styled output"
+                        nexus_i18n::tr("Use styled output")
                     } else {
-                        "Select terminal text"
+                        nexus_i18n::tr("Select terminal text")
                     },
                     cx.listener(move |this, _, _, cx| {
                         if selectable {
@@ -19238,7 +19413,7 @@ impl PaneView {
             })
             .child(block_menu_action(
                 ("search", index),
-                "Filter block output",
+                nexus_i18n::tr("Filter block output"),
                 cx.listener(move |this, _, window, cx| {
                     this.active_search_block = Some(id);
                     this.composer_focused = false;
@@ -19257,7 +19432,7 @@ impl PaneView {
             ))
             .child(block_menu_action(
                 ("rerun", index),
-                "Run again",
+                nexus_i18n::tr("Run again"),
                 cx.listener(move |this, _, _, cx| {
                     this.rerun(command_for_rerun.clone(), cx);
                     this.open_block_menu = None;
@@ -19266,7 +19441,7 @@ impl PaneView {
             .when(block.is_running(), |this| {
                 this.child(block_menu_action(
                     ("interrupt", index),
-                    "Interrupt",
+                    nexus_i18n::tr("Interrupt"),
                     cx.listener(|this, _, _, cx| {
                         this.interrupt_block_session();
                         this.open_block_menu = None;
@@ -19276,7 +19451,7 @@ impl PaneView {
             })
             .child(block_menu_action(
                 ("hide", index),
-                "Remove from timeline",
+                nexus_i18n::tr("Remove from timeline"),
                 cx.listener(move |this, _, _, cx| {
                     this.hidden_blocks.insert(id);
                     this.selected_blocks.remove(&id);
@@ -19772,10 +19947,12 @@ impl PaneView {
         };
         let normalized = normalize_foreground_paste(&text);
         if normalized.len() > MAX_FOREGROUND_PASTE_BYTES {
-            self.status_message = Some(format!(
-                "Paste is too large for direct terminal input ({} bytes; limit {} bytes)",
-                normalized.len(),
-                MAX_FOREGROUND_PASTE_BYTES
+            self.status_message = Some(nexus_i18n::tr_args(
+                "Paste is too large for direct terminal input ({size} bytes; limit {limit} bytes)",
+                &[
+                    ("size", &normalized.len().to_string()),
+                    ("limit", &MAX_FOREGROUND_PASTE_BYTES.to_string()),
+                ],
             ));
             cx.notify();
             return;
@@ -20168,11 +20345,14 @@ impl PaneView {
             && self.online_cactus_visible()
         {
             match &self.online_cactus_state {
-                OnlineCactusState::InFlight { .. } => Some(("Cactusing...".to_owned(), false)),
-                OnlineCactusState::Ready { command, .. } => Some((command.clone(), true)),
-                OnlineCactusState::Failed { .. } => {
-                    Some(("Cactus couldn't find a command.".to_owned(), false))
+                OnlineCactusState::InFlight { .. } => {
+                    Some((nexus_i18n::tr("Cactusing...").to_owned(), false))
                 }
+                OnlineCactusState::Ready { command, .. } => Some((command.clone(), true)),
+                OnlineCactusState::Failed { .. } => Some((
+                    nexus_i18n::tr("Cactus couldn't find a command.").to_owned(),
+                    false,
+                )),
                 OnlineCactusState::Idle => None,
             }
         } else {
@@ -20190,9 +20370,11 @@ impl PaneView {
             .overlay
             .as_ref()
             .and_then(|overlay| overlay.workspace_search_mode)
-            .map_or("Search", |mode| match mode {
-                WorkspaceSearchMode::Path => "Quick Open",
-                WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => "Search",
+            .map_or(nexus_i18n::tr("Search"), |mode| match mode {
+                WorkspaceSearchMode::Path => nexus_i18n::tr("Quick Open"),
+                WorkspaceSearchMode::Content | WorkspaceSearchMode::Combined => {
+                    nexus_i18n::tr("Search")
+                }
             });
         let session_starting = self.session_bootstrap_phase.is_pending();
         let show_run_command_placeholder = interactive
@@ -20457,7 +20639,7 @@ impl PaneView {
                                         .line_height(input_line_height)
                                         .text_color(Palette::faint())
                                         .child(if session_starting {
-                                            "Type while shell starts"
+                                            nexus_i18n::tr("Type while shell starts")
                                         } else {
                                             nexus_i18n::tr("Type a command")
                                         }),
@@ -20543,13 +20725,13 @@ impl PaneView {
                             .text_size(px(self.config.effective_terminal_font_size()))
                             .text_color(Palette::faint())
                             .child(if dormant {
-                                "Restored history"
+                                nexus_i18n::tr("Restored history")
                             } else if session_starting {
-                                "Starting shell…"
+                                nexus_i18n::tr("Starting shell…")
                             } else if classic_fallback_ready {
-                                "Classic terminal ready · type a command"
+                                nexus_i18n::tr("Classic terminal ready · type a command")
                             } else if terminal_failed {
-                                "Terminal is unavailable"
+                                nexus_i18n::tr("Terminal is unavailable")
                             } else {
                                 running_command_status()
                             }),
@@ -20644,16 +20826,18 @@ impl PaneView {
                     .ui
                     .run_label
                     .clone()
-                    .unwrap_or_else(|| "Run".to_owned());
+                    .unwrap_or_else(|| nexus_i18n::tr("Run").to_owned());
                 let drop_label = launch
                     .summary
                     .ui
                     .drop_label
                     .clone()
-                    .unwrap_or_else(|| "Drop files or folders here".to_owned());
+                    .unwrap_or_else(|| nexus_i18n::tr("Drop files or folders here").to_owned());
                 let argument_summary = if launch.summary.arguments.is_empty() {
-                    "Generic host launcher · paths and positional arguments are passed through"
-                        .to_owned()
+                    nexus_i18n::tr(
+                        "Generic host launcher · paths and positional arguments are passed through",
+                    )
+                    .to_owned()
                 } else {
                     launch
                         .summary
@@ -20661,20 +20845,28 @@ impl PaneView {
                         .iter()
                         .map(|argument| {
                             let kind = match argument.kind {
-                                SkillArgumentType::String => "string",
-                                SkillArgumentType::Path => "path",
-                                SkillArgumentType::File => "file",
-                                SkillArgumentType::Directory => "directory",
-                                SkillArgumentType::Integer => "integer",
-                                SkillArgumentType::Boolean => "boolean",
-                                SkillArgumentType::Enum => "enum",
+                                SkillArgumentType::String => nexus_i18n::tr("string"),
+                                SkillArgumentType::Path => nexus_i18n::tr("path"),
+                                SkillArgumentType::File => nexus_i18n::tr("file"),
+                                SkillArgumentType::Directory => nexus_i18n::tr("directory"),
+                                SkillArgumentType::Integer => nexus_i18n::tr("integer"),
+                                SkillArgumentType::Boolean => nexus_i18n::tr("boolean"),
+                                SkillArgumentType::Enum => nexus_i18n::tr("enum"),
                             };
                             format!(
                                 "{}: {}{}{}",
                                 argument.name,
                                 kind,
-                                if argument.required { " · required" } else { "" },
-                                if argument.multiple { " · multiple" } else { "" }
+                                if argument.required {
+                                    nexus_i18n::tr(" · required")
+                                } else {
+                                    ""
+                                },
+                                if argument.multiple {
+                                    nexus_i18n::tr(" · multiple")
+                                } else {
+                                    ""
+                                }
                             )
                         })
                         .collect::<Vec<_>>()
@@ -20715,9 +20907,9 @@ impl PaneView {
                                             .text_size(px(9.5))
                                             .text_color(Palette::accent())
                                             .child(if launch.summary.ui.enabled {
-                                                "Manifest-defined host UI"
+                                                nexus_i18n::tr("Manifest-defined host UI")
                                             } else {
-                                                "Standard host file launcher"
+                                                nexus_i18n::tr("Standard host file launcher")
                                             }),
                                     )
                                     .child(
@@ -20736,7 +20928,7 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child("Close")
+                                    .child(nexus_i18n::tr("Close"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dismiss_mini_app_panel(window, cx);
                                     })),
@@ -20814,7 +21006,7 @@ impl PaneView {
                                                     .cursor_pointer()
                                                     .text_size(px(10.0))
                                                     .text_color(Palette::danger())
-                                                    .child("Remove")
+                                                    .child(nexus_i18n::tr("Remove"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.remove_skill_gui_path(index, cx);
@@ -20903,7 +21095,7 @@ impl PaneView {
                                 )
                                 .child(action_button(
                                     "mini-app-submit-argument",
-                                    "Add",
+                                    nexus_i18n::tr("Add"),
                                     cx.listener(|this, _, window, cx| {
                                         this.add_skill_gui_argument(window, cx);
                                     }),
@@ -20925,7 +21117,7 @@ impl PaneView {
                                         this.child(
                                             action_button(
                                                 "mini-app-add-files",
-                                                "Add files…",
+                                                nexus_i18n::tr("Add files…"),
                                                 cx.listener(|this, _, window, cx| {
                                                     this.pick_skill_gui_paths(false, window, cx);
                                                 }),
@@ -20936,7 +21128,7 @@ impl PaneView {
                                         this.child(
                                             action_button(
                                                 "mini-app-add-folder",
-                                                "Add folder…",
+                                                nexus_i18n::tr("Add folder…"),
                                                 cx.listener(|this, _, window, cx| {
                                                     this.pick_skill_gui_paths(true, window, cx);
                                                 }),
@@ -20946,9 +21138,9 @@ impl PaneView {
                                     .child(action_button(
                                         "mini-app-add-argument",
                                         if launch.argument_editor_open {
-                                            "Cancel argument"
+                                            nexus_i18n::tr("Cancel argument")
                                         } else {
-                                            "Add argument"
+                                            nexus_i18n::tr("Add argument")
                                         },
                                         cx.listener(|this, _, window, cx| {
                                             this.toggle_skill_gui_argument_editor(window, cx);
@@ -20965,12 +21157,20 @@ impl PaneView {
                                             .text_size(px(9.5))
                                             .text_color(Palette::faint())
                                             .child(match (allow_multiple, argument_count) {
-                                                (true, 0) => {
-                                                    format!("{path_count} paths · multiple allowed")
-                                                }
-                                                (false, 0) => format!("{path_count} path"),
-                                                (_, count) => format!(
-                                                    "{path_count} paths · {count} arguments"
+                                                (true, 0) => nexus_i18n::tr_args(
+                                                    "{paths} paths · multiple allowed",
+                                                    &[("paths", &path_count.to_string())],
+                                                ),
+                                                (false, 0) => nexus_i18n::tr_args(
+                                                    "{paths} path",
+                                                    &[("paths", &path_count.to_string())],
+                                                ),
+                                                (_, count) => nexus_i18n::tr_args(
+                                                    "{paths} paths · {count} arguments",
+                                                    &[
+                                                        ("paths", &path_count.to_string()),
+                                                        ("count", &count.to_string()),
+                                                    ],
                                                 ),
                                             }),
                                     )
@@ -21007,7 +21207,10 @@ impl PaneView {
                             div()
                                 .text_size(px(9.5))
                                 .text_color(Palette::faint())
-                                .child(format!("Validating manifest, package hash and dependencies · {id}")),
+                                .child(nexus_i18n::tr_args(
+                                    "Validating manifest, package hash and dependencies · {id}",
+                                    &[("id", &id)],
+                                )),
                         ),
                 )
                 .into_any_element(),
@@ -21020,26 +21223,28 @@ impl PaneView {
                     div()
                         .flex()
                         .flex_col()
-                        .child(format!("Running {name}"))
+                        .child(nexus_i18n::tr_args("Running {name}", &[("name", &name)]))
                         .child(
                             div()
                                 .text_size(px(9.5))
                                 .text_color(Palette::faint())
-                                .child("Fresh bounded Luau VM · manifest-declared binaries · permissions on first use"),
+                                .child(nexus_i18n::tr("Fresh bounded Luau VM · manifest-declared binaries · permissions on first use")),
                         ),
                 )
                 .into_any_element(),
             MiniAppPanelState::Permission { name, prompt } => {
                 let request = &prompt.request;
                 let permission_title = match request.kind {
-                    PermissionRequestKind::WorkspaceWrite => "Write in current directory",
+                    PermissionRequestKind::WorkspaceWrite => {
+                        nexus_i18n::tr("Write in current directory")
+                    }
                     PermissionRequestKind::OutsidePath {
                         access: FileAccessKind::Read,
-                    } => "Read outside current directory",
+                    } => nexus_i18n::tr("Read outside current directory"),
                     PermissionRequestKind::OutsidePath {
                         access: FileAccessKind::Write,
-                    } => "Write outside current directory",
-                    PermissionRequestKind::Network => "Network access",
+                    } => nexus_i18n::tr("Write outside current directory"),
+                    PermissionRequestKind::Network => nexus_i18n::tr("Network access"),
                 };
                 let arguments = (!request.arguments.is_empty()).then(|| {
                     let mut value = request.arguments.join(" ");
@@ -21057,7 +21262,10 @@ impl PaneView {
                         div()
                             .text_size(px(12.5))
                             .text_color(Palette::foreground())
-                            .child(format!("{name} requests permission")),
+                            .child(nexus_i18n::tr_args(
+                                "{name} requests permission",
+                                &[("name", &name)],
+                            )),
                     )
                     .child(
                         div()
@@ -21083,7 +21291,10 @@ impl PaneView {
                                 )
                                 .text_size(px(9.5))
                                 .text_color(Palette::muted())
-                                .child(format!("Resource: {resource}")),
+                                .child(nexus_i18n::tr_args(
+                                    "Resource: {resource}",
+                                    &[("resource", &resource)],
+                                )),
                         )
                     })
                     .when_some(request.binary.clone(), |this, binary| {
@@ -21091,7 +21302,10 @@ impl PaneView {
                             div()
                                 .text_size(px(9.5))
                                 .text_color(Palette::muted())
-                                .child(format!("Declared binary: {binary}")),
+                                .child(nexus_i18n::tr_args(
+                                    "Declared binary: {binary}",
+                                    &[("binary", &binary)],
+                                )),
                         )
                     })
                     .when_some(arguments, |this, arguments| {
@@ -21109,9 +21323,12 @@ impl PaneView {
                         div()
                             .text_size(px(9.0))
                             .text_color(Palette::faint())
-                            .child(format!(
-                                "Package {} · manifest ceiling {:?} · this action only",
-                                request.package_id, request.manifest_max_level
+                            .child(nexus_i18n::tr_args(
+                                "Package {package} · manifest ceiling {level} · this action only",
+                                &[
+                                    ("package", &request.package_id),
+                                    ("level", &format!("{:?}", request.manifest_max_level)),
+                                ],
                             )),
                     )
                     .child(
@@ -21130,7 +21347,7 @@ impl PaneView {
                                     .px_3()
                                     .py_1()
                                     .text_size(px(10.0))
-                                    .child("Deny")
+                                    .child(nexus_i18n::tr("Deny"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.deny_pending_skill(window, cx);
                                     })),
@@ -21147,7 +21364,7 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::foreground())
-                                    .child("Allow once")
+                                    .child(nexus_i18n::tr("Allow once"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.approve_pending_skill(window, cx);
                                     })),
@@ -21173,19 +21390,28 @@ impl PaneView {
                     .iter()
                     .take(12)
                     .map(|process| {
-                        let status = if process.success { "ok" } else { "failed" };
-                        format!(
-                            "{status} · {} · {} ms · exit {:?}",
-                            process.program,
-                            process.duration.as_millis(),
-                            process.exit_code
+                        let status = if process.success {
+                            nexus_i18n::tr("ok")
+                        } else {
+                            nexus_i18n::tr("failed")
+                        };
+                        nexus_i18n::tr_args(
+                            "{status} · {program} · {duration} ms · exit {exit}",
+                            &[
+                                ("status", status),
+                                ("program", &process.program),
+                                ("duration", &process.duration.as_millis().to_string()),
+                                ("exit", &format!("{:?}", process.exit_code)),
+                            ],
                         )
                     })
                     .collect::<Vec<_>>();
                 let output_rows = result
                     .warnings
                     .iter()
-                    .map(|warning| format!("Warning: {warning}"))
+                    .map(|warning| {
+                        nexus_i18n::tr_args("Warning: {warning}", &[("warning", warning)])
+                    })
                     .chain(result.headings.iter().cloned())
                     .chain(result.markdown.iter().cloned())
                     .chain(result.stdout.iter().cloned())
@@ -21205,7 +21431,10 @@ impl PaneView {
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(Palette::foreground())
-                                    .child(format!("{} completed", result.package_name)),
+                                    .child(nexus_i18n::tr_args(
+                                        "{name} completed",
+                                        &[("name", &result.package_name)],
+                                    )),
                             )
                             .child(
                                 div()
@@ -21216,7 +21445,7 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child("Close")
+                                    .child(nexus_i18n::tr("Close"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dismiss_mini_app_panel(window, cx);
                                     })),
@@ -21226,11 +21455,13 @@ impl PaneView {
                         div()
                             .text_size(px(9.5))
                             .text_color(Palette::faint())
-                            .child(format!(
-                                "{} ms · VM peak {} KiB · {} process calls",
-                                result.duration.as_millis(),
-                                result.memory_bytes / 1024,
-                                result.processes.len()
+                            .child(nexus_i18n::tr_args(
+                                "{duration} ms · VM peak {peak} KiB · {calls} process calls",
+                                &[
+                                    ("duration", &result.duration.as_millis().to_string()),
+                                    ("peak", &(result.memory_bytes / 1024).to_string()),
+                                    ("calls", &result.processes.len().to_string()),
+                                ],
                             )),
                     )
                     .when_some(progress, |this, progress| {
@@ -21307,7 +21538,7 @@ impl PaneView {
                                     .py_1()
                                     .text_size(px(10.0))
                                     .text_color(Palette::muted())
-                                    .child("Close")
+                                    .child(nexus_i18n::tr("Close"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dismiss_mini_app_panel(window, cx);
                                     })),
@@ -21343,7 +21574,10 @@ impl PaneView {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(Palette::danger())
-                                .child(format!("{name} failed")),
+                                .child(nexus_i18n::tr_args(
+                                    "{name} failed",
+                                    &[("name", &name)],
+                                )),
                         )
                         .child(
                             div()
@@ -21353,7 +21587,7 @@ impl PaneView {
                                 .px_2()
                                 .py_1()
                                 .text_size(px(10.0))
-                                .child("Close")
+                                .child(nexus_i18n::tr("Close"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.dismiss_mini_app_panel(window, cx);
                                 })),
@@ -21394,13 +21628,16 @@ impl PaneView {
                     .border_color(Palette::border())
                     .text_size(px(9.0))
                     .text_color(Palette::faint())
-                    .child(format!(
-                        "Completion block: {} · Settings → General → Mini-app completion blocks",
-                        if self.config.skills.emit_completion_block {
-                            "On"
-                        } else {
-                            "Off"
-                        }
+                    .child(nexus_i18n::tr_args(
+                        "Completion block: {state} · Settings → General → Mini-app completion blocks",
+                        &[(
+                            "state",
+                            if self.config.skills.emit_completion_block {
+                                nexus_i18n::tr("On")
+                            } else {
+                                nexus_i18n::tr("Off")
+                            },
+                        )],
                     )),
             )
     }
@@ -21441,9 +21678,9 @@ impl PaneView {
             && !workspace_search_query_empty
         {
             Some(if overlay.picker.loading {
-                "Searching\u{2026}"
+                nexus_i18n::tr("Searching…")
             } else {
-                "No matching files"
+                nexus_i18n::tr("No matching files")
             })
         } else {
             None
@@ -21458,7 +21695,7 @@ impl PaneView {
         ) && overlay.picker.ranked.is_empty()
             && !overlay.picker.loading
         {
-            Some("No matches")
+            Some(nexus_i18n::tr("No matches"))
         } else {
             None
         };
@@ -21841,25 +22078,25 @@ impl PaneView {
             .as_ref()
             .is_some_and(|preview| !preview.is_directory && !preview.full_lines.is_empty());
         let preview_status = preview.as_ref().map_or_else(
-            || "File statistics unavailable".to_owned(),
+            || nexus_i18n::tr("File statistics unavailable").to_owned(),
             |preview| workspace_search_preview_status(preview),
         );
         let preview_mode_label = if full_file_visible {
-            "Full file"
+            nexus_i18n::tr("Full file")
         } else if selected_is_directory {
-            "Directory"
+            nexus_i18n::tr("Directory")
         } else if preview
             .as_ref()
             .is_some_and(|preview| preview.matched_by_path)
         {
-            "Path result"
+            nexus_i18n::tr("Path result")
         } else {
-            "Matched context"
+            nexus_i18n::tr("Matched context")
         };
         let query = review.query.clone();
         let selected = entries.get(selected_index).cloned();
         let selected_context = selected.as_ref().map_or_else(
-            || "No result".to_owned(),
+            || nexus_i18n::tr("No result").to_owned(),
             |entry| {
                 let location = match (entry.line, entry.column) {
                     (Some(line), Some(column)) => format!(":{line}:{column}"),
@@ -21869,9 +22106,13 @@ impl PaneView {
                 format!("{}{location}", entry.relative_path.display())
             },
         );
-        let search_context_label = format!(
-            "Search · {query} · {selected_context} · {} files",
-            entries.len()
+        let search_context_label = nexus_i18n::tr_args(
+            "Search · {query} · {context} · {count} files",
+            &[
+                ("query", &query),
+                ("context", &selected_context),
+                ("count", &entries.len().to_string()),
+            ],
         );
 
         let preview_body: AnyElement = if !self.config.workspace_search.show_preview {
@@ -21883,7 +22124,9 @@ impl PaneView {
                 .p_8()
                 .text_size(px(11.0))
                 .text_color(Palette::muted())
-                .child("File preview is disabled in Review & search settings")
+                .child(nexus_i18n::tr(
+                    "File preview is disabled in Review & search settings",
+                ))
                 .into_any_element()
         } else if preview_loading {
             div()
@@ -21895,7 +22138,7 @@ impl PaneView {
                 .text_size(px(11.0))
                 .text_color(Palette::muted())
                 .child(Spinner::new())
-                .child("Loading search context…")
+                .child(nexus_i18n::tr("Loading search context…"))
                 .into_any_element()
         } else if let Some(error) = preview_error {
             div()
@@ -21928,7 +22171,7 @@ impl PaneView {
                 .justify_center()
                 .text_size(px(11.0))
                 .text_color(Palette::muted())
-                .child("Select a result")
+                .child(nexus_i18n::tr("Select a result"))
                 .into_any_element()
         };
 
@@ -22005,14 +22248,14 @@ impl PaneView {
                             .gap_1()
                             .child(action_button(
                                 "workspace-search-review-open-file",
-                                "Open",
+                                nexus_i18n::tr("Open"),
                                 cx.listener(|this, _, _, cx| {
                                     this.open_workspace_search_review_target(cx);
                                 }),
                             ))
                             .child(action_button(
                                 "workspace-search-review-reveal-file",
-                                "Folder",
+                                nexus_i18n::tr("Folder"),
                                 cx.listener(|this, _, _, cx| {
                                     this.reveal_workspace_search_review_target(cx);
                                 }),
@@ -22020,7 +22263,11 @@ impl PaneView {
                             .when(can_show_full_file, |this| {
                                 this.child(action_button(
                                     "workspace-search-review-toggle-full-file",
-                                    if full_file_visible { "Matches" } else { "Full" },
+                                    if full_file_visible {
+                                        nexus_i18n::tr("Matches")
+                                    } else {
+                                        nexus_i18n::tr("Full")
+                                    },
                                     cx.listener(|this, _, _, cx| {
                                         this.toggle_workspace_search_review_full_file(cx);
                                     }),
@@ -22028,7 +22275,7 @@ impl PaneView {
                             })
                             .child(action_button(
                                 "workspace-search-review-close",
-                                "Esc",
+                                nexus_i18n::tr("Esc"),
                                 cx.listener(|this, _, window, cx| {
                                     this.close_workspace_search_review(window, cx);
                                 }),
@@ -22066,10 +22313,10 @@ impl PaneView {
                                         .border_color(Palette::border())
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
-                                        .child("Search results")
+                                        .child(nexus_i18n::tr("Search results"))
                                         .child(action_button(
                                             "workspace-search-review-hide-files",
-                                            "Hide ◀",
+                                            nexus_i18n::tr("Hide ◀"),
                                             cx.listener(|this, _, _, cx| {
                                                 this.toggle_workspace_search_review_files(cx);
                                             }),
@@ -22090,8 +22337,13 @@ impl PaneView {
                                             |(index, entry)| {
                                                 let selected = index == selected_index;
                                                 let line_label = entry.line.map_or_else(
-                                                    || "name/path match".to_owned(),
-                                                    |line| format!("line {line}"),
+                                                    || nexus_i18n::tr("name/path match").to_owned(),
+                                                    |line| {
+                                                        nexus_i18n::tr_args(
+                                                            "line {line}",
+                                                            &[("line", &line.to_string())],
+                                                        )
+                                                    },
                                                 );
                                                 div()
                                                     .id(("workspace-search-review-result", index))
@@ -22175,7 +22427,7 @@ impl PaneView {
                                 .pt_2()
                                 .child(action_button(
                                     "workspace-search-review-show-files",
-                                    "▶",
+                                    nexus_i18n::tr("▶"),
                                     cx.listener(|this, _, _, cx| {
                                         this.toggle_workspace_search_review_files(cx);
                                     }),
@@ -22244,7 +22496,7 @@ impl PaneView {
                     .as_ref()
                     .map(|root| root.display().to_string())
             })
-            .unwrap_or_else(|| "Git repository".to_owned());
+            .unwrap_or_else(|| nexus_i18n::tr("Git repository").to_owned());
         let summary = snapshot.as_ref().map(|snapshot| snapshot.summary);
         let warning = snapshot
             .as_ref()
@@ -22264,29 +22516,30 @@ impl PaneView {
         let diff_rows = self.git_review_render_rows.clone();
 
         let diff_view: AnyElement = match selected_file.as_ref() {
-            Some(file) if file.binary => div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .min_h(px(220.0))
-                .gap_2()
-                .text_color(Palette::muted())
-                .child(
-                    div()
-                        .text_size(px(26.0))
-                        .text_color(Palette::faint())
-                        .child("◇"),
-                )
-                .child("Binary file changed")
-                .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(Palette::faint())
-                        .child("Text diff is intentionally not generated for binary content."),
-                )
-                .into_any_element(),
+            Some(file) if file.binary => {
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .min_h(px(220.0))
+                    .gap_2()
+                    .text_color(Palette::muted())
+                    .child(
+                        div()
+                            .text_size(px(26.0))
+                            .text_color(Palette::faint())
+                            .child("◇"),
+                    )
+                    .child(nexus_i18n::tr("Binary file changed"))
+                    .child(div().text_size(px(9.5)).text_color(Palette::faint()).child(
+                        nexus_i18n::tr(
+                            "Text diff is intentionally not generated for binary content.",
+                        ),
+                    ))
+                    .into_any_element()
+            }
             Some(_) if diff_rows.is_empty() => div()
                 .flex()
                 .flex_1()
@@ -22294,7 +22547,7 @@ impl PaneView {
                 .justify_center()
                 .text_size(px(11.0))
                 .text_color(Palette::muted())
-                .child("No textual hunks for this file")
+                .child(nexus_i18n::tr("No textual hunks for this file"))
                 .into_any_element(),
             Some(_) => match snapshot.clone() {
                 Some(snapshot_for_rows) => {
@@ -22400,7 +22653,7 @@ impl PaneView {
                 .justify_center()
                 .text_size(px(11.0))
                 .text_color(Palette::muted())
-                .child("Select a changed file")
+                .child(nexus_i18n::tr("Select a changed file"))
                 .into_any_element(),
         };
 
@@ -22447,7 +22700,7 @@ impl PaneView {
                         )
                         .child(action_button(
                             "git-review-open-file",
-                            "Open file",
+                            nexus_i18n::tr("Open file"),
                             cx.listener(move |this, _, _, cx| {
                                 let path = this
                                     .controller
@@ -22460,10 +22713,15 @@ impl PaneView {
                                         open_target_local(&path, TargetLocation::default())
                                             .map_or_else(
                                                 |error| error,
-                                                |()| "Opening changed file".to_owned(),
+                                                |()| {
+                                                    nexus_i18n::tr("Opening changed file")
+                                                        .to_owned()
+                                                },
                                             )
                                     }
-                                    None => "Repository root is unavailable".to_owned(),
+                                    None => {
+                                        nexus_i18n::tr("Repository root is unavailable").to_owned()
+                                    }
                                 });
                                 cx.notify();
                             }),
@@ -22515,7 +22773,7 @@ impl PaneView {
                                 div()
                                     .text_size(px(14.0))
                                     .text_color(Palette::foreground())
-                                    .child("Git Review"),
+                                    .child(nexus_i18n::tr("Git Review")),
                             )
                             .child(
                                 div()
@@ -22538,15 +22796,23 @@ impl PaneView {
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(Palette::muted())
-                                        .child(format!(
-                                            "{} files · +{} / -{}",
-                                            summary.files, summary.additions, summary.deletions
+                                        .child(nexus_i18n::tr_args(
+                                            "{files} files · +{additions} / -{deletions}",
+                                            &[
+                                                ("files", &summary.files.to_string()),
+                                                ("additions", &summary.additions.to_string()),
+                                                ("deletions", &summary.deletions.to_string()),
+                                            ],
                                         )),
                                 )
                             })
                             .child(action_button(
                                 "git-review-refresh",
-                                if loading { "Refreshing…" } else { "Refresh" },
+                                if loading {
+                                    nexus_i18n::tr("Refreshing…")
+                                } else {
+                                    nexus_i18n::tr("Refresh")
+                                },
                                 cx.listener(move |this, _, window, cx| {
                                     if let Some(root) =
                                         this.controller.git_context.repository_root.clone()
@@ -22558,7 +22824,7 @@ impl PaneView {
                             ))
                             .child(action_button(
                                 "git-review-close",
-                                "Esc · Close",
+                                nexus_i18n::tr("Esc · Close"),
                                 cx.listener(|this, _, _, cx| this.close_git_review(cx)),
                             )),
                     ),
@@ -22634,7 +22900,7 @@ impl PaneView {
                                 .text_size(px(11.0))
                                 .text_color(Palette::muted())
                                 .child(Spinner::new())
-                                .child("Loading repository changes…"),
+                                .child(nexus_i18n::tr("Loading repository changes…")),
                         )
                     })
                     .when_some(error, |this, error| {
@@ -22659,7 +22925,7 @@ impl PaneView {
                                 .justify_center()
                                 .text_size(px(12.0))
                                 .text_color(Palette::muted())
-                                .child("No changes in this Git Review mode"),
+                                .child(nexus_i18n::tr("No changes in this Git Review mode")),
                         )
                     })
                     .when(!files.is_empty(), |this| {
@@ -22688,10 +22954,13 @@ impl PaneView {
                                             .border_color(Palette::border())
                                             .text_size(px(10.0))
                                             .text_color(Palette::muted())
-                                            .child(format!("Files ({})", files.len()))
+                                            .child(nexus_i18n::tr_args(
+                                                "Files ({count})",
+                                                &[("count", &files.len().to_string())],
+                                            ))
                                             .child(action_button(
                                                 "git-review-hide-files",
-                                                "Hide ◀",
+                                                nexus_i18n::tr("Hide ◀"),
                                                 cx.listener(|this, _, _, cx| {
                                                     this.toggle_git_review_files(cx);
                                                 }),
@@ -22787,7 +23056,7 @@ impl PaneView {
                                     .pt_2()
                                     .child(action_button(
                                         "git-review-show-files",
-                                        "▶",
+                                        nexus_i18n::tr("▶"),
                                         cx.listener(|this, _, _, cx| {
                                             this.toggle_git_review_files(cx);
                                         }),
@@ -23101,7 +23370,7 @@ fn render_timeline_virtual_block_header(
     let status_text = virtual_block_status_text(record);
     let duration = record
         .duration_ms
-        .map_or_else(|| "running".to_owned(), format_duration);
+        .map_or_else(|| nexus_i18n::tr("running").to_owned(), format_duration);
     let cwd = record
         .cwd_before
         .as_ref()
@@ -23287,9 +23556,24 @@ fn render_timeline_virtual_block_header(
                                 .line_height(status_height)
                                 .text_color(Palette::muted())
                                 .child(if record.is_running() {
-                                    format!("{cwd}  ·  {status_text}{diagnostics}")
+                                    nexus_i18n::tr_args(
+                                        "{cwd}  ·  {status}{diagnostics}",
+                                        &[
+                                            ("cwd", &cwd),
+                                            ("status", &status_text),
+                                            ("diagnostics", &diagnostics),
+                                        ],
+                                    )
                                 } else {
-                                    format!("{cwd}  ·  {duration}  ·  {status_text}{diagnostics}")
+                                    nexus_i18n::tr_args(
+                                        "{cwd}  ·  {duration}  ·  {status}{diagnostics}",
+                                        &[
+                                            ("cwd", &cwd),
+                                            ("duration", &duration),
+                                            ("status", &status_text),
+                                            ("diagnostics", &diagnostics),
+                                        ],
+                                    )
                                 }),
                         ),
                 )
@@ -25138,20 +25422,26 @@ fn render_timeline_virtual_block_footer(
     let retained_after = block.output_total_lines.saturating_sub(retained_end);
     let mut details = Vec::new();
     if block.filter_query.is_none() && retained_before > 0 {
-        details.push(format!(
-            "{retained_before} older lines are outside the transcript retention limit"
+        details.push(nexus_i18n::tr_args(
+            "{count} older lines are outside the transcript retention limit",
+            &[("count", &retained_before.to_string())],
         ));
     }
     if block.filter_query.is_none() && retained_after > 0 {
-        details.push(format!(
-            "{retained_after} older lines are available on scroll"
+        details.push(nexus_i18n::tr_args(
+            "{count} older lines are available on scroll",
+            &[("count", &retained_after.to_string())],
         ));
     }
     if record.flags.output_truncated_after {
-        details.push("Output ended beyond the configured retention limit".to_owned());
+        details
+            .push(nexus_i18n::tr("Output ended beyond the configured retention limit").to_owned());
     }
     if block.collapsed {
-        details.push(format!("{} output lines collapsed", block.output.len()));
+        details.push(nexus_i18n::tr_args(
+            "{count} output lines collapsed",
+            &[("count", &block.output.len().to_string())],
+        ));
     }
     let details = details.join(" · ");
     let has_details = !details.is_empty();
@@ -25630,18 +25920,24 @@ fn completed_exit_color(exit_code: Option<i32>) -> gpui::Rgba {
 
 fn virtual_block_status_text(block: &BlockRecord) -> String {
     let status = match block.status {
-        BlockStatus::Completed => block
-            .exit_code
-            .map_or_else(|| "done".to_owned(), |code| format!("exit {code}")),
-        BlockStatus::Running => "running".to_owned(),
-        BlockStatus::RunningUnconfirmed => "running · metadata unconfirmed".to_owned(),
-        BlockStatus::Submitted => "submitted".to_owned(),
-        BlockStatus::Cancelled => "cancelled".to_owned(),
-        BlockStatus::Interrupted => "interrupted".to_owned(),
-        BlockStatus::FailedToSubmit => "submit failed".to_owned(),
+        BlockStatus::Completed => block.exit_code.map_or_else(
+            || nexus_i18n::tr("done").to_owned(),
+            |code| nexus_i18n::tr_args("exit {code}", &[("code", &code.to_string())]),
+        ),
+        BlockStatus::Running => nexus_i18n::tr("running").to_owned(),
+        BlockStatus::RunningUnconfirmed => {
+            nexus_i18n::tr("running · metadata unconfirmed").to_owned()
+        }
+        BlockStatus::Submitted => nexus_i18n::tr("submitted").to_owned(),
+        BlockStatus::Cancelled => nexus_i18n::tr("cancelled").to_owned(),
+        BlockStatus::Interrupted => nexus_i18n::tr("interrupted").to_owned(),
+        BlockStatus::FailedToSubmit => nexus_i18n::tr("submit failed").to_owned(),
     };
     if block.flags.desynchronized {
-        format!("{status} · integration desynchronized")
+        nexus_i18n::tr_args(
+            "{status} · integration desynchronized",
+            &[("status", &status)],
+        )
     } else {
         status
     }
@@ -25657,11 +25953,11 @@ fn render_workspace_search_preview(
 ) -> AnyElement {
     let relative_path = preview.relative_path.display().to_string();
     let name_match_label = if preview.is_directory {
-        "Directory found by name"
+        nexus_i18n::tr("Directory found by name")
     } else if preview.matched_by_path {
-        "File found by name"
+        nexus_i18n::tr("File found by name")
     } else {
-        "No readable content matches"
+        nexus_i18n::tr("No readable content matches")
     };
     let warning = preview.warning.clone();
 
@@ -25772,7 +26068,13 @@ fn render_workspace_search_preview(
                         .font_family(font_family.clone())
                         .text_size(px(9.5))
                         .text_color(Palette::accent())
-                        .child(format!("@@ lines {}–{} @@", hunk.start_line, hunk.end_line)),
+                        .child(nexus_i18n::tr_args(
+                            "@@ lines {start}–{end} @@",
+                            &[
+                                ("start", &hunk.start_line.to_string()),
+                                ("end", &hunk.end_line.to_string()),
+                            ],
+                        )),
                 )
                 .children(hunk.lines.iter().enumerate().map(|(line_index, line)| {
                     let matched = !line.match_ranges.is_empty();
@@ -26254,7 +26556,10 @@ fn render_git_review_row_wrapped(
             .font_family(font_family)
             .text_size(px(10.0))
             .text_color(Palette::warning())
-            .child(format!("Showing {shown} of {total} diff lines"))
+            .child(nexus_i18n::tr_args(
+                "Showing {shown} of {total} diff lines",
+                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+            ))
             .into_any_element(),
         GitReviewRenderRow::SplitLine { .. } => div().into_any_element(),
     }
@@ -26471,7 +26776,10 @@ fn render_git_review_row(
             .font_family(font_family)
             .text_size(px(10.0))
             .text_color(Palette::warning())
-            .child(format!("Showing {shown} of {total} diff lines"))
+            .child(nexus_i18n::tr_args(
+                "Showing {shown} of {total} diff lines",
+                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+            ))
             .into_any_element(),
     }
 }
@@ -26915,26 +27223,38 @@ fn render_shell_command_preview(command: String, font_family: SharedString) -> i
 }
 
 fn history_item(entry: HistoryEntry) -> OverlayItem {
-    let secondary = format!(
-        "{} · {} · {} ms · {}×",
-        entry.cwd.as_ref().map_or_else(
-            || "unknown CWD".to_owned(),
-            |path| path.display().to_string(),
-        ),
-        entry
-            .git_branch
-            .clone()
-            .unwrap_or_else(|| "no branch".to_owned()),
-        entry.duration_ms.unwrap_or_default(),
-        entry.repeated_count,
+    let secondary = nexus_i18n::tr_args(
+        "{cwd} · {branch} · {duration} ms · {repeats}×",
+        &[
+            (
+                "cwd",
+                &entry.cwd.as_ref().map_or_else(
+                    || nexus_i18n::tr("unknown CWD").to_owned(),
+                    |path| path.display().to_string(),
+                ),
+            ),
+            (
+                "branch",
+                &entry
+                    .git_branch
+                    .clone()
+                    .unwrap_or_else(|| nexus_i18n::tr("no branch").to_owned()),
+            ),
+            (
+                "duration",
+                &entry.duration_ms.unwrap_or_default().to_string(),
+            ),
+            ("repeats", &entry.repeated_count.to_string()),
+        ],
     );
     OverlayItem {
         id: entry.id.to_string(),
         primary: history_display_command(&entry.command),
         secondary,
-        badge: entry
-            .exit_code
-            .map_or_else(|| "Nexus".to_owned(), |code| format!("Nexus · exit {code}")),
+        badge: entry.exit_code.map_or_else(
+            || nexus_i18n::tr("Nexus").to_owned(),
+            |code| nexus_i18n::tr_args("Nexus · exit {code}", &[("code", &code.to_string())]),
+        ),
         badge_tone: OverlayBadgeTone::Neutral,
         payload: OverlayPayload::History(entry),
     }
@@ -26950,7 +27270,7 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
         .path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("shell history");
+        .unwrap_or_else(|| nexus_i18n::tr("shell history"));
     OverlayItem {
         id: format!(
             "shell:{}:{}:{}",
@@ -26959,7 +27279,13 @@ fn shell_history_item(entry: ShellHistoryEntry) -> OverlayItem {
             entry.line_number
         ),
         primary: history_display_command(&entry.command),
-        secondary: format!("{} · line {}", file_name, entry.line_number),
+        secondary: nexus_i18n::tr_args(
+            "{file} · line {line}",
+            &[
+                ("file", file_name),
+                ("line", &entry.line_number.to_string()),
+            ],
+        ),
         badge: format!("{} · L{}", source.label(), entry.line_number),
         badge_tone,
         payload: OverlayPayload::ShellHistory(entry),
@@ -27033,7 +27359,12 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
             .arg("-e")
             .arg(script)
             .output()
-            .map_err(|error| format!("could not launch the macOS file picker: {error}"))?;
+            .map_err(|error| {
+                nexus_i18n::tr_args(
+                    "could not launch the macOS file picker: {error}",
+                    &[("error", &error.to_string())],
+                )
+            })?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -27054,9 +27385,12 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
         } else {
             command.arg("--multiple").arg("--separator=\n");
         }
-        let output = command
-            .output()
-            .map_err(|error| format!("could not launch zenity: {error}"))?;
+        let output = command.output().map_err(|error| {
+            nexus_i18n::tr_args(
+                "could not launch zenity: {error}",
+                &[("error", &error.to_string())],
+            )
+        })?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -27078,7 +27412,12 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
         let output = nexus_process::silent_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
-            .map_err(|error| format!("could not launch the Windows file picker: {error}"))?;
+            .map_err(|error| {
+                nexus_i18n::tr_args(
+                    "could not launch the Windows file picker: {error}",
+                    &[("error", &error.to_string())],
+                )
+            })?;
         if !output.status.success() {
             return Ok(Vec::new());
         }
@@ -27091,7 +27430,10 @@ fn choose_local_skill_paths(directories: bool) -> Result<Vec<PathBuf>, String> {
     }
 
     #[allow(unreachable_code)]
-    Err("native file picking is not implemented for this platform; drag paths into the form instead".to_owned())
+    Err(nexus_i18n::tr(
+        "native file picking is not implemented for this platform; drag paths into the form instead",
+    )
+    .to_owned())
 }
 
 /// A cleared query must clear the rows at once; a real query keeps the previous rows visible
@@ -27672,9 +28014,9 @@ fn skill_gui_arguments(
                     if let Some(default) = declaration.default.as_ref() {
                         arguments.push(default.clone());
                     } else if declaration.required {
-                        return Err(format!(
-                            "{} requires one or more values for {}",
-                            summary.name, declaration.name
+                        return Err(nexus_i18n::tr_args(
+                            "{name} requires one or more values for {argument}",
+                            &[("name", &summary.name), ("argument", &declaration.name)],
                         ));
                     }
                 }
@@ -27693,14 +28035,14 @@ fn skill_gui_arguments(
             } else if let Some(default) = declaration.default.as_ref() {
                 arguments.push(default.clone());
             } else if declaration.required {
-                return Err(format!(
-                    "{} requires a value for {}",
-                    summary.name, declaration.name
+                return Err(nexus_i18n::tr_args(
+                    "{name} requires a value for {argument}",
+                    &[("name", &summary.name), ("argument", &declaration.name)],
                 ));
             } else if scalar_cursor < scalar_arguments.len() {
-                return Err(format!(
-                    "Add a path for optional argument {} before supplying later positional arguments",
-                    declaration.name
+                return Err(nexus_i18n::tr_args(
+                    "Add a path for optional argument {argument} before supplying later positional arguments",
+                    &[("argument", &declaration.name)],
                 ));
             }
             continue;
@@ -27710,9 +28052,9 @@ fn skill_gui_arguments(
             let remaining = &scalar_arguments[scalar_cursor..];
             if remaining.is_empty() {
                 if declaration.required {
-                    return Err(format!(
-                        "{} requires one or more values for {}",
-                        summary.name, declaration.name
+                    return Err(nexus_i18n::tr_args(
+                        "{name} requires one or more values for {argument}",
+                        &[("name", &summary.name), ("argument", &declaration.name)],
                     ));
                 }
             } else {
@@ -27728,30 +28070,31 @@ fn skill_gui_arguments(
         } else if let Some(default) = declaration.default.as_ref() {
             arguments.push(default.clone());
         } else if declaration.required {
-            return Err(format!(
-                "{} requires a value for {}",
-                summary.name, declaration.name
+            return Err(nexus_i18n::tr_args(
+                "{name} requires a value for {argument}",
+                &[("name", &summary.name), ("argument", &declaration.name)],
             ));
         } else if path_cursor < paths.len() {
-            return Err(format!(
-                "Supply optional argument {} before adding later path arguments",
-                declaration.name
+            return Err(nexus_i18n::tr_args(
+                "Supply optional argument {argument} before adding later path arguments",
+                &[("argument", &declaration.name)],
             ));
         }
     }
 
     if path_cursor < paths.len() {
-        return Err(format!(
-            "{} accepts fewer path arguments than the {} selected paths",
-            summary.name,
-            paths.len()
+        return Err(nexus_i18n::tr_args(
+            "{name} accepts fewer path arguments than the {count} selected paths",
+            &[("name", &summary.name), ("count", &paths.len().to_string())],
         ));
     }
     if scalar_cursor < scalar_arguments.len() {
-        return Err(format!(
-            "{} accepts fewer non-file arguments than the {} supplied values",
-            summary.name,
-            scalar_arguments.len()
+        return Err(nexus_i18n::tr_args(
+            "{name} accepts fewer non-file arguments than the {count} supplied values",
+            &[
+                ("name", &summary.name),
+                ("count", &scalar_arguments.len().to_string()),
+            ],
         ));
     }
     Ok(arguments)
@@ -27775,11 +28118,13 @@ fn validate_gui_path_argument(
     if matches_kind {
         Ok(())
     } else {
-        Err(format!(
-            "{} argument {} does not accept {}",
-            summary.name,
-            declaration.name,
-            path.display()
+        Err(nexus_i18n::tr_args(
+            "{name} argument {argument} does not accept {path}",
+            &[
+                ("name", &summary.name),
+                ("argument", &declaration.name),
+                ("path", &path.display().to_string()),
+            ],
         ))
     }
 }
@@ -27793,25 +28138,38 @@ fn build_workspace_search_preview(
     context_lines: u32,
     max_file_bytes: u64,
 ) -> Result<WorkspaceSearchPreview, String> {
-    let canonical_root = fs::canonicalize(root)
-        .map_err(|error| format!("Could not resolve search root {}: {error}", root.display()))?;
+    let canonical_root = fs::canonicalize(root).map_err(|error| {
+        nexus_i18n::tr_args(
+            "Could not resolve search root {root}: {error}",
+            &[
+                ("root", &root.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        )
+    })?;
     let candidate = canonical_root.join(relative_path);
     let canonical_target = fs::canonicalize(&candidate).map_err(|error| {
-        format!(
-            "Could not resolve search result {}: {error}",
-            relative_path.display()
+        nexus_i18n::tr_args(
+            "Could not resolve search result {path}: {error}",
+            &[
+                ("path", &relative_path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
         )
     })?;
     if !canonical_target.starts_with(&canonical_root) {
-        return Err(format!(
-            "Search result resolves outside the workspace: {}",
-            relative_path.display()
+        return Err(nexus_i18n::tr_args(
+            "Search result resolves outside the workspace: {path}",
+            &[("path", &relative_path.display().to_string())],
         ));
     }
     let metadata = fs::metadata(&canonical_target).map_err(|error| {
-        format!(
-            "Could not inspect search result {}: {error}",
-            relative_path.display()
+        nexus_i18n::tr_args(
+            "Could not inspect search result {path}: {error}",
+            &[
+                ("path", &relative_path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
         )
     })?;
     let extension = relative_path
@@ -27834,9 +28192,9 @@ fn build_workspace_search_preview(
         });
     }
     if !metadata.is_file() {
-        return Err(format!(
-            "Search result is not a regular file: {}",
-            relative_path.display()
+        return Err(nexus_i18n::tr_args(
+            "Search result is not a regular file: {path}",
+            &[("path", &relative_path.display().to_string())],
         ));
     }
     let matched_by_path = matches.iter().all(|entry| entry.line.is_none());
@@ -27851,17 +28209,22 @@ fn build_workspace_search_preview(
             total_characters: None,
             extension,
             first_match_line_index: None,
-            warning: Some(format!(
-                "Preview skipped because the file is {} bytes; the configured limit is {} bytes.",
-                metadata.len(),
-                max_file_bytes
+            warning: Some(nexus_i18n::tr_args(
+                "Preview skipped because the file is {size} bytes; the configured limit is {limit} bytes.",
+                &[
+                    ("size", &metadata.len().to_string()),
+                    ("limit", &max_file_bytes.to_string()),
+                ],
             )),
         });
     }
     let bytes = fs::read(&canonical_target).map_err(|error| {
-        format!(
-            "Could not read search result {}: {error}",
-            relative_path.display()
+        nexus_i18n::tr_args(
+            "Could not read search result {path}: {error}",
+            &[
+                ("path", &relative_path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
         )
     })?;
     if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
@@ -27875,13 +28238,15 @@ fn build_workspace_search_preview(
             total_characters: None,
             extension,
             first_match_line_index: None,
-            warning: Some("Binary content is not rendered in Search Review.".to_owned()),
+            warning: Some(
+                nexus_i18n::tr("Binary content is not rendered in Search Review.").to_owned(),
+            ),
         });
     }
     let text = String::from_utf8(bytes).map_err(|_| {
-        format!(
-            "Search result is not valid UTF-8 and cannot be previewed: {}",
-            relative_path.display()
+        nexus_i18n::tr_args(
+            "Search result is not valid UTF-8 and cannot be previewed: {path}",
+            &[("path", &relative_path.display().to_string())],
         )
     })?;
     let total_characters = text.chars().count();
@@ -27989,17 +28354,25 @@ fn build_workspace_search_preview(
 
 fn workspace_search_preview_status(preview: &WorkspaceSearchPreview) -> String {
     if preview.is_directory {
-        return "Directory".to_owned();
+        return nexus_i18n::tr("Directory").to_owned();
     }
-    let extension = preview
-        .extension
-        .as_deref()
-        .map_or_else(|| "no extension".to_owned(), |value| format!(".{value}"));
+    let extension = preview.extension.as_deref().map_or_else(
+        || nexus_i18n::tr("no extension").to_owned(),
+        |value| format!(".{value}"),
+    );
     match (preview.total_lines, preview.total_characters) {
-        (Some(lines), Some(characters)) => {
-            format!("{lines} lines · {characters} characters · {extension}")
-        }
-        _ => format!("Text statistics unavailable · {extension}"),
+        (Some(lines), Some(characters)) => nexus_i18n::tr_args(
+            "{lines} lines · {characters} characters · {extension}",
+            &[
+                ("lines", &lines.to_string()),
+                ("characters", &characters.to_string()),
+                ("extension", &extension),
+            ],
+        ),
+        _ => nexus_i18n::tr_args(
+            "Text statistics unavailable · {extension}",
+            &[("extension", &extension)],
+        ),
     }
 }
 
@@ -28059,34 +28432,59 @@ fn skill_item(summary: SkillSummary) -> OverlayItem {
         summary.minimum_argument_count,
         summary.maximum_argument_count,
     ) {
-        (0, None) => "0+ args".to_owned(),
-        (minimum, None) => format!("{minimum}+ args"),
-        (1, Some(1)) => "1 arg".to_owned(),
-        (minimum, Some(maximum)) if minimum == maximum => format!("{maximum} args"),
-        (minimum, Some(maximum)) => format!("{minimum}–{maximum} args"),
+        (0, None) => nexus_i18n::tr("0+ args").to_owned(),
+        (minimum, None) => {
+            nexus_i18n::tr_args("{minimum}+ args", &[("minimum", &minimum.to_string())])
+        }
+        (1, Some(1)) => nexus_i18n::tr("1 arg").to_owned(),
+        (minimum, Some(maximum)) if minimum == maximum => {
+            nexus_i18n::tr_args("{maximum} args", &[("maximum", &maximum.to_string())])
+        }
+        (minimum, Some(maximum)) => nexus_i18n::tr_args(
+            "{minimum}–{maximum} args",
+            &[
+                ("minimum", &minimum.to_string()),
+                ("maximum", &maximum.to_string()),
+            ],
+        ),
     };
     let validation = if summary.error_count > 0 {
-        format!(" · {} validation errors", summary.error_count)
+        nexus_i18n::tr_args(
+            " · {count} validation errors",
+            &[("count", &summary.error_count.to_string())],
+        )
     } else if summary.warning_count > 0 {
-        format!(" · {} warnings", summary.warning_count)
+        nexus_i18n::tr_args(
+            " · {count} warnings",
+            &[("count", &summary.warning_count.to_string())],
+        )
     } else {
         String::new()
     };
     let required = if summary.minimum_argument_count == 0 {
         String::new()
     } else {
-        format!(" · {} required", summary.minimum_argument_count)
+        nexus_i18n::tr_args(
+            " · {count} required",
+            &[("count", &summary.minimum_argument_count.to_string())],
+        )
     };
     let package_kind = match summary.kind {
-        PackageKind::MiniApp => "Mini-app",
-        PackageKind::AgentSkill => "AI skill",
+        PackageKind::MiniApp => nexus_i18n::tr("Mini-app"),
+        PackageKind::AgentSkill => nexus_i18n::tr("AI skill"),
     };
     OverlayItem {
         id: summary.id.clone(),
         primary: summary.name.clone(),
-        secondary: format!(
-            "{package_kind} · v{} · {}{required}{validation}",
-            summary.version, summary.description
+        secondary: nexus_i18n::tr_args(
+            "{kind} · v{version} · {description}{required}{validation}",
+            &[
+                ("kind", package_kind),
+                ("version", &summary.version),
+                ("description", &summary.description),
+                ("required", &required),
+                ("validation", &validation),
+            ],
         ),
         badge,
         badge_tone: if summary.runnable {
@@ -28611,7 +29009,7 @@ impl PaneView {
             }
         };
         self.status_message = Some(match result {
-            Ok(()) => "Opening output target".to_owned(),
+            Ok(()) => nexus_i18n::tr("Opening output target").to_owned(),
             Err(error) => error,
         });
         self.hovered_output_target = None;
@@ -28941,27 +29339,31 @@ fn transcript_segment_style(
 
 fn output_target_open_label(target: &OutputTargetCandidate) -> &'static str {
     match &target.kind {
-        OutputTargetKind::Uri(_) => "Open link",
-        OutputTargetKind::Path { .. } => "Open file",
+        OutputTargetKind::Uri(_) => nexus_i18n::tr("Open link"),
+        OutputTargetKind::Path { .. } => nexus_i18n::tr("Open file"),
     }
 }
 
 fn output_target_copy_label(target: &OutputTargetCandidate) -> &'static str {
     match &target.kind {
-        OutputTargetKind::Uri(_) => "Copy link",
-        OutputTargetKind::Path { .. } => "Copy path",
+        OutputTargetKind::Uri(_) => nexus_i18n::tr("Copy link"),
+        OutputTargetKind::Path { .. } => nexus_i18n::tr("Copy path"),
     }
 }
 
 fn output_target_hint(target: &OutputTargetCandidate) -> String {
     match &target.kind {
-        OutputTargetKind::Uri(_) => "⌘ Click to open link".to_owned(),
+        OutputTargetKind::Uri(_) => nexus_i18n::tr("⌘ Click to open link").to_owned(),
         OutputTargetKind::Path { line, column, .. } => match (line, column) {
-            (Some(line), Some(column)) => {
-                format!("⌘ Click to open file at {line}:{column}")
-            }
-            (Some(line), None) => format!("⌘ Click to open file at line {line}"),
-            _ => "⌘ Click to open file".to_owned(),
+            (Some(line), Some(column)) => nexus_i18n::tr_args(
+                "⌘ Click to open file at {line}:{column}",
+                &[("line", &line.to_string()), ("column", &column.to_string())],
+            ),
+            (Some(line), None) => nexus_i18n::tr_args(
+                "⌘ Click to open file at line {line}",
+                &[("line", &line.to_string())],
+            ),
+            _ => nexus_i18n::tr("⌘ Click to open file").to_owned(),
         },
     }
 }
@@ -28981,16 +29383,18 @@ fn resolve_local_output_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 
 fn resolve_remote_output_path(raw: &str, cwd: Option<&Path>) -> Result<String, String> {
     if raw.starts_with("~/") {
-        return Err(
-            "Remote home-relative paths need a verified absolute remote directory".to_owned(),
-        );
+        return Err(nexus_i18n::tr(
+            "Remote home-relative paths need a verified absolute remote directory",
+        )
+        .to_owned());
     }
     let path = PathBuf::from(raw);
     let resolved = if path.is_absolute() {
         path
     } else {
         let cwd = cwd.ok_or_else(|| {
-            "Cannot resolve remote relative path because the block CWD is unknown".to_owned()
+            nexus_i18n::tr("Cannot resolve remote relative path because the block CWD is unknown")
+                .to_owned()
         })?;
         cwd.join(path)
     };
@@ -28999,7 +29403,7 @@ fn resolve_remote_output_path(raw: &str, cwd: Option<&Path>) -> Result<String, S
 
 fn open_uri_with_system(uri: &str) -> Result<(), String> {
     if !nexus_intelligence::uri_scheme_allowed(uri) {
-        return Err("The output link uses a blocked URI scheme".to_owned());
+        return Err(nexus_i18n::tr("The output link uses a blocked URI scheme").to_owned());
     }
     #[cfg(target_os = "macos")]
     let mut command = {
@@ -29019,10 +29423,12 @@ fn open_uri_with_system(uri: &str) -> Result<(), String> {
         command.args(["/C", "start", "", uri]);
         command
     };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open output link: {error}"))
+    command.spawn().map(|_| ()).map_err(|error| {
+        nexus_i18n::tr_args(
+            "Could not open output link: {error}",
+            &[("error", &error.to_string())],
+        )
+    })
 }
 
 fn block_exit_failed(status: BlockStatus, exit_code: Option<i32>) -> bool {
@@ -30685,7 +31091,7 @@ fn format_duration(milliseconds: u64) -> String {
 }
 
 fn running_command_status() -> &'static str {
-    "Command is running… Press Ctrl+C to stop"
+    nexus_i18n::tr("Command is running… Press Ctrl+C to stop")
 }
 
 /// Deadline for the one-shot bootstrap watchdog.

@@ -33,6 +33,18 @@ TR_CALL = re.compile(
 # translatable id; the same applies to the settings navigation labels.
 COMMAND_LABEL = re.compile(r'command!\(\s*"[^"]*",\s*"((?:[^"\\]|\\.)*)"')
 SECTION_LABEL = re.compile(r'\(Self::\w+,\s*"((?:[^"\\]|\\.)*)"\)')
+# Settings search rows and session menus store labels as data and translate at render time.
+SEARCH_TITLE = re.compile(
+    r'SettingsSearchEntry\s*\{[^}]*?\btitle:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL
+)
+SEARCH_KEYWORDS = re.compile(
+    r'SettingsSearchEntry\s*\{[^}]*?\bkeywords:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL
+)
+SHORTCUT_LABEL = re.compile(r'shortcut!\(\s*"[^"]*",\s*"((?:[^"\\]|\\.)*)"')
+SHORTCUT_GROUP = re.compile(
+    r'shortcut!\(\s*"[^"]*",\s*"[^"]*",\s*"((?:[^"\\]|\\.)*)"'
+)
+SESSION_MENU_LABEL = re.compile(r'session_menu_row\(\s*"[^"]*",\s*"((?:[^"\\]|\\.)*)"')
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 LOCALE_NAMES = {"ru": "Русский"}
 
@@ -64,7 +76,18 @@ def scan_ids() -> set[str]:
                 ids.add(rust_string_literal(match.group(1)))
             for match in SECTION_LABEL.finditer(text):
                 ids.add(rust_string_literal(match.group(1)))
-    return ids
+            for pattern in (
+                SEARCH_TITLE,
+                SEARCH_KEYWORDS,
+                SHORTCUT_LABEL,
+                SHORTCUT_GROUP,
+                SESSION_MENU_LABEL,
+            ):
+                for match in pattern.finditer(text):
+                    ids.add(rust_string_literal(match.group(1)))
+    # Unit tests use deliberately absent ids to prove the English fallback. They are not UI
+    # copy and must never be added to the shipped catalog.
+    return {message_id for message_id in ids if not message_id.startswith("test-only:")}
 
 
 def load_catalog(path: Path) -> tuple[dict[str, str], list[str]]:
