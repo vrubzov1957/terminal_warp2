@@ -2836,6 +2836,73 @@ def iteration_169_followup_contracts() -> None:
         fail("iteration-169 follow-up contract: ADR-0088 disappeared")
 
 
+def iteration_173_contracts() -> None:
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(encoding="utf-8", errors="replace")
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    openssh = (ROOT / "crates/nexus-ssh/src/openssh.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    service = (ROOT / "crates/nexus-ssh/src/service.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    build_info = (ROOT / "crates/nexus-ui/src/build_info.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    build_script = (ROOT / "crates/nexus-ui/build.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    for path in (
+        "docs/adr/0092-direct-openssh-sessions-without-controlmaster.md",
+        "docs/adr/0093-build-identity-is-stamped-at-package-time.md",
+        "docs/adr/0094-pane-header-freezes-one-state-per-motion.md",
+    ):
+        if not (ROOT / path).is_file():
+            fail(f"iteration-173 contract: ADR disappeared ({path!r})")
+    for marker in (
+        "fn block_menu_click_is_dismissal",
+        "const BLOCK_MENU_DISMISSAL_CLICK_WINDOW",
+        "TIMELINE_BOTTOM_AIR_ROWS: f32 = 0.0",
+        "fn block_menu_toggle_was_dismissal",
+    ):
+        if marker not in pane:
+            fail(f"iteration-173 contract: pane marker lost ({marker!r})")
+    # Both block-header renderers own a three-dot toggle (primary list and virtualized Blocks
+    # timeline); both must consume the same-click dismissal or one mode re-opens the menu.
+    if pane.count("block_menu_toggle_was_dismissal(") < 3:
+        fail("iteration-173 contract: a block-menu toggle lost its dismissal guard")
+    for marker in (
+        "fn freeze_pane_header_widths",
+        "let frozen_motion = frozen_width.is_some();",
+        "let layout_width = if frozen_width.is_some()",
+        "when(!frozen_motion, gpui::Styled::text_ellipsis)",
+        "when(!frozen_motion, gpui::Styled::text_ellipsis_start)",
+        "crate::build_info::modules_label",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-173 contract: workspace marker lost ({marker!r})")
+    for marker in (
+        "fn terminal_spec_for",
+        "fn direct_client_args",
+        "fn direct_terminal_spec",
+        "fn multiplexed(&self) -> bool",
+    ):
+        if marker not in openssh:
+            fail(f"iteration-173 contract: openssh marker lost ({marker!r})")
+    for marker in (
+        "fn missing_connection_error",
+        "discover_openssh(config.openssh_path.as_deref())",
+    ):
+        if marker not in service:
+            fail(f"iteration-173 contract: service marker lost ({marker!r})")
+    for marker in ("fn build_info", "fn commit_label", "fn modules_label", "fn package_form"):
+        if marker not in build_info:
+            fail(f"iteration-173 contract: build_info marker lost ({marker!r})")
+    if "NEXUS_BUILD_TIMESTAMP" not in build_script:
+        fail("iteration-173 contract: build script no longer stamps the package time")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2877,6 +2944,7 @@ def main() -> int:
     iteration_170_contracts()
     iteration_171_contracts()
     iteration_172_contracts()
+    iteration_173_contracts()
     iteration_169_followup_contracts()
     packaging_contracts()
     rust_source_sanity()

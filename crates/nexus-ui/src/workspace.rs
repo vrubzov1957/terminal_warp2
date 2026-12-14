@@ -725,6 +725,16 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         section: SettingsSection::About,
+        title: "Build",
+        keywords: "commit hash date timestamp profile target package",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::About,
+        title: "Modules",
+        keywords: "features side panel skills mascot cactus ghostty",
+    },
+    SettingsSearchEntry {
+        section: SettingsSection::About,
         title: "UI runtime",
         keywords: "rust gpui",
     },
@@ -5175,7 +5185,7 @@ impl WorkspaceView {
             Err(error) => {
                 self.push_toast(
                     "Could not check OpenSSH",
-                    format!("{error}. Install OpenSSH and make sure `ssh` is on PATH."),
+                    format!("The SSH capability worker is unavailable: {error}"),
                     NotificationLevel::Warning,
                     None,
                 );
@@ -5203,12 +5213,27 @@ impl WorkspaceView {
                         }
                     }
                     Ok(Err(error)) => {
-                        this.push_toast(
-                            "OpenSSH client not found",
-                            format!("{error}. Install OpenSSH and make sure `ssh` is on PATH."),
-                            NotificationLevel::Error,
-                            None,
-                        );
+                        // Only a discovery failure means the client is missing. Any other startup
+                        // problem (socket directory, worker state) must not tell the user to
+                        // install a client that is already answering `ssh`.
+                        let message = error.to_string();
+                        if message.contains("unable to locate") {
+                            this.push_toast(
+                                "OpenSSH client not found",
+                                format!(
+                                    "{message}. Install OpenSSH and make sure `ssh` is on PATH."
+                                ),
+                                NotificationLevel::Error,
+                                None,
+                            );
+                        } else {
+                            this.push_toast(
+                                "Could not check OpenSSH",
+                                message,
+                                NotificationLevel::Warning,
+                                None,
+                            );
+                        }
                     }
                     Err(_) => {
                         this.push_toast(
@@ -9848,11 +9873,15 @@ impl WorkspaceView {
 
     /// Capture the header width that stays fixed for one geometry motion.
     ///
-    /// Existing panes keep their pre-motion width: the header is laid out at that width (and
-    /// clipped by the moving card) for the whole motion, then re-lays out once when the motion
-    /// settles. A pane born by the motion (a split's new leaf) has no pre-motion width, so it takes
-    /// its settled rectangle width from the tree instead: it fades in fully formed and never gains
-    /// chips while expanding. Both paths change in exactly one step.
+    /// Every pane, including the one being closed, freezes at its **settled** rectangle: the split
+    /// tree already holds the post-motion flexes when this runs, so the header decides once which
+    /// chips and whether the path fit the width the pane will have. The moving card clips that
+    /// fixed header while it grows or shrinks; nothing about the header is recomputed per frame.
+    ///
+    /// Freezing the pre-motion width instead made a split's shrinking pane keep its wide chrome,
+    /// then snap to the narrow state when the spring settled — the state the user saw changing in
+    /// steps during the animation. The live bounds are only used as a fallback for a pane the
+    /// settled tree cannot place (for example a leaf that is already outside the visible tab).
     fn freeze_pane_header_widths(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -9864,15 +9893,11 @@ impl WorkspaceView {
             .panes()
             .into_iter()
             .filter_map(|(pane_id, _)| {
-                bounds
-                    .get(&pane_id)
-                    .map(|bounds| bounds.size.width)
-                    .or_else(|| {
-                        settled
-                            .iter()
-                            .find(|(id, _)| *id == pane_id)
-                            .map(|(_, rect)| px(rect.width))
-                    })
+                settled
+                    .iter()
+                    .find(|(id, _)| *id == pane_id)
+                    .map(|(_, rect)| px(rect.width))
+                    .or_else(|| bounds.get(&pane_id).map(|bounds| bounds.size.width))
                     .map(|width| (pane_id, width))
             })
             .collect();
@@ -16104,22 +16129,26 @@ impl WorkspaceView {
         // Width cascade. The same thresholds drive active, hovered and inactive headers, so a
         // narrow pane never gains a chip or button on hover and never loses the close button off
         // the right edge. Values are scaled with the interface zoom.
-        // The fit cascade freezes at the pre-motion width for the whole geometry motion, while the
-        // header itself is laid out at the card's live width so its right side stays attached to
-        // the card edge as the card grows. A pane born by a split has no pre-motion width; it is
-        // frozen at its settled width, so it fades in fully formed instead of gaining chips as it
-        // expands. Both paths change in exactly one step, when the motion settles.
+        //
+        // During a split/close motion the header is laid out at its **settled** width for every
+        // frame: the card is what moves and clips it. Tracking the live card width instead made
+        // the title, path and chip row reflow a little on every frame — the "text compacts while
+        // animating" report — and every reflow re-runs text truncation, which shapes the string
+        // per character. One fixed layout per motion also makes the visible state (which chips,
+        // path or no path) change exactly once, at the start, like the terminal geometry that is
+        // published before the first animated frame.
         let live_width = header_width.or_else(|| {
             self.pane_bounds
                 .borrow()
                 .get(&pane_id)
                 .map(|bounds| bounds.size.width)
         });
+        let frozen_motion = frozen_width.is_some();
         let pane_width = frozen_width.or(live_width).map_or(0.0, f32::from);
-        let layout_width = match (frozen_width, live_width) {
-            (Some(frozen), Some(live)) => Some(frozen.max(live)),
-            (Some(frozen), None) => Some(frozen),
-            (None, live) => live,
+        let layout_width = if frozen_width.is_some() {
+            frozen_width
+        } else {
+            live_width
         };
         let fit = pane_header_fit(pane_width, zoom);
         let show_prompt = fit.prompt;
@@ -16299,7 +16328,7 @@ impl WorkspaceView {
                             .flex_shrink(1.0)
                             .min_w_0()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .when(!frozen_motion, gpui::Styled::text_ellipsis)
                             .whitespace_nowrap()
                             .child(title),
                     )
@@ -16311,8 +16340,10 @@ impl WorkspaceView {
                                 .min_w_0()
                                 .overflow_hidden()
                                 // A long cwd must keep its tail readable; clipping the end hides
-                                // the folder the user is actually in.
-                                .text_ellipsis_start()
+                                // the folder the user is actually in. During a motion the frozen
+                                // fit already decided whether the path is shown; clipping it with
+                                // the real ellipsis waits for the settle frame.
+                                .when(!frozen_motion, gpui::Styled::text_ellipsis_start)
                                 .text_color(Palette::faint())
                                 .when(!remote, |this| {
                                     this.cursor_pointer()
@@ -21857,34 +21888,53 @@ impl WorkspaceView {
                 ),
             SettingsSection::KeyboardShortcuts => header
                 .child(self.render_shortcut_settings(scale, cx)),
-            SettingsSection::About => header
-                .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
-                .child(setting_value_row("Version", env!("CARGO_PKG_VERSION").to_owned()))
-                .child(setting_value_row("UI runtime", "Rust + GPUI".to_owned()))
-                .child(setting_value_row(
-                    "VT engine",
-                    format!(
-                        "{} · libghostty-vt {}",
-                        self.config.terminal.vt_engine.label(),
-                        if cfg!(feature = "vt-ghostty") {
-                            "linked"
-                        } else {
-                            "not in this build"
-                        }
-                    ),
-                ))
-                .child(
-                    div()
-                        .mt_5()
-                        .rounded_2xl()
-                        .border_1()
-                        .border_color(Palette::border())
-                        .bg(Palette::surface())
-                        .p_4()
-                        .text_size(px(10.5))
-                        .text_color(Palette::muted())
-                        .child("Local-first terminal UI. Git Review stays useful when AI is disabled."),
-                ),
+            SettingsSection::About => {
+                let build = crate::build_info::build_info();
+                header
+                    .child(setting_value_row("Application", "Nexus Terminal".to_owned()))
+                    .child(setting_value_row("Version", build.version.to_owned()))
+                    .child(setting_value_row(
+                        "Build",
+                        crate::build_info::commit_label(build),
+                    ))
+                    .child(setting_value_row("Built", build.built_at.to_owned()))
+                    .child(setting_value_row(
+                        "Profile",
+                        crate::build_info::profile_label(build),
+                    ))
+                    .child(setting_value_row(
+                        "Modules",
+                        crate::build_info::modules_label(build),
+                    ))
+                    .child(setting_value_row("Package", build.form.clone()))
+                    .child(setting_value_row("UI runtime", "Rust + GPUI".to_owned()))
+                    .child(setting_value_row(
+                        "VT engine",
+                        format!(
+                            "{} · libghostty-vt {}",
+                            self.config.terminal.vt_engine.label(),
+                            if cfg!(feature = "vt-ghostty") {
+                                "linked"
+                            } else {
+                                "not in this build"
+                            }
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .mt_5()
+                            .rounded_2xl()
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::surface())
+                            .p_4()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child(
+                                "Local-first terminal UI. Git Review stays useful when AI is disabled.",
+                            ),
+                    )
+            }
         };
 
         div()

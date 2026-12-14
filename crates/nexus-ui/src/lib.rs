@@ -1,4 +1,5 @@
 mod actions;
+pub mod build_info;
 mod desktop_notifications;
 mod diagnostics;
 mod font_fallback_map;

@@ -1026,10 +1026,10 @@ const TIMELINE_OUTPUT_HORIZONTAL_PADDING_AT_100_PCT_PX: f32 = 10.0;
 
 /// Breathing room between the bottom-pinned last output row and the composer.
 ///
-/// Expressed as a fraction of the terminal row, not as a fixed pixel value: the timeline is
-/// laid out on the same row grid as the PTY, so half a row of air keeps line-oriented scrolling
-/// and the `rows = floor(height / row)` contract intact at every font size and zoom.
-const TIMELINE_BOTTOM_AIR_ROWS: f32 = 0.5;
+/// Retained as an explicit zero for the line-scroll contract: the row quantisation itself is the
+/// only remaining gap. The half-row band that used to sit here made smooth scrolling stop a few
+/// pixels above the composer, which read as a clipped terminal (iteration 173).
+const TIMELINE_BOTTOM_AIR_ROWS: f32 = 0.0;
 const TERMINAL_COLUMN_HYSTERESIS_PX: f32 = 1.0;
 /// Startup PTY geometry settles in a few quick steps (first measure, the real window frame,
 /// scrollbar appearance). Warp never reshapes history per settle step, and reshaping per
@@ -4958,6 +4958,41 @@ struct BlockMenuState {
     output_target: Option<OutputTargetMenu>,
 }
 
+/// The click that closed the block menu, remembered for the rest of that click sequence.
+///
+/// The deferred dismiss layer is painted above the block header, so a second click on the ⋮
+/// button reaches the layer first: it closes the menu on mouse-down, and the following click is
+/// hit-tested against the button again, where an already-empty `open_block_menu` used to mean
+/// "open". Comparing the dismissal position (same click, same pixels) lets the toggle recognise
+/// its own closing click without a time window that could swallow a real reopen.
+#[derive(Clone, Debug, PartialEq)]
+struct BlockMenuDismissal {
+    block_id: BlockId,
+    position: Point<Pixels>,
+    at: Instant,
+}
+
+/// How long a dismissal stays attributable to its own click sequence.
+const BLOCK_MENU_DISMISSAL_CLICK_WINDOW: Duration = Duration::from_millis(400);
+/// Same-click positions can differ by sub-pixel rounding between the layer and the button.
+const BLOCK_MENU_DISMISSAL_POSITION_TOLERANCE: f32 = 2.0;
+
+/// Whether a recorded dismissal belongs to this ⋮ click.
+///
+/// A same-click dismissal is the same block, the same pointer position (within sub-pixel rounding)
+/// and immediately recent. The toggle consumes it once, so a later click that happens to land on
+/// the same pixel still opens the menu.
+fn block_menu_click_is_dismissal(
+    dismissal: &BlockMenuDismissal,
+    block_id: BlockId,
+    position: Point<Pixels>,
+) -> bool {
+    dismissal.block_id == block_id
+        && dismissal.at.elapsed() <= BLOCK_MENU_DISMISSAL_CLICK_WINDOW
+        && dismissal.position.relative_to(&position).magnitude()
+            <= f64::from(BLOCK_MENU_DISMISSAL_POSITION_TOLERANCE)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OutputTargetMenu {
     candidate: OutputTargetCandidate,
@@ -5388,6 +5423,8 @@ pub struct PaneView {
     /// handle from inside its own poll.
     timeline_autoscroll_active: bool,
     open_block_menu: Option<BlockMenuState>,
+    /// The dismissal produced by the current click, consumed by the ⋮ toggle.
+    block_menu_dismissal: Option<BlockMenuDismissal>,
     hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
@@ -6228,6 +6265,7 @@ impl PaneView {
             timeline_autoscroll_task: None,
             timeline_autoscroll_active: false,
             open_block_menu: None,
+            block_menu_dismissal: None,
             hovered_output_target: None,
             clipboard_confirmation: None,
             pending_history_delete: None,
@@ -15075,6 +15113,39 @@ impl PaneView {
         }
     }
 
+    /// Close the block menu and remember which click did it.
+    ///
+    /// Returns whether a menu was actually open, so callers keep their existing `cx.notify` rules.
+    fn dismiss_block_menu(&mut self, position: Point<Pixels>) -> bool {
+        let Some(open) = self.open_block_menu.take() else {
+            return false;
+        };
+        self.block_menu_dismissal = Some(BlockMenuDismissal {
+            block_id: open.block_id,
+            position,
+            at: Instant::now(),
+        });
+        true
+    }
+
+    /// Whether this ⋮ click is the very click that just dismissed the menu.
+    ///
+    /// The dismiss layer sits above the header, so the closing click is hit-tested twice: once on
+    /// the layer (mouse-down) and once on the button (click). Without this check the button saw a
+    /// closed menu and re-opened it, which made the second click look like a re-open instead of a
+    /// close. The consumed dismissal is single-use, and a real later click has a different position
+    /// or arrives after the window, so it never gets swallowed.
+    fn block_menu_toggle_was_dismissal(
+        &mut self,
+        block_id: BlockId,
+        position: Point<Pixels>,
+    ) -> bool {
+        let Some(dismissal) = self.block_menu_dismissal.take() else {
+            return false;
+        };
+        block_menu_click_is_dismissal(&dismissal, block_id, position)
+    }
+
     fn select_all_timeline_text(&mut self, cx: &mut Context<Self>) -> bool {
         let transcript = Arc::new(self.timeline_transcript());
         if transcript.text.is_empty() {
@@ -17642,9 +17713,11 @@ impl PaneView {
         // Rex-style whole-row contract for line scrolling: the list viewport is sized to an
         // integer number of terminal rows and the sub-row remainder becomes blank air above
         // the composer. No item can then be cut horizontally, and the wheel step stays aligned
-        // to the same grid. Smooth mode keeps the fractional viewport.
+        // to the same grid. Smooth mode keeps the fractional viewport. There is deliberately no
+        // extra air band: the viewport reaches the composer border, so the last output row is not
+        // cut a few pixels short of it (iteration 173).
         let list_row_height = self.timeline_row_height();
-        let list_bottom_air = px((f32::from(list_row_height) * TIMELINE_BOTTOM_AIR_ROWS).max(4.0));
+        let list_bottom_air = px((f32::from(list_row_height) * TIMELINE_BOTTOM_AIR_ROWS).max(0.0));
         let list_bottom_padding =
             if self.config.terminal.scroll_mode == nexus_domain::config::ScrollMode::Line {
                 self.timeline_container_height
@@ -17687,7 +17760,7 @@ impl PaneView {
                 }
                 if event.button == MouseButton::Left {
                     let hit_block = this.timeline_block_at_virtual_position(event.position);
-                    let menu_closed = this.open_block_menu.take().is_some();
+                    let menu_closed = this.dismiss_block_menu(event.position);
                     let selection_cleared = if hit_block.is_none()
                         && (!this.selected_blocks.is_empty() || this.focused_block.is_some())
                     {
@@ -17963,17 +18036,19 @@ impl PaneView {
                             .inset_0()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_block_menu = None;
-                                    cx.notify();
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    if this.dismiss_block_menu(event.position) {
+                                        cx.notify();
+                                    }
                                 }),
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_block_menu = None;
-                                    cx.notify();
+                                    if this.dismiss_block_menu(event.position) {
+                                        cx.notify();
+                                    }
                                 }),
                             ),
                     )
@@ -18107,7 +18182,7 @@ impl PaneView {
                         let hit_block = this
                             .timeline_block_at_position(event.position)
                             .map(|(block_id, _)| block_id);
-                        let menu_closed = this.open_block_menu.take().is_some();
+                        let menu_closed = this.dismiss_block_menu(event.position);
                         let selection_cleared = if hit_block.is_none()
                             && (!this.selected_blocks.is_empty() || this.focused_block.is_some())
                         {
@@ -18234,14 +18309,16 @@ impl PaneView {
                             .id("block-menu-dismiss-layer")
                             .absolute()
                             .inset_0()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.open_block_menu = None;
-                                cx.notify();
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                if this.dismiss_block_menu(event.position) {
+                                    cx.notify();
+                                }
                             }))
-                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.open_block_menu = None;
-                                cx.notify();
+                                if this.dismiss_block_menu(event.position) {
+                                    cx.notify();
+                                }
                             })),
                     )
                     .with_priority(100),
@@ -18622,6 +18699,16 @@ impl PaneView {
                                         cx.stop_propagation();
                                     }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        // The same click that closed the menu (through the
+                                        // dismiss layer above this button) must not open it
+                                        // again. Consume that dismissal and stay closed.
+                                        if this.block_menu_toggle_was_dismissal(
+                                            id,
+                                            window.mouse_position(),
+                                        ) {
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.prepare_block_context_selection(id);
                                         let menu = BlockMenuState {
                                             block_id: id,
@@ -23355,6 +23442,16 @@ fn render_timeline_virtual_block_header(
                                 .on_click(window.listener_for(
                                     &pane_for_menu,
                                     move |this, _, window, cx| {
+                                        // Same-click dismissal from the deferred layer above the
+                                        // header: consume it once so the closing click does not
+                                        // immediately re-open the menu.
+                                        if this.block_menu_toggle_was_dismissal(
+                                            id,
+                                            window.mouse_position(),
+                                        ) {
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.prepare_block_context_selection(id);
                                         let menu = BlockMenuState {
                                             block_id: id,

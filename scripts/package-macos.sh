@@ -73,6 +73,11 @@ fi
 # Ship the Ghostty engine: stage the signed universal xcframework and compile the feature so
 # `default_vt_engine()` selects Ghostty. The alacritty path stays compiled as the fallback.
 export NEXUS_LIBGHOSTTY_VT=1
+# Stamp the About screen with the moment this package was assembled. The build script also
+# derives the commit from the checkout; the timestamp and the package form cannot come from
+# the sources because a reused target directory would keep an older compilation time.
+export NEXUS_BUILD_TIMESTAMP="${NEXUS_BUILD_TIMESTAMP:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+export NEXUS_BUILD_FORM="${NEXUS_BUILD_FORM:-macOS app bundle}"
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 "$ROOT/scripts/cargo-nexus.sh" build -p nexus-daemon --release --features vt-ghostty
 # The CLI is a thin client of the daemon; it ships in both bundle locations: next to the GUI (for

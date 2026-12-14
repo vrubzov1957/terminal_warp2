@@ -337,6 +337,26 @@ impl SshService {
     }
 }
 
+/// Why a remote-file request has no master connection.
+///
+/// Direct (non-multiplexed) sessions, which is what a Windows OpenSSH client gets, cannot reuse
+/// the pane's authentication for SFTP, so the message names that instead of the generic
+/// "host is not connected" that would read like a UI bug.
+fn missing_connection_error(broker: Option<&ConnectionBroker>) -> String {
+    broker.map_or_else(
+        || "SSH runtime is unavailable".to_owned(),
+        |broker| {
+            if broker.multiplexed() {
+                "host is not connected".to_owned()
+            } else {
+                "this OpenSSH client cannot multiplex; remote file browsing needs a \
+                 ControlMaster-capable client"
+                    .to_owned()
+            }
+        },
+    )
+}
+
 // Worker entrypoint intentionally owns all thread-lifetime resources.
 #[allow(clippy::needless_pass_by_value)]
 fn run_worker(
@@ -463,14 +483,20 @@ fn run_worker(
                         .ok_or_else(|| anyhow::anyhow!("SSH host workspace is unavailable"))?
                         .get_host(id)?
                         .ok_or_else(|| anyhow::anyhow!("SSH host was not found"))?;
-                    let connection = broker
+                    let broker = broker
                         .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("SSH runtime is unavailable"))?
-                        .connect(&host)?;
+                        .ok_or_else(|| anyhow::anyhow!("SSH runtime is unavailable"))?;
+                    // A client without ControlMaster support cannot share an authenticated
+                    // master, so the pane runs its own ssh and authenticates in the terminal.
+                    let spec = if broker.multiplexed() {
+                        broker.connect(&host)?.terminal_spec()
+                    } else {
+                        broker.direct_terminal_spec(&host)
+                    };
                     if let Some(store) = store.as_mut() {
                         let _ = store.mark_connected(id);
                     }
-                    Ok(connection.terminal_spec())
+                    Ok(spec)
                 })();
                 if let Err(error) = &result {
                     let _ = event_tx.send(SshEvent::ConnectionStatus {
@@ -497,14 +523,15 @@ fn run_worker(
                 let connection = broker
                     .as_ref()
                     .and_then(|broker| broker.connection_for_host(host_id));
+                let connection_error = missing_connection_error(broker.as_ref());
                 let event_tx = event_tx.clone();
                 let reply_for_worker = reply.clone();
                 let spawn_result = thread::Builder::new()
                     .name(format!("nexus-sftp-list-{host_id}"))
                     .spawn(move || {
                         let result = (|| {
-                            let connection = connection
-                                .ok_or_else(|| anyhow::anyhow!("host is not connected"))?;
+                            let connection =
+                                connection.ok_or_else(|| anyhow::anyhow!("{connection_error}"))?;
                             let mut client = SftpClient::connect(&connection)?;
                             let entries = client.list_directory(&path)?;
                             let _ = event_tx.try_send(SshEvent::RemoteDirectory {
@@ -531,13 +558,14 @@ fn run_worker(
                 let connection = broker
                     .as_ref()
                     .and_then(|broker| broker.connection_for_host(host_id));
+                let connection_error = missing_connection_error(broker.as_ref());
                 let reply_for_worker = reply.clone();
                 let spawn_result = thread::Builder::new()
                     .name(format!("nexus-sftp-read-{host_id}"))
                     .spawn(move || {
                         let result = (|| {
-                            let connection = connection
-                                .ok_or_else(|| anyhow::anyhow!("host is not connected"))?;
+                            let connection =
+                                connection.ok_or_else(|| anyhow::anyhow!("{connection_error}"))?;
                             let mut client = SftpClient::connect(&connection)?;
                             client.read_small_file(&path, max_bytes)
                         })();
@@ -706,10 +734,12 @@ fn run_worker(
                 let _ = reply.send(result);
             }
             ServiceCommand::Capabilities(reply) => {
-                let result = broker
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("SSH runtime is unavailable"))
-                    .map(ConnectionBroker::capabilities);
+                // Probe the client even when the broker could not start, so the advisory names
+                // the real cause instead of "install OpenSSH" for every startup failure.
+                let result = broker.as_ref().map_or_else(
+                    || crate::openssh::discover_openssh(config.openssh_path.as_deref()),
+                    |broker| Ok(ConnectionBroker::capabilities(broker)),
+                );
                 let _ = reply.send(result);
             }
         }

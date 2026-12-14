@@ -61,162 +61,14 @@ pub(crate) struct MasterConnection {
 
 impl MasterConnection {
     pub fn terminal_spec(&self) -> SshTerminalSpec {
-        let mut args = vec![
-            OsString::from("-tt"),
-            OsString::from("-o"),
-            OsString::from("ControlMaster=no"),
-            OsString::from("-o"),
-            OsString::from("BatchMode=yes"),
-            OsString::from("-o"),
-            OsString::from("RequestTTY=force"),
-            OsString::from("-o"),
-            OsString::from("EscapeChar=none"),
-        ];
-        args.extend(control_client_args(&self.socket_path, &self.host));
-        args.push(OsString::from(self.host.target()));
-        let mut startup_output = self.connection_welcome.clone();
-        // Windows OpenSSH runs the remote command through PowerShell/cmd, so the POSIX Bash
-        // launcher below is not executable there. Do not send it at all: the channel would open
-        // and exit immediately, leaving a dead pane. Auto-detected Windows also falls back in
-        // `parse_bash_probe_output`, which rejects MINGW/MSYS/CYGWIN `uname`.
-        let enhanced_requested = self.host.remote_mode == RemoteMode::Enhanced;
-        let windows_host = self.host.platform == SshHostPlatform::Windows;
-        let (enhanced_requested, integration_detail) = if enhanced_requested && windows_host {
-            tracing::info!(
-                host_id = %self.host.id,
-                "Windows SSH host uses the classic terminal; enhanced Bash integration is unavailable"
-            );
-            (
-                false,
-                "Classic SSH: enhanced Bash integration is not available for Windows hosts"
-                    .to_owned(),
-            )
-        } else if enhanced_requested {
-            match self.probe_ephemeral_bash() {
-                Ok(probe) => {
-                    let probe_welcome_bytes = probe.startup_output.len();
-                    append_startup_output(&mut startup_output, &probe.startup_output);
-                    let launcher = ephemeral_bash_launcher(
-                        nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER,
-                    );
-                    tracing::info!(
-                        host_id = %self.host.id,
-                        bash_version = %probe.version,
-                        connection_welcome_bytes = self.connection_welcome.len(),
-                        probe_welcome_bytes,
-                        startup_output_bytes = startup_output.len(),
-                        "SSH enhanced Bash integration selected"
-                    );
-                    args.push(OsString::from(launcher));
-                    (
-                        true,
-                        format!("Enhanced Bash integration active (Bash {})", probe.version),
-                    )
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        host_id = %self.host.id,
-                        error = %error,
-                        "SSH enhanced integration unavailable; falling back to classic terminal"
-                    );
-                    (false, format!("Classic SSH fallback: {error}"))
-                }
-            }
-        } else {
-            tracing::info!(
-                host_id = %self.host.id,
-                "Classic SSH mode selected; enhanced rcfile integration was not requested"
-            );
-            (false, "Classic SSH mode selected; turn Blocks on for this host to use the native composer".to_owned())
-        };
-        SshTerminalSpec {
-            host: self.host.clone(),
-            connection_id: self.id,
-            executable: self.ssh.clone(),
-            args,
-            environment: Vec::new(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            startup_output,
-            enhanced_requested,
-            integration_detail,
-        }
-    }
-
-    fn probe_ephemeral_bash(&self) -> anyhow::Result<BashProbe> {
-        let mut command = nexus_process::silent_command(&self.ssh);
-        command
-            .args(control_client_args(&self.socket_path, &self.host))
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg(self.host.target())
-            .arg(ENHANCED_BASH_PROBE)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let mut stdout_reader = if let Some(pipe) = child.stdout.take() {
-            match spawn_bounded_capture_reader(
-                format!("nexus-ssh-probe-stdout-{}", self.host.id),
-                pipe,
-                PROBE_CAPTURE_LIMIT,
-            ) {
-                Ok(reader) => Some(reader),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error.into());
-                }
-            }
-        } else {
-            None
-        };
-        let mut stderr_reader = if let Some(pipe) = child.stderr.take() {
-            match spawn_bounded_capture_reader(
-                format!("nexus-ssh-probe-stderr-{}", self.host.id),
-                pipe,
-                PROBE_CAPTURE_LIMIT,
-            ) {
-                Ok(reader) => Some(reader),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = join_bounded_capture_reader(stdout_reader.take());
-                    return Err(error.into());
-                }
-            }
-        } else {
-            None
-        };
-        let status = match child.wait_timeout(Duration::from_secs(4)) {
-            Ok(Some(status)) => status,
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_bounded_capture_reader(stdout_reader.take());
-                let _ = join_bounded_capture_reader(stderr_reader.take());
-                anyhow::bail!("Bash capability probe timed out");
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_bounded_capture_reader(stdout_reader.take());
-                let _ = join_bounded_capture_reader(stderr_reader.take());
-                return Err(error.into());
-            }
-        };
-        let stdout_bytes = join_bounded_capture_reader(stdout_reader)?;
-        let stderr_bytes = join_bounded_capture_reader(stderr_reader)?;
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        if !status.success() {
-            let detail = stderr
-                .lines()
-                .next()
-                .unwrap_or("bash is unavailable")
-                .trim();
-            anyhow::bail!("Bash probe failed: {detail}");
-        }
-        parse_bash_probe_output(&stdout, &stderr)
+        terminal_spec_for(
+            &self.host,
+            self.id,
+            &self.ssh,
+            Some(&self.socket_path),
+            None,
+            &self.connection_welcome,
+        )
     }
 
     pub fn stop(&self) {
@@ -235,6 +87,246 @@ impl MasterConnection {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+/// Build the PTY command for one SSH pane.
+///
+/// `socket` is the authenticated `ControlMaster`. `None` is the direct mode used when the installed
+/// client cannot multiplex (in practice Windows OpenSSH): the pane runs its own `ssh -tt` and
+/// authenticates in the terminal, so `BatchMode` stays off and no `-S` argument is added. The
+/// options that the master normally supplies (port, identity, jump host, host-key policy, timeouts)
+/// are repeated here so a direct pane behaves like the equivalent `ssh` command line.
+fn terminal_spec_for(
+    host: &SshHost,
+    connection_id: ConnectionId,
+    ssh: &Path,
+    socket: Option<&Path>,
+    config: Option<&SshConfig>,
+    connection_welcome: &[u8],
+) -> SshTerminalSpec {
+    let mut args = vec![
+        OsString::from("-tt"),
+        OsString::from("-o"),
+        OsString::from("ControlMaster=no"),
+        OsString::from("-o"),
+        OsString::from("RequestTTY=force"),
+        OsString::from("-o"),
+        OsString::from("EscapeChar=none"),
+    ];
+    match socket {
+        Some(socket) => {
+            args.push(OsString::from("-o"));
+            args.push(OsString::from("BatchMode=yes"));
+            args.extend(control_client_args(socket, host));
+        }
+        None => {
+            args.extend(direct_client_args(host, config));
+        }
+    }
+    args.push(OsString::from(host.target()));
+    let mut startup_output = connection_welcome.to_vec();
+    // Windows OpenSSH runs the remote command through PowerShell/cmd, so the POSIX Bash
+    // launcher below is not executable there. Do not send it at all: the channel would open
+    // and exit immediately, leaving a dead pane. Auto-detected Windows also falls back in
+    // `parse_bash_probe_output`, which rejects MINGW/MSYS/CYGWIN `uname`.
+    let enhanced_requested = host.remote_mode == RemoteMode::Enhanced;
+    let windows_host = host.platform == SshHostPlatform::Windows;
+    let (enhanced_requested, integration_detail) = if enhanced_requested && windows_host {
+        tracing::info!(
+            host_id = %host.id,
+            "Windows SSH host uses the classic terminal; enhanced Bash integration is unavailable"
+        );
+        (
+            false,
+            "Classic SSH: enhanced Bash integration is not available for Windows hosts".to_owned(),
+        )
+    } else if enhanced_requested {
+        match probe_ephemeral_bash(ssh, socket, host) {
+            Ok(probe) => {
+                let probe_welcome_bytes = probe.startup_output.len();
+                append_startup_output(&mut startup_output, &probe.startup_output);
+                let launcher =
+                    ephemeral_bash_launcher(nexus_session::SessionCommand::SESSION_ID_PLACEHOLDER);
+                tracing::info!(
+                    host_id = %host.id,
+                    bash_version = %probe.version,
+                    connection_welcome_bytes = connection_welcome.len(),
+                    probe_welcome_bytes,
+                    startup_output_bytes = startup_output.len(),
+                    "SSH enhanced Bash integration selected"
+                );
+                args.push(OsString::from(launcher));
+                (
+                    true,
+                    format!("Enhanced Bash integration active (Bash {})", probe.version),
+                )
+            }
+            Err(error) => {
+                tracing::warn!(
+                    host_id = %host.id,
+                    error = %error,
+                    "SSH enhanced integration unavailable; falling back to classic terminal"
+                );
+                (false, format!("Classic SSH fallback: {error}"))
+            }
+        }
+    } else {
+        tracing::info!(
+            host_id = %host.id,
+            "Classic SSH mode selected; enhanced rcfile integration was not requested"
+        );
+        (
+            false,
+            "Classic SSH mode selected; turn Blocks on for this host to use the native composer"
+                .to_owned(),
+        )
+    };
+    SshTerminalSpec {
+        host: host.clone(),
+        connection_id,
+        executable: ssh.to_path_buf(),
+        args,
+        environment: Vec::new(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        startup_output,
+        enhanced_requested,
+        integration_detail,
+    }
+}
+
+/// Arguments the direct (non-multiplexed) client needs that the master would otherwise apply.
+fn direct_client_args(host: &SshHost, config: Option<&SshConfig>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-o"),
+        OsString::from("ForwardAgent=no"),
+        OsString::from("-o"),
+        OsString::from("ForwardX11=no"),
+        OsString::from("-o"),
+        OsString::from("UpdateHostKeys=yes"),
+        OsString::from("-o"),
+        OsString::from(format!(
+            "StrictHostKeyChecking={}",
+            match host.host_key_policy {
+                HostKeyPolicy::Ask => "ask",
+                HostKeyPolicy::AcceptNew => "accept-new",
+                HostKeyPolicy::Strict => "yes",
+            }
+        )),
+    ];
+    if let Some(config) = config {
+        args.extend([
+            OsString::from("-o"),
+            OsString::from(format!(
+                "ConnectTimeout={}",
+                config.connect_timeout_ms.div_ceil(1000)
+            )),
+            OsString::from("-o"),
+            OsString::from(format!(
+                "ServerAliveInterval={}",
+                config.keepalive_interval_seconds
+            )),
+            OsString::from("-o"),
+            OsString::from(format!(
+                "ServerAliveCountMax={}",
+                config.keepalive_count_max
+            )),
+        ]);
+    }
+    if host.ssh_config_alias.is_none() {
+        args.extend([OsString::from("-p"), OsString::from(host.port.to_string())]);
+        if let Some(identity) = &host.identity_file {
+            args.extend([OsString::from("-i"), identity.as_os_str().to_owned()]);
+        }
+        if let Some(jump) = &host.proxy_jump {
+            args.extend([OsString::from("-J"), OsString::from(jump)]);
+        }
+    }
+    args
+}
+
+fn probe_ephemeral_bash(
+    ssh: &Path,
+    socket: Option<&Path>,
+    host: &SshHost,
+) -> anyhow::Result<BashProbe> {
+    let mut command = nexus_process::silent_command(ssh);
+    if let Some(socket) = socket {
+        command.args(control_client_args(socket, host));
+    } else if host.ssh_config_alias.is_none() {
+        command.args(["-p", &host.port.to_string()]);
+    }
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg(host.target())
+        .arg(ENHANCED_BASH_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout_reader = if let Some(pipe) = child.stdout.take() {
+        match spawn_bounded_capture_reader(
+            format!("nexus-ssh-probe-stdout-{}", host.id),
+            pipe,
+            PROBE_CAPTURE_LIMIT,
+        ) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+    } else {
+        None
+    };
+    let mut stderr_reader = if let Some(pipe) = child.stderr.take() {
+        match spawn_bounded_capture_reader(
+            format!("nexus-ssh-probe-stderr-{}", host.id),
+            pipe,
+            PROBE_CAPTURE_LIMIT,
+        ) {
+            Ok(reader) => Some(reader),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_bounded_capture_reader(stdout_reader.take());
+                return Err(error.into());
+            }
+        }
+    } else {
+        None
+    };
+    let status = match child.wait_timeout(Duration::from_secs(4)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = join_bounded_capture_reader(stdout_reader.take());
+            let _ = join_bounded_capture_reader(stderr_reader.take());
+            anyhow::bail!("Bash capability probe timed out");
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = join_bounded_capture_reader(stdout_reader.take());
+            let _ = join_bounded_capture_reader(stderr_reader.take());
+            return Err(error.into());
+        }
+    };
+    let stdout_bytes = join_bounded_capture_reader(stdout_reader)?;
+    let stderr_bytes = join_bounded_capture_reader(stderr_reader)?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !status.success() {
+        let detail = stderr
+            .lines()
+            .next()
+            .unwrap_or("bash is unavailable")
+            .trim();
+        anyhow::bail!("Bash probe failed: {detail}");
+    }
+    parse_bash_probe_output(&stdout, &stderr)
 }
 
 fn parse_bash_probe_output(stdout: &str, stderr: &str) -> anyhow::Result<BashProbe> {
@@ -482,6 +574,12 @@ impl ForwardProcess {
 pub(crate) struct ConnectionBroker {
     config: SshConfig,
     capabilities: OpenSshCapabilities,
+    /// Whether the discovered client can share one authenticated master.
+    ///
+    /// Windows OpenSSH does not support `ControlMaster`, so the broker opens a direct `ssh -tt`
+    /// session per pane instead of refusing to start. The advisory capability probe and the host
+    /// list keep working in both modes.
+    multiplexed: bool,
     socket_directory: tempfile::TempDir,
     connections: HashMap<ConnectionKey, Arc<MasterConnection>>,
     forwards: HashMap<crate::model::ForwardId, ForwardProcess>,
@@ -496,19 +594,56 @@ impl ConnectionBroker {
         prompt_router: Arc<PromptRouter>,
     ) -> anyhow::Result<Self> {
         let capabilities = discover_openssh(config.openssh_path.as_deref())?;
-        if !capabilities.control_master {
-            anyhow::bail!("the installed OpenSSH client does not support ControlMaster")
+        let multiplexed = capabilities.control_master;
+        if !multiplexed {
+            tracing::info!(
+                executable = %capabilities.executable.display(),
+                version = %capabilities.version,
+                "OpenSSH client cannot multiplex; using direct per-pane sessions"
+            );
         }
         let socket_directory = private_tempdir("nxs-")?;
         Ok(Self {
             config,
             capabilities,
+            multiplexed,
             socket_directory,
             connections: HashMap::new(),
             forwards: HashMap::new(),
             event_tx,
             prompt_router,
         })
+    }
+
+    /// Whether sessions share a `ControlMaster`. `false` means one direct `ssh` process per pane.
+    #[must_use]
+    pub fn multiplexed(&self) -> bool {
+        self.multiplexed
+    }
+
+    /// Build the terminal command for a direct session.
+    ///
+    /// Used when the client cannot multiplex: there is no master to authenticate once, so the
+    /// pane's own `ssh -tt` performs authentication and the terminal shows the usual password or
+    /// host-key prompt. Remote edits and forwards need a master and stay unavailable.
+    pub fn direct_terminal_spec(&self, host: &SshHost) -> SshTerminalSpec {
+        let connection_id = ConnectionId::new();
+        let _ = self.event_tx.try_send(SshEvent::ConnectionStatus {
+            host_id: host.id,
+            connection_id: Some(connection_id),
+            status: ConnectionStatus::Connected,
+            detail: Some(
+                "Direct OpenSSH session (this client does not support ControlMaster)".to_owned(),
+            ),
+        });
+        terminal_spec_for(
+            host,
+            connection_id,
+            &self.capabilities.executable,
+            None,
+            Some(&self.config),
+            &[],
+        )
     }
 
     #[must_use]
@@ -829,7 +964,7 @@ pub(crate) fn terminal_command(spec: &SshTerminalSpec) -> nexus_session::Session
     }
 }
 
-fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabilities> {
+pub(crate) fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabilities> {
     let candidates = configured.map_or_else(openssh_candidates, |path| vec![path.to_path_buf()]);
     let mut failures = Vec::new();
     for executable in candidates {
@@ -854,6 +989,10 @@ fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabili
             failures.push(format!("{}: version probe failed", executable.display()));
             continue;
         }
+        // Only a POSIX client is probed for multiplexing. Windows OpenSSH answers `ssh -G` but
+        // cannot host a ControlMaster, so asking would at best waste a process and at worst make
+        // the capability report depend on an option the client silently ignores.
+        #[cfg(unix)]
         let multiplex_probe = nexus_process::silent_command(&executable)
             .args([
                 "-G",
@@ -870,6 +1009,8 @@ fn discover_openssh(configured: Option<&Path>) -> anyhow::Result<OpenSshCapabili
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success());
+        #[cfg(not(unix))]
+        let multiplex_probe = false;
         return Ok(OpenSshCapabilities {
             executable,
             version,
@@ -1233,6 +1374,86 @@ mod tests {
                 "an installed OpenSSH client must be found without relying on the GUI PATH"
             );
         }
+    }
+
+    /// The advisory probe used to answer "SSH runtime is unavailable" on every Windows host
+    /// because the broker refused to start without ControlMaster. The broker must now start in
+    /// direct mode, which is what the hosts screen reports.
+    #[cfg(windows)]
+    #[test]
+    fn windows_broker_starts_without_control_master() {
+        let (event_tx, _event_rx) = flume::unbounded();
+        let broker = ConnectionBroker::new(
+            SshConfig::default(),
+            event_tx,
+            Arc::new(crate::askpass::PromptRouter::default()),
+        )
+        .expect("the OpenSSH broker must start with an installed client");
+        assert!(
+            !broker.multiplexed(),
+            "Windows OpenSSH has no ControlMaster support; it must use direct sessions"
+        );
+        assert!(
+            broker
+                .direct_terminal_spec(&host())
+                .args
+                .iter()
+                .any(|arg| arg == "-tt")
+        );
+    }
+
+    #[test]
+    fn direct_session_has_no_control_socket_and_keeps_password_auth() {
+        let host = host();
+        let spec = terminal_spec_for(
+            &host,
+            ConnectionId::new(),
+            Path::new("ssh"),
+            None,
+            None,
+            &[],
+        );
+        let args = spec
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "-tt"));
+        assert!(!args.iter().any(|arg| arg == "-S"));
+        assert!(
+            !args.iter().any(|arg| arg == "BatchMode=yes"),
+            "a direct session must be able to ask for a password in the terminal"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "22")
+        );
+        let target = host.target();
+        assert_eq!(args.last().map(String::as_str), Some(target.as_str()));
+    }
+
+    #[test]
+    fn multiplexed_session_attaches_to_the_master_socket() {
+        let host = host();
+        let socket = Path::new("/tmp/nexus-test.sock");
+        let spec = terminal_spec_for(
+            &host,
+            ConnectionId::new(),
+            Path::new("ssh"),
+            Some(socket),
+            None,
+            &[],
+        );
+        let args = spec
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-S" && pair[1] == socket.to_string_lossy())
+        );
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
     }
 
     #[test]

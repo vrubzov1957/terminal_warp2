@@ -90,6 +90,9 @@ GHOSTTY_VT_DIR="$("$ROOT/scripts/prepare-libghostty-vt.sh")"
 export NEXUS_LIBGHOSTTY_VT=1
 export GHOSTTY_VT_LIB_DIR="$GHOSTTY_VT_DIR/lib"
 
+# Stamp the About screen with the moment this package was assembled (see package-macos.sh).
+export NEXUS_BUILD_TIMESTAMP="${NEXUS_BUILD_TIMESTAMP:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+export NEXUS_BUILD_FORM="${NEXUS_BUILD_FORM:-Linux portable folder}"
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-daemon --release --features vt-ghostty
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-cli --release

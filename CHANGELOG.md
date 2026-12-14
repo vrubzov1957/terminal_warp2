@@ -14,6 +14,29 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 173 — block menu toggle, composer inset, split chrome, SSH probe and build identity
+
+- **The block menu closes on the second click.** The deferred dismiss layer closed the menu on
+  mouse-down, then the same click reached the ⋮ toggle with an empty state and re-opened it. Both
+  block-header toggles (transcript and virtual Blocks timeline) now record the dismissing click
+  (block, position within 2 pt, 400 ms) and consume it once, so click / close / open behaves.
+- **The timeline reaches the composer.** The half-row `TIMELINE_BOTTOM_AIR_ROWS` band is gone in
+  both scroll modes; line mode keeps only its whole-row remainder (measured 18 px) and smooth mode
+  stops at the descender (6 px).
+- **Split/close motions freeze one header state.** `freeze_pane_header_widths` uses the settled
+  leaf rectangle for every pane, lays the header out at that frozen width during the motion, and
+  skips `text_ellipsis`/`text_ellipsis_start` until settle. The header no longer reflows or
+  re-measures text per frame (ADR-0094).
+- **Windows keeps SSH working without ControlMaster.** The broker no longer refuses to start when
+  the installed client cannot multiplex: sessions use a direct `ssh -tt` (no `-S`, no `BatchMode`,
+  with port/identity/jump/host-key options repeated), and the capability probe runs even if broker
+  startup fails. Only a truly missing client produces the "install OpenSSH" toast; SFTP and remote
+  file errors explain that multiplexing is required (ADR-0092).
+- **About shows the build identity.** A `nexus-ui` build script compiles in commit, dirty marker,
+  timestamp, profile, target and enabled modules; the About page shows Build, Built, Profile,
+  Modules and Package alongside the existing rows. All packaging scripts stamp the UTC build time
+  and package form, including CI through the same scripts (ADR-0093).
+
 # Iteration 172 — Windows ConPTY parity, remote command evidence and tab chrome
 
 - **ConPTY strips the alternate-screen switch; Nexus now recognises the repaint.** A raw capture
