@@ -1,0 +1,138 @@
+Third-party notices for Nexus Terminal
+======================================
+
+Nexus Terminal itself is licensed under the GNU General Public License, version 3
+or later (GPL-3.0-or-later); the complete text is in `LICENSE` (and
+`LICENSES/GPL-3.0.txt`). That licence does **not** replace or extend the licences of
+the third-party components listed here. Each component remains under its own terms,
+and a redistributor must satisfy those terms in addition to the GPL.
+
+The entries below cover the components that are called out explicitly because their
+licences carry obligations, restrictions or a separate source/notice requirement.
+Unmodified Rust crates from crates.io are listed in `Cargo.lock`; they are used under
+their own permissive licences (predominantly MIT, Apache-2.0, BSD, ISC, Zlib,
+Unicode-3.0 and MPL-2.0), and the release process must ship the generated dependency
+and licence inventory with every binary bundle.
+
+Optional: Cactus Engine 2.0.1
+-----------------------------
+Upstream: https://github.com/cactus-compute/cactus
+Bundled licence text: `third_party/cactus/LICENSE-CACTUS`
+Runtime model: optional native library loaded through `nexus-cactus-runtime`.
+Not present in a default build; enabled only by the `cactus` packaging feature.
+
+Cactus Engine is **not** GPL-licensed and is **not** relicensed by this project. Its
+licence grants use only to individuals for personal, educational, research or
+non-commercial purposes, to organisations below the stated funding and revenue
+thresholds, and to educational and non-profit organisations. Every other user or
+organisation needs a separate commercial licence from Cactus Compute, Inc.
+
+Because those terms are more restrictive than the GPL, a binary bundle that includes
+Cactus is a distribution of two separately licensed works: the GPL-3.0-or-later
+Nexus Terminal code, and the Cactus Engine under its own licence. Distributors must
+review the Cactus terms before shipping such a bundle; the GPL grant in `LICENSE`
+does not make Cactus code GPL, and Cactus terms do not reduce the rights the GPL gives
+recipients of the Nexus code.
+
+Needle CQ4 model bundle
+-----------------------
+Upstream: https://github.com/cactus-compute/needle
+Bundled licence text: `third_party/needle/LICENSE-NEEDLE`
+Licence: MIT
+Copyright (c) 2026 Cactus Compute
+
+The model/runtime artefacts are staged from the pinned upstream release; the raw
+model files are not committed to this source repository. The MIT notice must travel
+with any bundle that includes them.
+
+libghostty-vt 1.0.2
+-------------------
+Upstream: https://github.com/ghostty-org/ghostty
+Licence: MIT (Ghostty, Copyright (c) Mitchell Hashimoto and contributors)
+Runtime model: prebuilt C library staged by `scripts/prepare-libghostty-vt.sh`, not
+committed to this repository; linked by the `vt-ghostty` feature.
+
+GPUI stack (gpui-pre 0.3.9, gpui-base 0.7.3, gpui-component 0.7.3)
+------------------------------------------------------------------
+Upstream: https://github.com/zed-industries/zed and https://github.com/longbridge/gpui-component
+Licence: Apache License 2.0
+Copyright: Zed Industries, Inc. and Longbridge
+Full text: `LICENSES/Apache-2.0.txt`
+
+`gpui-base` and `alacritty_terminal` are built from locally patched copies prepared by
+`scripts/cargo-nexus.sh`; the patches are part of this repository, but the upstream
+code remains Apache-2.0 and its notices must be retained.
+
+alacritty_terminal 0.25.1
+-------------------------
+Upstream: https://github.com/alacritty/alacritty
+Licence: Apache License 2.0
+Full text: `LICENSES/Apache-2.0.txt`
+
+portable-pty 0.9.0
+------------------
+Upstream: https://github.com/wez/wezterm (portable-pty crate)
+Licence: MIT
+Copyright (c) 2018 Wez Furlong
+
+The Windows build uses a locally patched copy prepared by
+`scripts/prepare-portable-pty-windows-patch.sh`; the upstream `LICENSE.md` is retained
+beside that prepared source.
+
+gpui-terminal 0.1.0 (two vendored modules)
+------------------------------------------
+Upstream: https://github.com/zortax/gpui-terminal
+Licence: MIT OR Apache-2.0
+Vendored files: `crates/nexus-ui/src/terminal_keys.rs`, `crates/nexus-ui/src/terminal_mouse.rs`
+
+Only the key encoder and mouse reporter were copied, with the upstream attribution in
+each file header; the widget itself is not part of Nexus. The Apache-2.0 alternative is
+the one recorded here, so `LICENSES/Apache-2.0.txt` covers it.
+
+Other Rust crates
+-----------------
+Every crates.io dependency is pinned by name, version and checksum in `Cargo.lock`
+(879 registry packages at the time of writing). Their licence families are:
+
+  MIT, Apache-2.0, MIT OR Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+  Unicode-3.0, Unicode-DFS-2016, CC0-1.0, 0BSD, Unlicense, MPL-2.0, BSL-1.0,
+  NCSA, and the LLVM exception to Apache-2.0.
+
+No crate in the graph is copyleft-only or source-available in a way that conflicts
+with GPL-3.0-or-later; the few dual-licensed crates that mention LGPL or GPL offer a
+permissive alternative, which is the branch used here. Apache-2.0 requires that
+recipients receive a copy of the Apache licence (`LICENSES/Apache-2.0.txt`); the full
+per-crate inventory, including copyright lines and licence texts, is generated at
+release time and shipped with the binaries. Generate it from the same lockfile that
+produced the build; do not hand-maintain it.
+
+Third-party data and developer inputs
+-------------------------------------
+These inputs are not read by the application at runtime and are not part of a normal
+release bundle.
+
+  withfig/autocomplete  MIT
+    Generated completion dictionaries under `assets/completions/vendor/`
+    (`FIG-LICENSE.txt`, `FIG-SOURCE.txt`).
+
+  tldr-pages/tldr  CC-BY-4.0
+    Training/reference material for optional intent data; attribution and provenance
+    must be retained for any derived model. See `tools/intent-training/THIRD_PARTY_DATA.md`.
+
+  TellinaTool/nl2bash  data/bash under MIT; repository code has separate terms
+    Optional training data; see `tools/intent-training/THIRD_PARTY_DATA.md`.
+
+  Hack font  Hack/Bitstream Vera licence lineage
+    `assets/fonts/hack/` currently contains zero-byte placeholders, not redistributed
+    font binaries. Before shipping a real font, copy the exact upstream `LICENSE.md`
+    for that release into the directory and preserve its notices.
+
+Source and correspondence
+-------------------------
+Project source: https://github.com/vrubzov1957/terminal_warp2
+Third-party source locations are the upstream URLs above. Where a component is
+downloaded rather than committed, the pin, digest and source offer live in
+`third_party/` or in the preparation script named beside it.
+
+This file is a notice, not a licence. If it and an upstream licence disagree, the
+upstream licence governs that component.

@@ -183,6 +183,9 @@ class Verifier:
         self.file("Contents/Resources/NexusTerminal.icns")
         self.file("Contents/Resources/licenses/Cactus-Engine-LICENSE.txt")
         self.file("Contents/Resources/licenses/Needle-LICENSE.txt")
+        self.file("Contents/Resources/licenses/GPL-3.0.txt")
+        self.file("Contents/Resources/licenses/THIRD_PARTY_NOTICES.txt")
+        self.file("Contents/Resources/licenses/Apache-2.0.txt")
         self.file("Contents/_CodeSignature/CodeResources")
         for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Contents/Resources/{directory}")
@@ -205,6 +208,9 @@ class Verifier:
         )
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
+        self.file("licenses/GPL-3.0.txt")
+        self.file("licenses/THIRD_PARTY_NOTICES.txt")
+        self.file("licenses/Apache-2.0.txt")
         for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Resources/{directory}")
         self.file("Resources/completions/commands.toml")
@@ -226,6 +232,9 @@ class Verifier:
         self.file("share/icons/hicolor/256x256/apps/nexus-terminal.png")
         self.file("licenses/Cactus-Engine-LICENSE.txt")
         self.file("licenses/Needle-LICENSE.txt")
+        self.file("licenses/GPL-3.0.txt")
+        self.file("licenses/THIRD_PARTY_NOTICES.txt")
+        self.file("licenses/Apache-2.0.txt")
         for directory in ("themes", "shell-integration", "completions"):
             self.directory(f"Resources/{directory}")
         self.file("Resources/completions/commands.toml")

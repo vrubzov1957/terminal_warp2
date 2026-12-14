@@ -138,6 +138,12 @@ fi
 stage_linux_helper "$RESOURCES/linux"
 cp third_party/cactus/LICENSE-CACTUS "$STAGE/licenses/Cactus-Engine-LICENSE.txt"
 cp third_party/needle/LICENSE-NEEDLE "$STAGE/licenses/Needle-LICENSE.txt"
+# The GPL requires the licence text to travel with every binary distribution, and
+# Apache-2.0 dependencies require their licence text as well. Keep the project notice
+# beside them so a recipient of the staged folder has the complete position.
+cp "$ROOT/LICENSE" "$STAGE/licenses/GPL-3.0.txt"
+cp "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/licenses/THIRD_PARTY_NOTICES.txt"
+cp "$ROOT/LICENSES/Apache-2.0.txt" "$STAGE/licenses/Apache-2.0.txt"
 cp assets/icons/nexus-terminal-256.png \
   "$STAGE/share/icons/hicolor/256x256/apps/nexus-terminal.png"
 

@@ -46,6 +46,9 @@ fi
 mkdir -p "$CONTENTS/Resources/licenses"
 cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
 cp third_party/needle/LICENSE-NEEDLE "$CONTENTS/Resources/licenses/Needle-LICENSE.txt"
+cp "$ROOT/LICENSE" "$CONTENTS/Resources/licenses/GPL-3.0.txt"
+cp "$ROOT/THIRD_PARTY_NOTICES" "$CONTENTS/Resources/licenses/THIRD_PARTY_NOTICES.txt"
+cp "$ROOT/LICENSES/Apache-2.0.txt" "$CONTENTS/Resources/licenses/Apache-2.0.txt"
 
 # Ad-hoc signing keeps the local development bundle internally coherent without
 # introducing a developer certificate requirement.

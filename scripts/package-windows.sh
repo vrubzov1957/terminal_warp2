@@ -128,6 +128,9 @@ stop_stage_processes() {
 
 # The release build is where GPUI compiles its HLSL shaders, which needs the Windows SDK's
 # fxc.exe. toolchain.sh discovers it (GPUI only probes one hardcoded SDK version).
+# Stamp the About screen with the moment this package was assembled (see package-macos.sh).
+export NEXUS_BUILD_TIMESTAMP="${NEXUS_BUILD_TIMESTAMP:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+export NEXUS_BUILD_FORM="${NEXUS_BUILD_FORM:-Windows portable folder}"
 "$ROOT/scripts/cargo-nexus.sh" build --locked -p nexus-app --release --features vt-ghostty ${BUNDLE_FEATURE_ARGS[@]+"${BUNDLE_FEATURE_ARGS[@]}"}
 [[ -s "$EXE" ]] || fail "release build did not produce $EXE" "inspect the cargo output above"
 # The GUI is only a view over daemon-owned panes: the portable folder must carry the daemon and
@@ -183,6 +186,12 @@ fi
 
 cp third_party/cactus/LICENSE-CACTUS "$STAGE/licenses/Cactus-Engine-LICENSE.txt"
 cp third_party/needle/LICENSE-NEEDLE "$STAGE/licenses/Needle-LICENSE.txt"
+# The GPL requires the licence text to travel with every binary distribution, and
+# Apache-2.0 dependencies require their licence text as well. Keep the project notice
+# beside them so a recipient of the staged folder has the complete position.
+cp "$ROOT/LICENSE" "$STAGE/licenses/GPL-3.0.txt"
+cp "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/licenses/THIRD_PARTY_NOTICES.txt"
+cp "$ROOT/LICENSES/Apache-2.0.txt" "$STAGE/licenses/Apache-2.0.txt"
 
 # Windows takes a .ico, the repository only tracks PNG/ICNS. Build a multi-size icon from the
 # same deterministic sources using only the Python standard library (PNG payloads inside an ICO

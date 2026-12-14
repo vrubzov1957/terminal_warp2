@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms: macOS and Windows">
   <img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99">
 </p>
@@ -151,7 +151,20 @@ Non-negotiables:
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](LICENSE).
+Nexus Terminal is free software: you can redistribute it and/or modify it under the terms of the
+**GNU General Public License, version 3 or later** (SPDX: `GPL-3.0-or-later`), as published by the
+Free Software Foundation.
+
+Nexus Terminal is distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+[`LICENSE`](LICENSE) for the complete licence text.
+
+Third-party components keep their own licences and are **not** relicensed by this project. The
+optional Cactus Engine in particular is distributed under a separate, restricted licence and is not
+present in a default build. See [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) before redistributing a
+bundle.
+
+Source code: <https://github.com/vrubzov1957/terminal_warp2>.
 
 <p align="center">
   <strong>Nexus Terminal</strong><br>

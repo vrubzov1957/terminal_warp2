@@ -133,6 +133,12 @@ fi
 mkdir -p "$CONTENTS/Resources/licenses"
 cp third_party/cactus/LICENSE-CACTUS "$CONTENTS/Resources/licenses/Cactus-Engine-LICENSE.txt"
 cp third_party/needle/LICENSE-NEEDLE "$CONTENTS/Resources/licenses/Needle-LICENSE.txt"
+# The GPL requires the licence text to travel with every binary distribution, and
+# Apache-2.0 dependencies require their licence text as well. Keep the project notice
+# beside them so a recipient of the signed bundle has the complete position.
+cp "$ROOT/LICENSE" "$CONTENTS/Resources/licenses/GPL-3.0.txt"
+cp "$ROOT/THIRD_PARTY_NOTICES" "$CONTENTS/Resources/licenses/THIRD_PARTY_NOTICES.txt"
+cp "$ROOT/LICENSES/Apache-2.0.txt" "$CONTENTS/Resources/licenses/Apache-2.0.txt"
 
 codesign --force --sign - "$CONTENTS/MacOS/nexus-daemon"
 codesign --force --sign - "$CONTENTS/MacOS/nexus"
