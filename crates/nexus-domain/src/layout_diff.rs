@@ -212,13 +212,19 @@ fn diff_panes(
     }
 
     for pane in &tab.panes {
-        if let Some(previous) = previous_panes.get(pane.pane_key.as_str())
-            && previous.title != pane.title
-        {
-            commands.push(LayoutCommand::RenamePane {
-                pane_key: pane.pane_key.clone(),
-                title: pane.title.clone(),
-            });
+        if let Some(previous) = previous_panes.get(pane.pane_key.as_str()) {
+            if previous.title != pane.title {
+                commands.push(LayoutCommand::RenamePane {
+                    pane_key: pane.pane_key.clone(),
+                    title: pane.title.clone(),
+                });
+            }
+            if previous.cwd != pane.cwd {
+                commands.push(LayoutCommand::SetPaneCwd {
+                    pane_key: pane.pane_key.clone(),
+                    cwd: pane.cwd.clone(),
+                });
+            }
         }
     }
 
@@ -420,6 +426,34 @@ mod tests {
             applied.apply(command).unwrap();
         }
         assert_eq!(applied.sessions, current.sessions);
+    }
+
+    #[test]
+    fn diff_updates_pane_cwd_with_set_pane_cwd() {
+        let base = layout_with_two_panes();
+        let mut current = base.clone();
+        let session = current.sessions[0].id;
+        let tab = current.sessions[0].tabs[0].id;
+        current
+            .apply(LayoutCommand::SetPaneCwd {
+                pane_key: "left".to_owned(),
+                cwd: Some("/tmp/next".to_owned()),
+            })
+            .unwrap();
+        let commands = diff_layouts(&base, &current);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            LayoutCommand::SetPaneCwd { pane_key, cwd }
+                if pane_key == "left" && cwd.as_deref() == Some("/tmp/next")
+        )));
+        let mut applied = base;
+        for command in commands {
+            applied.apply(command).unwrap();
+        }
+        assert_eq!(applied.sessions, current.sessions);
+        // The session/tab ids stay stable in the applied layout.
+        assert_eq!(applied.sessions[0].id, session);
+        assert_eq!(applied.sessions[0].tabs[0].id, tab);
     }
 
     #[test]

@@ -92,6 +92,7 @@ actions!(
         DecreaseTextSize,
         ResetTextSize,
         OpenCommandPalette,
+        OpenGitReview,
         SplitRight,
         SplitDown,
         ClosePane,
@@ -180,6 +181,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Split Down",
         ["pane", "layout", "horizontal"],
         SplitDown
+    ),
+    command!(
+        "open-git-review",
+        "Git Review",
+        ["git", "diff", "changes", "review"],
+        OpenGitReview
     ),
     command!("close-pane", "Close Pane", ["pane", "split"], ClosePane),
     command!(

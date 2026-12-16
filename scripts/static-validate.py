@@ -2947,6 +2947,80 @@ def iteration_174_contracts() -> None:
         fail("iteration-174 contract: ADR 0095 disappeared")
 
 
+def iteration_175_contracts() -> None:
+    """Guard the cwd authority, terminal geometry, focus and virtualized Git Review rewrite."""
+    workspace = (ROOT / "crates/nexus-ui/src/workspace.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    pane = (ROOT / "crates/nexus-ui/src/pane.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    layout = (ROOT / "crates/nexus-domain/src/layout.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    layout_diff = (ROOT / "crates/nexus-domain/src/layout_diff.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    layout_store = (ROOT / "crates/nexus-activity/src/layout_store.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    config = (ROOT / "crates/nexus-domain/src/config.rs").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if "SetPaneCwd" not in layout or "SetPaneCwd" not in layout_diff:
+        fail("iteration-175 contract: pane cwd is no longer mirrored into the daemon layout")
+    if "fn archived_local_cwd" not in layout_store or "archived_local_cwd(" not in layout_store:
+        fail("iteration-175 contract: archive cwd no longer wins over a stale layout cwd")
+    for marker in (
+        "fn timeline_tail_bottom_padding_px",
+        "TIMELINE_TAIL_BOTTOM_PADDING_AT_100_PCT_PX",
+        "last_block_id: Option<BlockId>",
+        "let tail_padding = if state.last_block_id == Some(id)",
+        "timeline_output_horizontal_padding_px(state.ui_zoom)",
+        "git-review-virtual-diff",
+        "git-review-prev-match",
+        "git-review-next-match",
+        "Search changes…",
+        "enum GitReviewRenderRow",
+        "FileHeader { file_index }",
+        "git_review_row_matches",
+        "uniform_list(",
+        "Duration::from_millis(1_500)",
+    ):
+        if marker not in pane:
+            fail(f"iteration-175 contract: pane marker lost ({marker!r})")
+    for forbidden in (
+        "git_review_layout",
+        "git_review_file_scroll",
+        "git_review_unified_scroll",
+        "git-review-mode-",
+        "git-review-layout-",
+        "git-review-close",
+        ".children(rows.iter().enumerate()",
+    ):
+        if forbidden in pane:
+            fail(f"iteration-175 contract: Git Review chrome/old path returned ({forbidden!r})")
+    for marker in (
+        "fn close_tab_selection",
+        "self.focus_after_tab_close = closing_was_active",
+        "move |this, event: &MouseDownEvent, window, cx| {",
+    ):
+        if marker not in workspace:
+            fail(f"iteration-175 contract: workspace marker lost ({marker!r})")
+    if workspace.count("let connection_busy = tab.ssh_host_id.is_some_and(|host_id| {") < 2:
+        fail("iteration-175 contract: local tab kind icon can be replaced by a spinner again")
+    if "cursor_style_explicit" not in config or "cursor_style_explicit" not in workspace:
+        fail("iteration-175 contract: Block cursor default migration is missing")
+    if "cursor_style: CursorStyle::Block" not in config:
+        fail("iteration-175 contract: Block cursor is no longer the default")
+    for adr in (
+        "docs/adr/0096-virtualized-single-list-git-review.md",
+        "docs/adr/0097-restore-cwd-from-the-archive-and-mirror-it-to-layout.md",
+    ):
+        if not (ROOT / adr).is_file():
+            fail(f"iteration-175 contract: {adr} disappeared")
+
+
 def main() -> int:
     # Repository text is UTF-8 (Rust sources, TOML markers containing `…`), but a Windows console
     # and the platform locale default to a legacy code page: reading and printing through it
@@ -2990,6 +3064,7 @@ def main() -> int:
     iteration_172_contracts()
     iteration_173_contracts()
     iteration_174_contracts()
+    iteration_175_contracts()
     iteration_169_followup_contracts()
     packaging_contracts()
     rust_source_sanity()

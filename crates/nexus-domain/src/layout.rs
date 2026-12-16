@@ -285,6 +285,12 @@ pub enum LayoutCommand {
         pane_key: String,
         title: String,
     },
+    /// Keep the persisted pane working directory in step with the live shell prompt.
+    SetPaneCwd {
+        pane_key: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
 }
 
 /// What a mutation created or selected, so a caller can print full ids without diffing.
@@ -814,6 +820,20 @@ impl WorkspaceLayout {
                 let tab = self.tab_mut(session_id, tab_id)?;
                 if let Some(pane) = tab.panes.get_mut(index) {
                     pane.title = title;
+                }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    pane_key: Some(pane_key),
+                })
+            }
+            LayoutCommand::SetPaneCwd { pane_key, cwd } => {
+                let (session_id, tab_id, index) = self
+                    .locate_pane(&pane_key)
+                    .ok_or_else(|| LayoutError::UnknownPane(pane_key.clone()))?;
+                let tab = self.tab_mut(session_id, tab_id)?;
+                if let Some(pane) = tab.panes.get_mut(index) {
+                    pane.cwd = cwd;
                 }
                 Ok(LayoutCreated {
                     session_id: Some(session_id),

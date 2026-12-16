@@ -401,6 +401,10 @@ pub fn persisted_from_layout(
                 .map(|(index, pane)| {
                     pane_index.insert(pane.pane_key.as_str(), index);
                     let archived = archive_panes.get(pane.pane_key.as_str()).copied();
+                    let snapshot = archived.map_or_else(
+                        || nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+                        |pane| pane.snapshot.clone(),
+                    );
                     crate::PersistedPaneState {
                         pane_kind: persisted_kind(pane, archived),
                         pane_key: pane.pane_key.clone(),
@@ -415,10 +419,7 @@ pub fn persisted_from_layout(
                                 pane.tab_lineage_id
                             }),
                         draft: archived.map_or_else(String::new, |pane| pane.draft.clone()),
-                        snapshot: archived.map_or_else(
-                            || nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
-                            |pane| pane.snapshot.clone(),
-                        ),
+                        snapshot,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -505,34 +506,48 @@ pub fn persisted_from_layout(
     }
 }
 
+fn archived_local_cwd(archived: Option<&crate::PersistedPaneState>) -> Option<PathBuf> {
+    let archived = archived?;
+    match &archived.pane_kind {
+        PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd }
+            if !cwd.as_os_str().is_empty() =>
+        {
+            Some(cwd.clone())
+        }
+        _ => archived
+            .snapshot
+            .cwd
+            .clone()
+            .filter(|cwd| !cwd.as_os_str().is_empty()),
+    }
+}
+
 fn persisted_kind(
     pane: &LayoutPane,
     archived: Option<&crate::PersistedPaneState>,
 ) -> PersistedPaneKind {
     match &pane.kind {
         LayoutPaneKind::Shell => PersistedPaneKind::Local {
-            cwd: pane.cwd.as_ref().map_or_else(
-                || match archived.map(|pane| &pane.pane_kind) {
-                    Some(
-                        PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd },
-                    ) => cwd.clone(),
-                    _ => PathBuf::new(),
-                },
-                PathBuf::from,
-            ),
+            // The archive snapshot is saved on every cwd change; a daemon layout written by an
+            // older build may still carry the folder the tab was created in. Prefer the archive
+            // cwd when it has one; new builds also mirror cwd through `SetPaneCwd`.
+            cwd: archived_local_cwd(archived)
+                .or_else(|| pane.cwd.as_ref().map(PathBuf::from))
+                .unwrap_or_default(),
         },
         LayoutPaneKind::Ssh { host_id } => PersistedPaneKind::Ssh {
             host_id: host_id.clone(),
         },
         LayoutPaneKind::Project { .. } => PersistedPaneKind::Project {
-            root: pane.cwd.as_ref().map_or_else(
-                || match archived.map(|pane| &pane.pane_kind) {
-                    Some(PersistedPaneKind::Project { root }) => root.clone(),
-                    Some(PersistedPaneKind::Local { cwd }) => cwd.clone(),
-                    _ => PathBuf::from("/"),
-                },
-                PathBuf::from,
-            ),
+            root: match archived.map(|pane| &pane.pane_kind) {
+                Some(PersistedPaneKind::Project { root }) if !root.as_os_str().is_empty() => {
+                    root.clone()
+                }
+                _ => pane
+                    .cwd
+                    .as_ref()
+                    .map_or_else(|| PathBuf::from("/"), PathBuf::from),
+            },
         },
     }
 }
@@ -723,5 +738,62 @@ mod tests {
         topology.save(&changed).unwrap();
         let loaded = store.load_or_import(&topology).unwrap();
         assert_eq!(loaded, layout);
+    }
+
+    #[test]
+    fn archive_cwd_wins_over_a_legacy_layout_cwd_on_restore() {
+        let mut layout = seed_layout();
+        // Simulate a layout written before iteration 175: its pane cwd stayed at the creation
+        // folder while the archive tracked the user's later `cd`.
+        layout.sessions[0].tabs[0].panes[0].cwd = Some("/old".to_owned());
+        let pane = &layout.sessions[0].tabs[0].panes[0];
+        let mut archived_pane = crate::PersistedPaneState {
+            pane_kind: crate::PersistedPaneKind::Local {
+                cwd: PathBuf::from("/tmp/current"),
+            },
+            pane_key: pane.pane_key.clone(),
+            title: "shell".to_owned(),
+            tab_lineage_id: nexus_domain::TabLineageId::new(),
+            draft: String::new(),
+            snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+        };
+        archived_pane.snapshot.cwd = Some(PathBuf::from("/tmp/current"));
+        archived_pane.snapshot.cwd_is_remote = false;
+        let mut archive = crate::PersistedWorkspaceState::default();
+        archive
+            .sessions
+            .push(crate::PersistedSessionState::legacy(vec![
+                layout.sessions[0].tabs[0].id,
+            ]));
+        archive.sessions[0].id = layout.sessions[0].id.to_string();
+        archive.tabs.push(crate::PersistedTabState {
+            tab_id: layout.sessions[0].tabs[0].id,
+            tab_lineage_id: nexus_domain::TabLineageId::new(),
+            pane_key: pane.pane_key.clone(),
+            title: "shell".to_owned(),
+            pinned: false,
+            color: "standard".to_owned(),
+            pane_kind: crate::PersistedPaneKind::Local {
+                cwd: PathBuf::from("/tmp/current"),
+            },
+            draft: String::new(),
+            snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            panes: vec![archived_pane],
+            split: None,
+            focused_pane: 0,
+            session_id: Some(layout.sessions[0].id.to_string()),
+            floating: None,
+        });
+        let merged = persisted_from_layout(&layout, &archive);
+        let restored = &merged.tabs[0].panes[0];
+        assert_eq!(
+            restored.snapshot.cwd.as_deref(),
+            Some(Path::new("/tmp/current"))
+        );
+        assert!(!restored.snapshot.cwd_is_remote);
+        assert!(matches!(
+            &restored.pane_kind,
+            crate::PersistedPaneKind::Local { cwd } if cwd == Path::new("/tmp/current")
+        ));
     }
 }

@@ -4,16 +4,16 @@ use crate::{
         BackgroundSessionsStatus, ClearVisualHistory, ClosePane, CloseSession, CloseTab,
         CommandSpec, DecreaseTextSize, DuplicateTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
         FocusPaneUp, IncreaseTextSize, MoveTabLeft, MoveTabRight, NewSession, NewTab, NextBlock,
-        NextSession, NextTab, OpenAiPanel, OpenCommandPalette, OpenHistory, OpenHostsManager,
-        OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher, OpenSessionSwitcher,
-        OpenSettings, PreviousBlock, PreviousSession, PreviousTab, ReconnectBackgroundSessions,
-        RenameSession, ReopenClosedTab, ResetComposerHeight, ResetTextSize,
-        RestartBackgroundSessions, SHORTCUTS, SelectSession1, SelectSession2, SelectSession3,
-        SelectSession4, SelectSession5, SelectSession6, SelectSession7, SelectSession8,
-        ShowTerminal, SplitDown, SplitRight, StartBackgroundSessions, StopBackgroundSessions,
-        ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane, ToggleNotifications,
-        TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs, chord_from_keystroke,
-        shortcut_display, validate_shortcut,
+        NextSession, NextTab, OpenAiPanel, OpenCommandPalette, OpenGitReview, OpenHistory,
+        OpenHostsManager, OpenKeyboardShortcuts, OpenQuickOpen, OpenSessionLauncher,
+        OpenSessionSwitcher, OpenSettings, PreviousBlock, PreviousSession, PreviousTab,
+        ReconnectBackgroundSessions, RenameSession, ReopenClosedTab, ResetComposerHeight,
+        ResetTextSize, RestartBackgroundSessions, SHORTCUTS, SelectSession1, SelectSession2,
+        SelectSession3, SelectSession4, SelectSession5, SelectSession6, SelectSession7,
+        SelectSession8, ShowTerminal, SplitDown, SplitRight, StartBackgroundSessions,
+        StopBackgroundSessions, ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane,
+        ToggleNotifications, TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
+        chord_from_keystroke, shortcut_display, validate_shortcut,
     },
     font_family_available,
     motion::{SpringValue, close_config, floating_config, focus_config, split_config},
@@ -2803,18 +2803,26 @@ impl WorkspaceView {
             // The daemon layout owns the pane kind and cwd, while the archive snapshot owns the
             // rendered titles. An archive written before the first live snapshot can be empty;
             // seed its cwd from the layout so an inactive tab names its folder instead of the
-            // process directory until activation.
-            if state.snapshot.cwd.is_none() {
-                state.snapshot.cwd = match &state.pane_kind {
-                    PersistedPaneKind::Local { cwd } | PersistedPaneKind::Project { root: cwd }
-                        if !cwd.as_os_str().is_empty() =>
-                    {
-                        Some(cwd.clone())
-                    }
-                    PersistedPaneKind::Local { .. }
-                    | PersistedPaneKind::Project { .. }
-                    | PersistedPaneKind::Ssh { .. } => None,
-                };
+            // process directory until activation. For local shells the layout/archive kind cwd is
+            // the authoritative current folder, so it also wins over a stale snapshot cwd.
+            let layout_cwd = match &state.pane_kind {
+                PersistedPaneKind::Local { cwd } if !cwd.as_os_str().is_empty() => {
+                    Some(cwd.clone())
+                }
+                PersistedPaneKind::Project { root }
+                    if state.snapshot.cwd.is_none() && !root.as_os_str().is_empty() =>
+                {
+                    Some(root.clone())
+                }
+                PersistedPaneKind::Local { .. }
+                | PersistedPaneKind::Project { .. }
+                | PersistedPaneKind::Ssh { .. } => None,
+            };
+            if let Some(cwd) = layout_cwd {
+                state.snapshot.cwd = Some(cwd);
+                if matches!(state.pane_kind, PersistedPaneKind::Local { .. }) {
+                    state.snapshot.cwd_is_remote = false;
+                }
             }
             let previous_cwd = state.snapshot.cwd.clone();
             let command_count = state.snapshot.blocks.len();
@@ -4869,9 +4877,14 @@ impl WorkspaceView {
                 if state.split.is_some() && state.panes.len() > 1 {
                     let mut entities: Vec<(PaneId, Entity<PaneView>)> = Vec::new();
                     for (pane_index, pane_state) in state.panes.iter().enumerate() {
+                        // Every leaf keeps its own folder. Using the tab-level cwd here
+                        // collapsed a split back into one directory and was the visible
+                        // "the active tab jumped to another pane's folder" report after
+                        // a restart.
                         let pane_cwd = match &pane_state.pane_kind {
                             PersistedPaneKind::Local { cwd } => cwd.clone(),
-                            _ => cwd.clone(),
+                            PersistedPaneKind::Project { root } => root.clone(),
+                            PersistedPaneKind::Ssh { .. } => cwd.clone(),
                         };
                         let restored_context = RestoredSessionContext {
                             title: pane_state.title.clone(),
@@ -8914,6 +8927,17 @@ impl WorkspaceView {
         if self.tabs.is_empty() || index >= self.tabs.len() {
             return;
         }
+        let identity = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.session_id))
+            .collect::<Vec<_>>();
+        // Resolve the survivor by stable tab id before removal. Indices shift when a tab before
+        // the active one closes, so a numeric `active_tab` check moved focus to the wrong tab.
+        // Closing the active tab lands on its neighbour in the same session strip (right first,
+        // then left); closing any other tab keeps the active tab exactly where it was.
+        let (survivor_id, closing_was_active) =
+            close_tab_selection(&identity, self.active_tab, index);
         let tab = self.tabs.remove(index);
         self.floating_drag = None;
         let ghost_width = self
@@ -8983,22 +9007,27 @@ impl WorkspaceView {
                 .truncate(self.config.session_archive.max_archives);
         }
         tab.close_all_sessions(cx);
-        let session_id = self.active_session_id();
-        let visible = self.session_tab_indices(session_id);
-        self.active_tab = if visible.contains(&self.active_tab) {
-            self.active_tab
+        if let Some(survivor_id) = survivor_id
+            && let Some(new_index) = self.tabs.iter().position(|tab| tab.id == survivor_id)
+        {
+            self.active_tab = new_index;
+            if let Some(session_index) = self.session_index_of(self.tabs[new_index].session_id) {
+                self.active_session = session_index;
+            }
         } else {
-            visible
+            let session_id = self.active_session_id();
+            let visible = self.session_tab_indices(session_id);
+            self.active_tab = visible
                 .first()
                 .copied()
-                .unwrap_or_else(|| self.active_tab.min(self.tabs.len().saturating_sub(1)))
-        };
+                .unwrap_or_else(|| self.active_tab.min(self.tabs.len().saturating_sub(1)));
+        }
         self.rebuild_session_links();
         self.sync_tab_activity(cx);
         self.close_confirmation = None;
-        // The removed pane owned the keyboard focus. Focus is restored on the next render,
-        // where a `Window` is available; selecting the survivor here is not enough.
-        self.focus_after_tab_close = true;
+        // Only closing the active tab removes the entity that owned keyboard focus. A background
+        // tab close must leave focus on the tab the user is working in.
+        self.focus_after_tab_close = closing_was_active;
         cx.notify();
     }
 
@@ -9443,6 +9472,15 @@ impl WorkspaceView {
 
     fn split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
         self.split_focused_pane(SplitAxis::Horizontal, window, cx);
+    }
+
+    fn open_git_review_action(
+        &mut self,
+        _: &OpenGitReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_git_review_split(window, cx);
     }
 
     fn split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
@@ -14100,18 +14138,17 @@ impl WorkspaceView {
                             .ssh_host_id
                             .and_then(|host_id| self.ssh_status.get(&host_id).copied())
                             .unwrap_or(ConnectionStatus::Offline);
-                        let connection_busy = !dormant
-                            && (status == SessionStatus::Starting
-                                || tab.ssh_host_id.is_some_and(|host_id| {
-                                    self.ssh_connecting == Some(host_id)
-                                        || matches!(
-                                            connection_status,
-                                            ConnectionStatus::Resolving
-                                                | ConnectionStatus::TrustRequired
-                                                | ConnectionStatus::Authenticating
-                                                | ConnectionStatus::Reconnecting
-                                        )
-                                }));
+                        let connection_busy = tab.ssh_host_id.is_some_and(|host_id| {
+                            !dormant
+                                && (self.ssh_connecting == Some(host_id)
+                                    || matches!(
+                                        connection_status,
+                                        ConnectionStatus::Resolving
+                                            | ConnectionStatus::TrustRequired
+                                            | ConnectionStatus::Authenticating
+                                            | ConnectionStatus::Reconnecting
+                                    ))
+                        });
                         let connection_active = !dormant
                             && matches!(status, SessionStatus::Starting | SessionStatus::Ready);
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
@@ -14705,18 +14742,17 @@ impl WorkspaceView {
                     .ssh_host_id
                     .and_then(|host_id| self.ssh_status.get(&host_id).copied())
                     .unwrap_or(ConnectionStatus::Offline);
-                let connection_busy = !dormant
-                    && (status == SessionStatus::Starting
-                        || tab.ssh_host_id.is_some_and(|host_id| {
-                            self.ssh_connecting == Some(host_id)
-                                || matches!(
-                                    connection_status,
-                                    ConnectionStatus::Resolving
-                                        | ConnectionStatus::TrustRequired
-                                        | ConnectionStatus::Authenticating
-                                        | ConnectionStatus::Reconnecting
-                                )
-                        }));
+                let connection_busy = tab.ssh_host_id.is_some_and(|host_id| {
+                    !dormant
+                        && (self.ssh_connecting == Some(host_id)
+                            || matches!(
+                                connection_status,
+                                ConnectionStatus::Resolving
+                                    | ConnectionStatus::TrustRequired
+                                    | ConnectionStatus::Authenticating
+                                    | ConnectionStatus::Reconnecting
+                            ))
+                });
                 let icon_color = tab_icon_color(tab.color, remote, connection_active);
                 (
                     index,
@@ -15881,12 +15917,13 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.focus_pane_in_tab(index, pane_id, window, cx);
-                }),
-            );
+            .capture_any_mouse_down(cx.listener(
+                move |this, event: &MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left {
+                        this.focus_pane_in_tab(index, pane_id, window, cx);
+                    }
+                },
+            ));
         if chrome {
             card = card
                 .rounded(px(PANE_CARD_CORNER_RADIUS_AT_100_PCT_PX * zoom))
@@ -21317,14 +21354,17 @@ impl WorkspaceView {
                     self.config.terminal.cursor_style,
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Beam;
+                        this.config.terminal.cursor_style_explicit = true;
                         this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Block;
+                        this.config.terminal.cursor_style_explicit = true;
                         this.schedule_save_config(window, cx);
                     }),
                     cx.listener(|this, _, window, cx| {
                         this.config.terminal.cursor_style = CursorStyle::Underline;
+                        this.config.terminal.cursor_style_explicit = true;
                         this.schedule_save_config(window, cx);
                     }),
                 ))
@@ -23329,6 +23369,43 @@ fn floating_from_persisted(state: &PersistedTabState) -> Option<FloatingPane> {
     })
 }
 
+/// Pick which tab keeps focus when tab `closing_index` is removed.
+///
+/// Returns `(survivor tab id, closing tab was active)`. A background tab close keeps the active
+/// tab id; closing the active tab chooses the next tab in the same session strip, falling back to
+/// the previous one when the closed tab was last.
+fn close_tab_selection(
+    tabs: &[(TabId, SessionId)],
+    active_tab: usize,
+    closing_index: usize,
+) -> (Option<TabId>, bool) {
+    let Some(&(closing_id, closing_session)) = tabs.get(closing_index) else {
+        return (None, false);
+    };
+    let active_id = tabs.get(active_tab).map(|(id, _)| *id);
+    let closing_was_active = active_id == Some(closing_id);
+    if !closing_was_active {
+        return (active_id, false);
+    }
+    let visible: Vec<(usize, TabId)> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, session_id))| *session_id == closing_session)
+        .map(|(index, (id, _))| (index, *id))
+        .collect();
+    let position = visible
+        .iter()
+        .position(|(index, _)| *index == closing_index);
+    let survivor = position
+        .and_then(|position| {
+            visible
+                .get(position.saturating_add(1))
+                .or_else(|| position.checked_sub(1).and_then(|left| visible.get(left)))
+        })
+        .map(|(_, id)| *id);
+    (survivor, true)
+}
+
 fn layout_batch_key(revision: u64, commands: &[LayoutCommand]) -> String {
     let mut hasher = DefaultHasher::new();
     revision.hash(&mut hasher);
@@ -23678,6 +23755,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::open_command_palette))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::open_git_review_action))
             .on_action(cx.listener(Self::close_pane_action))
             .on_action(cx.listener(Self::toggle_maximize_pane))
             .on_action(cx.listener(Self::focus_pane_left))
@@ -27082,25 +27160,23 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis, SshTabPresence,
-        TabColor, ai_provider_selection_label, closing_divider_factor, command_palette_matches,
-        custom_action_matches, default_floating_rect, displayed_ssh_host_platform,
-        ellipsize_middle, ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
-        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
-        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
-        layout_batch_key, lerp_floating_rect, maximize_transition_rects, openssh_version,
-        palette_reveal_scroll_delta, pane_header_fit, parse_ssh_tags,
-        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_path_display,
-        resolve_user_home, resolved_ssh_host_platform, settings_section_matches,
-        settings_window_enabled_from, side_panel_visible_for_terminal_surface,
-        split_axis_child_widths, split_grow_factors, ssh_host_matches_query,
-        ssh_host_platform_from_remote, ssh_presence_status, tab_drag_leading,
-        tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
+        TabColor, ai_provider_selection_label, close_tab_selection, closing_divider_factor,
+        command_palette_matches, custom_action_matches, default_floating_rect,
+        displayed_ssh_host_platform, ellipsize_middle, ellipsize_tab_title_with,
+        floating_dock_target, floating_from_persisted, floating_moved_rect, floating_resized_rect,
+        focused_pane_tab_title, format_bytes, hosts_grid_card_width, hosts_grid_columns,
+        human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
+        maximize_transition_rects, openssh_version, palette_reveal_scroll_delta, pane_header_fit,
+        parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
+        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, settings_window_enabled_from,
+        side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
+        ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
+        tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
     };
     #[cfg(feature = "mascot")]
-    use super::{
-        MASCOT_EFFECTIVE_MAX_FPS, WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL,
-        WORKSPACE_TOPOLOGY_POLL_INTERVAL, mascot_frame_delay, mascot_state_needs_animation,
-    };
+    use super::{MASCOT_EFFECTIVE_MAX_FPS, mascot_frame_delay, mascot_state_needs_animation};
+    use super::{WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL, WORKSPACE_TOPOLOGY_POLL_INTERVAL};
     use nexus_activity::{PersistedPaneKind, PersistedPaneState, PersistedTabState};
     use nexus_domain::{
         AiProviderProfile, LayoutAxis, LayoutCommand, LayoutPane, LayoutPaneKind, LayoutSession,
@@ -27695,14 +27771,28 @@ mod tests {
 
     #[cfg(feature = "mascot")]
     #[test]
-    fn workspace_periodic_work_uses_a_bounded_refresh_budget() {
-        assert_eq!(MASCOT_EFFECTIVE_MAX_FPS, 2);
-        assert_eq!(mascot_frame_delay(0), std::time::Duration::from_secs(1));
-        assert_eq!(mascot_frame_delay(2), std::time::Duration::from_millis(500));
-        assert_eq!(
-            mascot_frame_delay(10),
-            std::time::Duration::from_millis(500)
-        );
+    fn close_tab_selection_keeps_background_close_and_uses_neighbour_for_active_close() {
+        let session_a = SessionId::new();
+        let session_b = SessionId::new();
+        let ids = [TabId::new(), TabId::new(), TabId::new(), TabId::new()];
+        let tabs = [
+            (ids[0], session_a),
+            (ids[1], session_a),
+            (ids[2], session_a),
+            (ids[3], session_b),
+        ];
+        // Closing tab 0 while tab 2 is active keeps tab 2 (now at index 1 after removal).
+        assert_eq!(close_tab_selection(&tabs, 2, 0), (Some(ids[2]), false));
+        // Closing the active middle tab moves to the next tab in the same session.
+        assert_eq!(close_tab_selection(&tabs, 1, 1), (Some(ids[2]), true));
+        // Closing the last tab of a session moves to the previous tab in that session.
+        assert_eq!(close_tab_selection(&tabs, 2, 2), (Some(ids[1]), true));
+        // Tabs from another session are not chosen as the neighbour.
+        assert_eq!(close_tab_selection(&tabs[..3], 0, 0), (Some(ids[1]), true));
+    }
+
+    #[test]
+    fn workspace_topology_polling_uses_a_bounded_refresh_budget() {
         assert_eq!(
             WORKSPACE_TOPOLOGY_POLL_INTERVAL,
             std::time::Duration::from_millis(500)
@@ -27710,6 +27800,18 @@ mod tests {
         assert_eq!(
             WORKSPACE_TOPOLOGY_IDLE_POLL_INTERVAL,
             std::time::Duration::from_secs(2)
+        );
+    }
+
+    #[cfg(feature = "mascot")]
+    #[test]
+    fn mascot_animation_uses_a_bounded_refresh_budget() {
+        assert_eq!(MASCOT_EFFECTIVE_MAX_FPS, 2);
+        assert_eq!(mascot_frame_delay(0), std::time::Duration::from_secs(1));
+        assert_eq!(mascot_frame_delay(2), std::time::Duration::from_millis(500));
+        assert_eq!(
+            mascot_frame_delay(10),
+            std::time::Duration::from_millis(500)
         );
     }
 

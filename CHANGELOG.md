@@ -14,6 +14,35 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 175 — terminal geometry, Git Review rewrite, focus and cwd fixes
+
+- **Startup terminal margins are stable.** Rich output rows now use the same
+  `timeline_output_horizontal_padding_px` inset as the direct terminal scene, so the first frames
+  no longer start with a wider side margin that shrinks after a couple of seconds.
+- **The terminal tail has breathing room without lifting the viewport.** A 10 px (scaled) trailing
+  inset is owned by the last timeline item's footer, not by a fixed gap above the composer; smooth
+  pixel scrolling can still bring output text right up to the composer edge.
+- **Git Review is a single virtualized list with search.** All changed files and their diff lines
+  render in one fixed-row `uniform_list` with a per-file name/path header; the title, mode/layout
+  switches, file sidebar, detail header and Esc button are gone. The only top chrome is a search
+  field with previous/next navigation and match highlighting across paths, hunks, additions,
+  removals and context lines (ADR-0096).
+- **Restarts keep the tab's real folder.** Restore prefers the archive snapshot cwd over a legacy
+  daemon layout cwd, restored local panes spawn in that folder, and the daemon layout now mirrors
+  cwd updates through `LayoutCommand::SetPaneCwd` (ADR-0097).
+- **Git change counters follow working-tree edits.** The active pane polls Git context on a short
+  cadence while visible, so files changing every couple of seconds (for example from opencode)
+  update the header badge without waiting for a shell block or HEAD change.
+- **Input cursor defaults to a block.** `TerminalConfig.cursor_style` defaults to `Block`, with a
+  `cursor_style_explicit` marker so old default configs migrate while an explicit Beam/Underline
+  choice in Settings is kept.
+- **Tab close and pane focus behave.** Closing a background tab preserves the active tab; closing
+  the active tab selects the next/previous tab in the session strip. Pane focus is captured before
+  child mouse handlers, so clicking anywhere in a pane (including a TUI such as opencode with mouse
+  reporting) focuses it and clears the dim state.
+- **Tab kind icons stay visible.** Local tabs no longer replace their kind icon with a connection
+  spinner while a newly split shell starts (including the Git Review split).
+
 # Iteration 174 — visible UI text moves into the embedded Russian catalog
 
 - **The interface actually changes language.** Settings rows and descriptions, hosts/SSH management,

@@ -227,6 +227,7 @@ impl VtEngineKind {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent terminal feature toggles and migration flags.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -243,6 +244,9 @@ pub struct TerminalConfig {
     pub scrollback_max_estimated_mib: usize,
     pub cursor_blink: bool,
     pub cursor_style: CursorStyle,
+    /// True only after the user explicitly chooses a cursor style in Settings. Older configs
+    /// without this key follow the Block default; an explicit Beam/Underline choice persists.
+    pub cursor_style_explicit: bool,
     pub running_command_presentation: RunningCommandPresentation,
     /// Read-only compatibility input for configs written by iteration 24.
     /// The value is migrated in `AppConfig::validated` and is never serialized.
@@ -269,7 +273,8 @@ impl Default for TerminalConfig {
             scrollback_lines: 10_000,
             scrollback_max_estimated_mib: 64,
             cursor_blink: true,
-            cursor_style: CursorStyle::Beam,
+            cursor_style: CursorStyle::Block,
+            cursor_style_explicit: false,
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
             keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
@@ -329,7 +334,7 @@ impl TerminalConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorStyle {
     Block,
@@ -1505,6 +1510,12 @@ impl AppConfig {
             self.terminal.vt_engine = default_vt_engine();
         }
         self.terminal.vt_engine = self.terminal.vt_engine.effective(VT_GHOSTTY_COMPILED);
+        // Iteration 175 one-time default flip: the command bar caret defaults to a block. A
+        // config written before the explicit-choice marker parses `false` and follows the new
+        // default; a style picked in Settings sets the marker and is preserved.
+        if !self.terminal.cursor_style_explicit {
+            self.terminal.cursor_style = CursorStyle::Block;
+        }
         if let Some(legacy_keep_bar) = self.terminal.keep_command_bar_for_short_commands.take() {
             self.terminal.running_command_presentation = if legacy_keep_bar {
                 RunningCommandPresentation::PersistentComposer
@@ -1969,6 +1980,26 @@ font_size = 12.0
             .terminal
             .font_size;
         assert!((custom_font_size - 12.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn iteration_175_cursor_style_defaults_to_block_and_keeps_explicit_choice() {
+        let default = AppConfig::default().validated().expect("default config");
+        assert_eq!(default.terminal.cursor_style, CursorStyle::Block);
+        assert!(!default.terminal.cursor_style_explicit);
+
+        // A config saved before the explicitness marker follows the new Block default even when
+        // it still carries the old beam value.
+        let mut legacy = AppConfig::default();
+        legacy.terminal.cursor_style = CursorStyle::Beam;
+        let migrated = legacy.validated().expect("migrated config");
+        assert_eq!(migrated.terminal.cursor_style, CursorStyle::Block);
+
+        let mut explicit = AppConfig::default();
+        explicit.terminal.cursor_style = CursorStyle::Beam;
+        explicit.terminal.cursor_style_explicit = true;
+        let kept = explicit.validated().expect("explicit config");
+        assert_eq!(kept.terminal.cursor_style, CursorStyle::Beam);
     }
 
     #[test]
