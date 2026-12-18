@@ -14,6 +14,24 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 176 — OSC 52 dialog, Git Review scrolling, remote daemon sessions, remote Tab completion
+
+- **The OSC 52 clipboard confirmation is a real modal.** The dialog is centred inside the pane with
+  its own background and styled buttons, no stray text, and it owns focus: every key is swallowed
+  while it is open, Escape denies, Enter allows, and both paths return focus to the terminal.
+- **Git Review scrolls like an editor diff preview.** A single wheel handler drives both axes, so a
+  gesture never scrolls diagonally and no tick is applied twice; horizontal scrolling works across
+  the full diff width with a draggable scrollbar, and clicking anywhere on the diff focuses the
+  review (Escape closes it).
+- **Git Review file headers show per-file counters.** Green `+N` and red `-N` sit directly after the
+  file name.
+- **Remote daemon sessions are remote.** The session starts in the server home, `cd ~` and paths are
+  the server's, the tab, pane header and session switcher identify the host, and the session is
+  grouped under its host instead of "This Mac".
+- **Tab completion works in remote sessions.** With a Nexus-verified integration the host-side
+  completion protocol runs and mirrors the completed buffer; otherwise the raw Tab key is forwarded
+  to the remote shell instead of opening the local filesystem selector.
+
 # Iteration 175 — terminal geometry, Git Review rewrite, focus and cwd fixes
 
 - **Startup terminal margins are stable.** Rich output rows now use the same

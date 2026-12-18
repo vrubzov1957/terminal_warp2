@@ -31,8 +31,8 @@ use gpui::{
     FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment,
     ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Render, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString,
-    Subscription, Task, TextRun, UniformListScrollHandle, Window, bounds, canvas, deferred, div,
-    fill, font, list, point, prelude::*, px, size, uniform_list,
+    Subscription, Task, TextRun, TouchPhase, UniformListScrollHandle, Window, bounds, canvas,
+    deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
 };
 use gpui_base::input::{InputBaseState, InputModeKind, NexusCaretShape};
 use gpui_component::input::{
@@ -65,7 +65,8 @@ use nexus_ergonomics::{
     ErgonomicsMode, InputSemanticKind, InputSemanticSpan, SemanticDecorationSnapshot, Suggestion,
 };
 use nexus_git_review::{
-    DiffLineKind, GitDiffMode, GitFileStatus, GitReviewLimits, GitReviewRequest, GitReviewSnapshot,
+    DiffLineKind, GitDiffMode, GitFileDiff, GitFileStatus, GitReviewLimits, GitReviewRequest,
+    GitReviewSnapshot,
 };
 use nexus_history::{
     HistoryCompletion, HistoryEntry, HistoryRecordDraft, HistorySearchRequest,
@@ -5350,8 +5351,10 @@ pub struct PaneView {
     git_review_matches: Arc<[usize]>,
     git_review_active_match: usize,
     git_review_max_line_chars: usize,
-    git_review_horizontal_scroll: ScrollHandle,
+    git_review_focus: FocusHandle,
     git_review_diff_scroll: UniformListScrollHandle,
+    git_review_horizontal_scroll: ScrollHandle,
+    git_review_scroll_gesture: GitReviewScrollGesture,
     git_review_render_rows: Arc<[GitReviewRenderRow]>,
     workspace_search_review: Option<WorkspaceSearchReviewState>,
     last_catalog_generation: u64,
@@ -5414,6 +5417,9 @@ pub struct PaneView {
     block_menu_dismissal: Option<BlockMenuDismissal>,
     hovered_output_target: Option<OutputTargetKey>,
     clipboard_confirmation: Option<ClipboardRequest>,
+    /// Focus owner for the OSC 52 confirmation dialog. While the dialog is open it owns the
+    /// keyboard so no keystroke can reach the terminal behind it.
+    clipboard_focus: FocusHandle,
     pending_history_delete: Option<(HistoryEntryId, Instant)>,
     last_editor_text: String,
     paste_suppressed_until: Option<Instant>,
@@ -5741,7 +5747,7 @@ impl PaneView {
         backend: SessionBackend,
         cwd: PathBuf,
     ) -> Self {
-        let mut view = Self::new_with_command_and_backend(
+        Self::new_with_command_and_backend(
             window,
             cx,
             config,
@@ -5754,9 +5760,8 @@ impl PaneView {
             None,
             true,
             Some(backend),
-        );
-        view.session_start_cwd = cwd;
-        view
+            Some(cwd),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5771,7 +5776,7 @@ impl PaneView {
         restored_context: RestoredSessionContext,
         pane_key: Option<String>,
     ) -> Self {
-        let mut view = Self::new_with_command_and_backend(
+        Self::new_with_command_and_backend(
             window,
             cx,
             config,
@@ -5784,9 +5789,8 @@ impl PaneView {
             pane_key,
             true,
             Some(backend),
-        );
-        view.session_start_cwd = cwd;
-        view
+            Some(cwd),
+        )
     }
 
     pub fn new_ssh(
@@ -5998,6 +6002,7 @@ impl PaneView {
             pane_key,
             spawn_session,
             None,
+            None,
         )
     }
 
@@ -6015,8 +6020,10 @@ impl PaneView {
         pane_key: Option<String>,
         spawn_session: bool,
         backend_override: Option<SessionBackend>,
+        session_start_cwd_override: Option<PathBuf>,
     ) -> Self {
         let backend = backend_override.unwrap_or_else(|| services.session_backend());
+        let remote_backend = backend.is_remote();
         let pane_key = pane_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let terminal_fallback_fonts = apply_runtime_terminal_font_fallback(&mut config, window);
         if let Some(context) = workspace_context.as_ref()
@@ -6028,18 +6035,23 @@ impl PaneView {
         }
         let session_bootstrap_started_at = Instant::now();
         let session_bootstrap_phase_since = session_bootstrap_started_at;
-        let session_start_cwd = session_command
-            .as_ref()
-            .map(|command| command.cwd.clone())
-            .or_else(|| {
-                archived_state
-                    .as_ref()
-                    .and_then(|(snapshot, _)| snapshot.cwd.clone())
-            })
-            .or_else(|| config.shell.initial_cwd.clone())
-            .or_else(|| std::env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("/"));
+        // A remote pane resolves its working directory on the daemon's host: the caller passes
+        // the remote path (or an empty path for the daemon's home) and local fallbacks such as
+        // `config.shell.initial_cwd` or the GUI process directory must never leak into it.
+        let session_start_cwd = session_start_cwd_override.unwrap_or_else(|| {
+            session_command
+                .as_ref()
+                .map(|command| command.cwd.clone())
+                .or_else(|| {
+                    archived_state
+                        .as_ref()
+                        .and_then(|(snapshot, _)| snapshot.cwd.clone())
+                })
+                .or_else(|| config.shell.initial_cwd.clone())
+                .or_else(|| std::env::var_os("NEXUS_INITIAL_CWD").map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/"))
+        });
         let composer = cx.new(|cx| {
             // Keep one native TextareaState for the lifetime of the pane: the composer is a
             // multi-line document, and only the multi-line engine has AutoGrow. AutoGrow measures
@@ -6062,6 +6074,8 @@ impl PaneView {
             composer
         });
         let foreground_input_focus = cx.focus_handle();
+        let git_review_focus = cx.focus_handle();
+        let clipboard_focus = cx.focus_handle();
         let overlay_query =
             cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Filter results")));
         let block_search =
@@ -6090,6 +6104,9 @@ impl PaneView {
         {
             initial_snapshot.pane_kind = command.pane_kind.clone();
             initial_snapshot.cwd_is_remote = matches!(&command.pane_kind, PaneKind::Ssh { .. });
+        }
+        if remote_backend {
+            initial_snapshot.cwd_is_remote = true;
         }
         let archived_block_ids = initial_snapshot
             .blocks
@@ -6205,8 +6222,10 @@ impl PaneView {
             git_review_matches: Arc::from([]),
             git_review_active_match: 0,
             git_review_max_line_chars: 0,
-            git_review_horizontal_scroll: ScrollHandle::new(),
+            git_review_focus: git_review_focus.clone(),
             git_review_diff_scroll: UniformListScrollHandle::new(),
+            git_review_horizontal_scroll: ScrollHandle::new(),
+            git_review_scroll_gesture: GitReviewScrollGesture::default(),
             git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
             workspace_search_review: None,
             last_catalog_generation: 0,
@@ -6261,6 +6280,7 @@ impl PaneView {
             block_menu_dismissal: None,
             hovered_output_target: None,
             clipboard_confirmation: None,
+            clipboard_focus: clipboard_focus.clone(),
             pending_history_delete: None,
             last_editor_text: String::new(),
             paste_suppressed_until: None,
@@ -7111,9 +7131,14 @@ impl PaneView {
                 self.snapshot.cwd_is_remote = true;
             }
         }
+        if self.backend.is_remote() {
+            self.snapshot.cwd_is_remote = true;
+        }
         if !self.restored_blocks.is_empty() {
             self.snapshot.blocks.clone_from(&self.restored_blocks);
-            self.snapshot.cwd = Some(self.session_start_cwd.clone());
+            if !self.session_start_cwd.as_os_str().is_empty() {
+                self.snapshot.cwd = Some(self.session_start_cwd.clone());
+            }
         }
         self.session = Some(handle.clone());
         // The workspace may know the session identity before or after this attach completes. Both
@@ -7234,6 +7259,12 @@ impl PaneView {
                         );
                     }
                     this.snapshot = snapshot;
+                    if this.backend.is_remote() {
+                        // The remote daemon owns a local shell on its own host, so its projection
+                        // reports `cwd_is_remote = false`. From this client's point of view every
+                        // path, service and completion on that pane belongs to the remote host.
+                        this.snapshot.cwd_is_remote = true;
+                    }
                     this.apply_pending_remote_completion(window, cx);
                     // Running-output snapshots are ordered deltas. Merge every publication
                     // into the persistent virtual model before deciding whether GPUI needs a
@@ -7478,7 +7509,7 @@ impl PaneView {
                     // workspace bootstrap, completion catalogs and Git off the terminal wakeup
                     // path; each remains driven by metadata that can actually affect it.
                     if semantic_refresh.clipboard {
-                        this.handle_clipboard_request(cx);
+                        this.handle_clipboard_request(window, cx);
                     }
                     if semantic_refresh.history {
                         this.reconcile_history();
@@ -8303,18 +8334,25 @@ impl PaneView {
             // daemon layout / archive pane kind and is the folder the new shell actually starts
             // in. A stale archive snapshot cwd must not make the tab header point at an older
             // folder until the next shell-integration prompt arrives.
+            let remote_backend = self.backend.is_remote();
             self.snapshot.cwd = if matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
                 && !self.session_start_cwd.as_os_str().is_empty()
             {
                 Some(self.session_start_cwd.clone())
+            } else if remote_backend {
+                snapshot.cwd.clone().or_else(|| {
+                    (!self.session_start_cwd.as_os_str().is_empty())
+                        .then(|| self.session_start_cwd.clone())
+                })
             } else {
                 snapshot
                     .cwd
                     .clone()
                     .or_else(|| Some(self.session_start_cwd.clone()))
             };
-            self.snapshot.cwd_is_remote = if matches!(self.snapshot.pane_kind, PaneKind::LocalShell)
-            {
+            self.snapshot.cwd_is_remote = if remote_backend {
+                true
+            } else if matches!(self.snapshot.pane_kind, PaneKind::LocalShell) {
                 false
             } else {
                 snapshot.cwd_is_remote
@@ -8490,7 +8528,30 @@ impl PaneView {
         )
     }
 
+    /// Whether this pane's shell and filesystem live on another machine: either a managed SSH
+    /// session or a `nexus-daemon` reached on a remote host. The remote daemon reports its own
+    /// shell as a local shell, so the client-side backend is the authority here.
+    #[must_use]
+    pub fn is_remote_session(&self) -> bool {
+        self.backend.is_remote() || matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. })
+    }
+
+    /// Stable identifier of the remote host owning this pane, if any.
+    #[must_use]
+    pub fn remote_host_id(&self) -> Option<String> {
+        if let Some(host_id) = self.backend.remote_host_id() {
+            return Some(host_id.to_owned());
+        }
+        match &self.snapshot.pane_kind {
+            PaneKind::Ssh { host_id, .. } => Some(host_id.clone()),
+            PaneKind::LocalShell => None,
+        }
+    }
+
     fn history_session_template_id(&self) -> Option<String> {
+        if let Some(host_id) = self.backend.remote_host_id() {
+            return Some(format!("remote:{host_id}"));
+        }
         match &self.snapshot.pane_kind {
             PaneKind::Ssh { host_id, .. } => Some(format!("ssh:{host_id}")),
             PaneKind::LocalShell => self
@@ -8507,8 +8568,7 @@ impl PaneView {
 
     #[must_use]
     pub fn ai_context_snapshot(&self, include_latest_block: bool) -> AiContextSnapshot {
-        let remote = matches!(self.snapshot.pane_kind, PaneKind::Ssh { .. });
-        if remote {
+        if self.is_remote_session() {
             return AiContextSnapshot {
                 remote: true,
                 ..AiContextSnapshot::default()
@@ -8973,6 +9033,7 @@ impl PaneView {
         self.git_review_error = None;
         self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.reset_git_review_search(window, cx);
+        self.git_review_focus.focus(window, cx);
         self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
@@ -9016,6 +9077,12 @@ impl PaneView {
     }
 
     fn route_focus(&self, mode: InteractionMode, window: &mut Window, cx: &mut Context<Self>) {
+        // A modal confirmation owns the keyboard until it is resolved, regardless of mode
+        // transitions the shell behind it goes through (running command → prompt).
+        if self.clipboard_confirmation.is_some() {
+            self.clipboard_focus.focus(window, cx);
+            return;
+        }
         if self.foreground_input_active_for_mode(mode) {
             // A submitted/running block owns stdin even during the brief interval where
             // shell integration has not yet switched the projected mode away from
@@ -9079,9 +9146,8 @@ impl PaneView {
     }
 
     fn startup_card_title(&self) -> String {
-        match &self.snapshot.pane_kind {
-            PaneKind::Ssh { .. } => self
-                .snapshot
+        if self.is_remote_session() {
+            self.snapshot
                 .shell_integration
                 .remote_platform
                 .as_deref()
@@ -9093,8 +9159,9 @@ impl PaneView {
                             &[("platform", &remote_platform_label(platform))],
                         )
                     },
-                ),
-            PaneKind::LocalShell => nexus_i18n::tr("Shell startup").to_owned(),
+                )
+        } else {
+            nexus_i18n::tr("Shell startup").to_owned()
         }
     }
 
@@ -9445,13 +9512,14 @@ impl PaneView {
             .remote_platform
             .as_deref()
             .and_then(TargetPlatform::from_remote_platform);
-        let remote_supported = matches!(
+        let remote_supported = (matches!(
             &projection.pane_kind,
             PaneKind::Ssh {
                 remote_mode: RemoteInteractionMode::Enhanced,
                 ..
             }
-        ) && projection.shell_integration.detected
+        ) || self.backend.is_remote())
+            && projection.shell_integration.detected
             && projection.shell_integration.session_matches
             && projection.shell_integration.trust == IntegrationTrust::NexusVerified
             && remote_platform.is_some();
@@ -10270,7 +10338,7 @@ impl PaneView {
 
     fn prefetch_shell_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session_template_id) = self.history_session_template_id()
-            && let PaneKind::Ssh { host_id, .. } = &self.snapshot.pane_kind
+            && self.is_remote_session()
         {
             let receiver = self.services.history.search(HistorySearchRequest {
                 request_generation: 0,
@@ -10286,24 +10354,27 @@ impl PaneView {
                 user_commands_only: true,
                 limit: 500,
             });
-            let remote_receivers = uuid::Uuid::parse_str(host_id)
-                .ok()
-                .map(SshHostId)
-                .map_or_default(|host_id| {
-                    [
-                        (".bash_history", ShellHistorySource::Bash),
-                        (".zsh_history", ShellHistorySource::Zsh),
-                    ]
-                    .into_iter()
-                    .filter_map(|(path, source)| {
-                        self.services
-                            .ssh
-                            .read_small_file(host_id, RemotePath::new(path).ok()?, 1024 * 1024)
-                            .ok()
-                            .map(|receiver| (source, path, receiver))
-                    })
-                    .collect::<Vec<_>>()
-                });
+            // Only managed SSH hosts have files readable through the SSH host store; a
+            // remote-daemon host id belongs to the remote host inventory instead.
+            let managed_ssh_host = match &self.snapshot.pane_kind {
+                PaneKind::Ssh { host_id, .. } => uuid::Uuid::parse_str(host_id).ok().map(SshHostId),
+                PaneKind::LocalShell => None,
+            };
+            let remote_receivers = managed_ssh_host.map_or_default(|host_id| {
+                [
+                    (".bash_history", ShellHistorySource::Bash),
+                    (".zsh_history", ShellHistorySource::Zsh),
+                ]
+                .into_iter()
+                .filter_map(|(path, source)| {
+                    self.services
+                        .ssh
+                        .read_small_file(host_id, RemotePath::new(path).ok()?, 1024 * 1024)
+                        .ok()
+                        .map(|receiver| (source, path, receiver))
+                })
+                .collect::<Vec<_>>()
+            });
             let task = cx.spawn_in(window, async move |this, cx| {
                 let mut commands = Vec::new();
                 if let Ok(Ok(result)) = receiver.recv_async().await {
@@ -10541,6 +10612,7 @@ impl PaneView {
         self.git_review_error = None;
         self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.reset_git_review_search(window, cx);
+        self.git_review_focus.focus(window, cx);
         self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
@@ -10644,8 +10716,9 @@ impl PaneView {
             .map_or_else(|| (Arc::from(Vec::new()), 0), git_review_render_rows);
         self.git_review_render_rows = rows;
         self.git_review_max_line_chars = max_line_chars;
-        self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_diff_scroll = UniformListScrollHandle::new();
+        self.git_review_horizontal_scroll = ScrollHandle::new();
+        self.git_review_scroll_gesture = GitReviewScrollGesture::default();
         self.recompute_git_review_matches(false);
     }
 
@@ -10709,7 +10782,7 @@ impl PaneView {
         cx.notify();
     }
 
-    fn close_git_review(&mut self, cx: &mut Context<Self>) {
+    fn close_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_review_open = false;
         self.git_review_error = None;
         // The snapshot can be several megabytes and is re-requested from the service cache on the
@@ -10720,9 +10793,53 @@ impl PaneView {
         self.git_review_matches = Arc::from([]);
         self.git_review_active_match = 0;
         self.git_review_max_line_chars = 0;
-        self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_diff_scroll = UniformListScrollHandle::new();
+        self.git_review_horizontal_scroll = ScrollHandle::new();
+        self.git_review_scroll_gesture = GitReviewScrollGesture::default();
+        self.focus_prompt(window, cx);
         cx.notify();
+    }
+
+    /// Applies a wheel gesture over the Git Review diff to exactly one axis: horizontal deltas
+    /// move the diff sideways, vertical deltas move the virtual list, and a diagonal gesture is
+    /// locked to the axis it started on (or switched only when the other axis becomes clearly
+    /// dominant). Both offsets are driven here, so no tick is applied twice.
+    fn handle_git_review_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        let Some(axis) = self
+            .git_review_scroll_gesture
+            .resolve(delta, event.touch_phase)
+        else {
+            return;
+        };
+        match axis {
+            GitReviewScrollAxis::Horizontal => {
+                let max = self.git_review_horizontal_scroll.max_offset().x;
+                let mut offset = self.git_review_horizontal_scroll.offset();
+                let next = (offset.x + delta.x).clamp(-max, px(0.0));
+                if next != offset.x {
+                    offset.x = next;
+                    self.git_review_horizontal_scroll.set_offset(offset);
+                    cx.notify();
+                }
+            }
+            GitReviewScrollAxis::Vertical => {
+                let base_handle = self.git_review_diff_scroll.0.borrow().base_handle.clone();
+                let max = base_handle.max_offset().y;
+                let mut offset = base_handle.offset();
+                let next = (offset.y + delta.y).clamp(-max, px(0.0));
+                if next != offset.y {
+                    offset.y = next;
+                    base_handle.set_offset(offset);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn refresh_editor_semantics(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -11377,7 +11494,7 @@ impl PaneView {
         })
     }
 
-    fn handle_clipboard_request(&mut self, cx: &mut Context<Self>) {
+    fn handle_clipboard_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.snapshot.clipboard_request.clone() else {
             return;
         };
@@ -11405,12 +11522,21 @@ impl PaneView {
                     .is_none_or(|pending| pending.id != request.id)
                 {
                     self.clipboard_confirmation = Some(request);
+                    // The dialog is modal: take focus so the composer/terminal cannot receive
+                    // keystrokes meant for the confirmation buttons.
+                    self.clipboard_focus.focus(window, cx);
+                    cx.notify();
                 }
             }
         }
     }
 
-    fn resolve_clipboard_request(&mut self, allow: bool, cx: &mut Context<Self>) {
+    fn resolve_clipboard_request(
+        &mut self,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(request) = self.clipboard_confirmation.take() else {
             return;
         };
@@ -11425,6 +11551,8 @@ impl PaneView {
         if let Some(session) = &self.session {
             session.acknowledge_clipboard_request(request.id);
         }
+        // Return keyboard ownership to the pane the dialog was covering.
+        self.focus_prompt(window, cx);
         cx.notify();
     }
 
@@ -11434,24 +11562,60 @@ impl PaneView {
             .as_ref()
             .expect("clipboard request checked by caller");
         let preview = request.text.chars().take(240).collect::<String>();
+        let preview = if preview.is_empty() {
+            nexus_i18n::tr("(empty clipboard text)").to_owned()
+        } else {
+            preview
+        };
         div()
+            .id("clipboard-confirmation")
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba_opacity_local(Palette::background(), 0.55))
+            .p_4()
+            .occlude()
+            .track_focus(&self.clipboard_focus)
+            .key_context("NexusClipboardConfirmation")
+            .bg(rgba_opacity_local(Palette::background(), 0.72))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.clipboard_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Modal keyboard ownership: swallow every key so nothing leaks into the
+                // terminal or composer behind the dialog.
+                cx.stop_propagation();
+                match clipboard_dialog_key(&event.keystroke.key, &event.keystroke.modifiers) {
+                    ClipboardDialogKey::Deny => {
+                        this.resolve_clipboard_request(false, window, cx);
+                    }
+                    ClipboardDialogKey::Allow => {
+                        this.resolve_clipboard_request(true, window, cx);
+                    }
+                    ClipboardDialogKey::Swallow => {}
+                }
+            }))
             .child(
                 div()
                     .w(px(460.0))
+                    .max_w_full()
+                    .overflow_hidden()
                     .rounded_xl()
                     .border_1()
-                    .border_color(Palette::border())
+                    .border_color(rgba_opacity_local(Palette::foreground(), 0.14))
                     .bg(Palette::surface_raised())
-                    .p_5()
+                    .shadow_lg()
+                    .p_4()
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(Palette::foreground())
                             .child(nexus_i18n::tr("Allow terminal clipboard write?")),
                     )
@@ -11467,35 +11631,43 @@ impl PaneView {
                     )
                     .child(
                         div()
+                            .id("clipboard-confirmation-preview")
                             .mt_3()
+                            .w_full()
                             .max_h(px(120.0))
-                            .overflow_y_scrollbar()
+                            .overflow_hidden()
                             .rounded_md()
+                            .border_1()
+                            .border_color(rgba_opacity_local(Palette::foreground(), 0.08))
                             .bg(Palette::background())
                             .p_3()
                             .font_family(self.config.terminal.resolved_font_family().to_owned())
                             .text_size(px(10.5))
                             .text_color(Palette::muted())
+                            .whitespace_normal()
                             .child(preview),
                     )
                     .child(
                         div()
                             .mt_4()
                             .flex()
+                            .items_center()
                             .justify_end()
                             .gap_2()
-                            .child(action_button(
+                            .child(clipboard_dialog_button(
                                 "deny-osc52",
                                 nexus_i18n::tr("Deny"),
-                                cx.listener(|this, _, _, cx| {
-                                    this.resolve_clipboard_request(false, cx);
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.resolve_clipboard_request(false, window, cx);
                                 }),
                             ))
-                            .child(action_button(
+                            .child(clipboard_dialog_button(
                                 "allow-osc52",
                                 nexus_i18n::tr("Allow once"),
-                                cx.listener(|this, _, _, cx| {
-                                    this.resolve_clipboard_request(true, cx);
+                                true,
+                                cx.listener(|this, _, window, cx| {
+                                    this.resolve_clipboard_request(true, window, cx);
                                 }),
                             )),
                     ),
@@ -13713,6 +13885,14 @@ impl PaneView {
         if self.request_remote_line_completion(window, cx) {
             return;
         }
+        if self.is_remote_session() {
+            // A remote pane has no local filesystem to offer in the selector. When the host
+            // integration cannot run the verified line-report protocol (older helper, disabled
+            // integration), forward the draft and Tab to the remote shell so its own
+            // Readline/ZLE completion handles the request.
+            self.forward_tab_to_remote_shell(cx);
+            return;
+        }
         let anchor = self.composer_completion_anchor(cx);
         let path_target = self.tab_token_targets_path_or_directory(cx, &anchor);
         if anchor.command_position && !path_target && self.accept_intent_tip(window, cx) {
@@ -13728,10 +13908,32 @@ impl PaneView {
         let integration = &self.snapshot.shell_integration;
         remote_line_completion_available(
             &self.snapshot.pane_kind,
+            self.backend.is_remote(),
             self.effective_mode(),
             self.session.is_some(),
             integration,
         )
+    }
+
+    /// Raw-Tab fallback for a remote pane whose integration does not advertise the verified
+    /// line-report protocol. The draft is placed in the remote shell's own editor buffer (the
+    /// same clear sequence native submissions use) and Tab is forwarded, so completion runs on
+    /// the host. The local filesystem selector must never open for a remote session.
+    fn forward_tab_to_remote_shell(&mut self, cx: &mut Context<Self>) {
+        let draft = self.composer.read(cx).value().to_string();
+        let mut bytes = Vec::with_capacity(draft.len() + 16);
+        if draft.len() <= MAX_REMOTE_COMPLETION_DRAFT_BYTES {
+            bytes.extend_from_slice(NATIVE_LINE_CLEAR_SEQUENCE);
+            bytes.extend_from_slice(draft.as_bytes());
+        }
+        bytes.push(b'\t');
+        let Some(session) = &self.session else {
+            return;
+        };
+        if let Err(error) = session.write_raw(bytes) {
+            self.status_message = Some(error.to_string());
+        }
+        cx.notify();
     }
 
     /// Send the current draft and one Tab to the host shell, then ask Readline to report the
@@ -14226,22 +14428,16 @@ impl PaneView {
                 let input = self.composer.read(cx);
                 (input.value().to_string(), input_cursor_byte(input))
             };
-            let hot_host_history =
-                match (&self.snapshot.pane_kind, self.history_session_template_id()) {
-                    (PaneKind::Ssh { .. }, Some(session_template_id)) => self
-                        .services
-                        .history
-                        .hot_candidates_for_session_template(
-                            "",
-                            500,
-                            &session_template_id,
-                            Some(true),
-                        )
-                        .into_iter()
-                        .map(|entry| history_draft_command(&entry.command))
-                        .collect::<Vec<_>>(),
-                    (PaneKind::Ssh { .. }, None) | (PaneKind::LocalShell, _) => Vec::new(),
-                };
+            let hot_host_history = match self.history_session_template_id() {
+                Some(session_template_id) if self.is_remote_session() => self
+                    .services
+                    .history
+                    .hot_candidates_for_session_template("", 500, &session_template_id, Some(true))
+                    .into_iter()
+                    .map(|entry| history_draft_command(&entry.command))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
             let values = prompt_history_matches(
                 self.snapshot
                     .blocks
@@ -22645,35 +22841,52 @@ impl PaneView {
             .min_h_0()
             .min_w(content_width)
             .bg(Palette::background());
+            // One wheel gesture scrolls exactly one axis. The list and the horizontal container
+            // are both driven from `handle_git_review_wheel`, so a diagonal swipe can never move
+            // the diff diagonally, and each wheel tick is applied once (the previous manual
+            // handler ran after the list had already scrolled vertically, doubling every tick).
+            // The transparent surface in front of the list owns the wheel and mouse events: it
+            // occludes the list hitbox, so the list's own wheel listener stays inactive.
             div()
-                .id("git-review-unified-horizontal")
+                .id("git-review-body")
                 .flex()
                 .flex_1()
+                .w_full()
                 .min_h_0()
-                .track_scroll(&self.git_review_horizontal_scroll)
-                .overflow_x_scrollbar()
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                    let delta = event.delta.pixel_delta(px(24.0));
-                    if delta.x != px(0.0) && delta.y == px(0.0) {
-                        let offset = this.git_review_horizontal_scroll.offset();
-                        let maximum = this.git_review_horizontal_scroll.max_offset();
-                        let next_x = clamp_pixels(offset.x + delta.x, -maximum.x, px(0.0));
-                        this.git_review_horizontal_scroll
-                            .set_offset(point(next_x, px(0.0)));
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if delta.y != px(0.0) {
-                        let offset = this.git_review_diff_scroll.offset();
-                        let maximum = uniform_list_max_offset(&this.git_review_diff_scroll);
-                        let next_y = clamp_pixels(offset.y + delta.y, -maximum.y, px(0.0));
-                        this.git_review_diff_scroll
-                            .set_offset(point(px(0.0), next_y));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
+                .relative()
+                .overflow_hidden()
                 .bg(Palette::background())
-                .child(list)
+                .child(
+                    div()
+                        .id("git-review-unified-horizontal")
+                        .flex()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .track_scroll(&self.git_review_horizontal_scroll)
+                        .child(list),
+                )
+                .child(
+                    div()
+                        .id("git-review-wheel-surface")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_scroll_wheel(cx.listener(
+                            |this, event: &ScrollWheelEvent, window, cx| {
+                                this.handle_git_review_wheel(event, window, cx);
+                            },
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.git_review_focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .horizontal_scrollbar(&self.git_review_horizontal_scroll)
                 .into_any_element()
         };
         let counter_color = if has_query && total_matches == 0 {
@@ -22686,14 +22899,15 @@ impl PaneView {
             .absolute()
             .inset_0()
             .occlude()
+            .track_focus(&self.git_review_focus)
             .on_scroll_wheel(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
             .key_context("NexusGitReview")
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
-                    this.close_git_review(cx);
+                    this.close_git_review(window, cx);
                 }
             }))
             .flex()
@@ -22785,7 +22999,13 @@ impl Render for PaneView {
         // silently stops receiving input. Re-assert ownership whenever some other
         // surface stole focus; overlays and review editors legitimately keep their own
         // focus and are excluded here.
-        if !review_surface_open
+        if self.clipboard_confirmation.is_some() {
+            // Modal dialog: it must hold focus on every frame, even if a snapshot or mode
+            // transition tried to hand it back to the composer/terminal.
+            if window.focused(cx).as_ref() != Some(&self.clipboard_focus) {
+                self.clipboard_focus.focus(window, cx);
+            }
+        } else if !review_surface_open
             && self.overlay.is_none()
             && !self.chrome_overlay_owns_focus
             && self.tab_active
@@ -26325,6 +26545,93 @@ fn git_review_render_rows(snapshot: &GitReviewSnapshot) -> (Arc<[GitReviewRender
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Per-file change counters rendered at the right edge of that file's header row: additions
+/// in green, deletions in red.
+fn git_review_file_stats_labels(file: &GitFileDiff) -> (String, String) {
+    (
+        format!("+{}", file.additions),
+        format!("-{}", file.deletions),
+    )
+}
+
+/// Axis a Git Review wheel gesture is locked to. A gesture never scrolls both axes, so a
+/// diagonal swipe moves the diff either sideways or along the file, never both at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum GitReviewScrollAxis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+/// Gesture state for Git Review wheel input: the axis chosen for the current gesture and the
+/// timestamp of the previous event, used to decide when a new gesture starts.
+#[derive(Clone, Copy, Debug, Default)]
+struct GitReviewScrollGesture {
+    axis: Option<GitReviewScrollAxis>,
+    last_event: Option<std::time::Instant>,
+}
+
+impl GitReviewScrollGesture {
+    /// Events closer together than this belong to the same gesture.
+    const SEPARATION: std::time::Duration = std::time::Duration::from_millis(28);
+    /// The other axis must be this much stronger before the gesture switches to it.
+    const UNLOCK_PERCENT: f32 = 1.9;
+    /// Tiny cross-axis jitter below this never switches the axis.
+    const UNLOCK_LOWER_BOUND: f32 = 6.0;
+
+    fn resolve(
+        &mut self,
+        delta: Point<Pixels>,
+        touch_phase: TouchPhase,
+    ) -> Option<GitReviewScrollAxis> {
+        self.resolve_at(delta, touch_phase, std::time::Instant::now())
+    }
+
+    fn resolve_at(
+        &mut self,
+        delta: Point<Pixels>,
+        touch_phase: TouchPhase,
+        now: std::time::Instant,
+    ) -> Option<GitReviewScrollAxis> {
+        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.axis = None;
+            self.last_event = None;
+            return None;
+        }
+        let x = delta.x.abs();
+        let y = delta.y.abs();
+        if x == px(0.0) && y == px(0.0) {
+            return self.axis;
+        }
+        let dominant = if x <= y {
+            GitReviewScrollAxis::Vertical
+        } else {
+            GitReviewScrollAxis::Horizontal
+        };
+        let starts_new_gesture = matches!(touch_phase, TouchPhase::Started)
+            || self
+                .last_event
+                .is_none_or(|last_event| now.duration_since(last_event) >= Self::SEPARATION);
+        let axis = match self.axis {
+            _ if starts_new_gesture => dominant,
+            None => dominant,
+            Some(current) => {
+                let (current_delta, other_delta) = match current {
+                    GitReviewScrollAxis::Vertical => (y, x),
+                    GitReviewScrollAxis::Horizontal => (x, y),
+                };
+                let unlock = other_delta > current_delta
+                    && other_delta >= current_delta * Self::UNLOCK_PERCENT
+                    && other_delta >= px(Self::UNLOCK_LOWER_BOUND);
+                if unlock { dominant } else { current }
+            }
+        };
+        self.axis = Some(axis);
+        self.last_event = Some(now);
+        Some(axis)
+    }
+}
+
 fn render_git_review_unified_row(
     snapshot: &GitReviewSnapshot,
     row: Option<GitReviewRenderRow>,
@@ -26423,15 +26730,18 @@ fn render_git_review_unified_row(
                         )),
                 )
             })
-            .child(div().flex_1().min_w(px(0.0)))
-            .child(
+            .child({
+                let (additions, deletions) = git_review_file_stats_labels(file);
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .flex_shrink_0()
                     .ml_2()
                     .text_size(px(8.5))
-                    .text_color(Palette::faint())
-                    .child(format!("+{} -{}", file.additions, file.deletions)),
-            )
+                    .child(div().text_color(Palette::success()).child(additions))
+                    .child(div().text_color(Palette::danger()).child(deletions))
+            })
             .into_any_element()
         }
         GitReviewRenderRow::HunkHeader {
@@ -26581,10 +26891,6 @@ fn render_git_review_unified_row(
 fn rgba_opacity_local(mut color: gpui::Rgba, opacity: f32) -> gpui::Rgba {
     color.a *= opacity.clamp(0.0, 1.0);
     color
-}
-
-fn uniform_list_max_offset(handle: &UniformListScrollHandle) -> Point<Pixels> {
-    handle.0.borrow().base_handle.max_offset()
 }
 
 const fn picker_is_composer_inverted(kind: OverlayKind) -> bool {
@@ -29379,6 +29685,56 @@ fn action_button(
         .on_click(listener)
 }
 
+/// Decision for one key pressed while the modal OSC 52 confirmation dialog owns the keyboard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardDialogKey {
+    Allow,
+    Deny,
+    Swallow,
+}
+
+/// Escape denies; plain Enter allows once; every other key is swallowed so it cannot reach the
+/// terminal behind the modal.
+fn clipboard_dialog_key(key: &str, modifiers: &gpui::Modifiers) -> ClipboardDialogKey {
+    if key.eq_ignore_ascii_case("escape") {
+        ClipboardDialogKey::Deny
+    } else if is_enter_key(key) && !modifiers.platform && !modifiers.control && !modifiers.alt {
+        ClipboardDialogKey::Allow
+    } else {
+        ClipboardDialogKey::Swallow
+    }
+}
+
+/// Button used by modal confirmation dialogs: carries its own visible surface so it never
+/// reads as floating text over the dialog card.
+fn clipboard_dialog_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    primary: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let base = div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_lg()
+        .px_3()
+        .py(px(6.0))
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM);
+    let styled = if primary {
+        base.bg(Palette::accent())
+            .text_color(Palette::background())
+            .hover(|this| this.opacity(0.88))
+    } else {
+        base.bg(Palette::surface())
+            .border_1()
+            .border_color(rgba_opacity_local(Palette::foreground(), 0.16))
+            .text_color(Palette::foreground())
+            .hover(|this| this.bg(Palette::surface_raised()))
+    };
+    styled.child(label.into()).on_click(listener)
+}
+
 fn interrupt_action_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<String>,
@@ -30779,18 +31135,20 @@ fn remote_completion_request_bytes(draft: &str) -> Vec<u8> {
 /// shell must never receive the private sequences.
 fn remote_line_completion_available(
     pane_kind: &PaneKind,
+    remote_daemon: bool,
     mode: InteractionMode,
     has_session: bool,
     integration: &nexus_domain::ShellIntegrationInfo,
 ) -> bool {
     has_session
-        && matches!(
-            pane_kind,
-            PaneKind::Ssh {
-                remote_mode: RemoteInteractionMode::Enhanced,
-                ..
-            }
-        )
+        && (remote_daemon
+            || matches!(
+                pane_kind,
+                PaneKind::Ssh {
+                    remote_mode: RemoteInteractionMode::Enhanced,
+                    ..
+                }
+            ))
         && mode == InteractionMode::NativePrompt
         && integration.session_matches
         && integration.trust == IntegrationTrust::NexusVerified
@@ -30965,7 +31323,7 @@ mod tests {
     use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
     use gpui::{
         Bounds, FollowMode, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
-        MouseButton, bounds, point, px, size,
+        MouseButton, TouchPhase, bounds, point, px, size,
     };
     use gpui_base::input::NexusCaretShape;
     use gpui_component::input::Position;
@@ -34050,6 +34408,108 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_dialog_swallows_every_key_and_maps_escape_and_enter() {
+        let plain = gpui::Modifiers::default();
+        assert_eq!(
+            super::clipboard_dialog_key("escape", &plain),
+            super::ClipboardDialogKey::Deny
+        );
+        assert_eq!(
+            super::clipboard_dialog_key("enter", &plain),
+            super::ClipboardDialogKey::Allow
+        );
+        assert_eq!(
+            super::clipboard_dialog_key("return", &plain),
+            super::ClipboardDialogKey::Allow
+        );
+        // Typed characters, control chords and modified Enter never reach the terminal and
+        // never resolve the dialog by accident.
+        assert_eq!(
+            super::clipboard_dialog_key("a", &plain),
+            super::ClipboardDialogKey::Swallow
+        );
+        assert_eq!(
+            super::clipboard_dialog_key("c", &gpui::Modifiers::control()),
+            super::ClipboardDialogKey::Swallow
+        );
+        assert_eq!(
+            super::clipboard_dialog_key("enter", &gpui::Modifiers::control()),
+            super::ClipboardDialogKey::Swallow
+        );
+    }
+
+    #[test]
+    fn git_review_file_header_stats_are_per_file() {
+        let mut file = GitFileDiff {
+            old_path: Some(PathBuf::from("src/lib.rs")),
+            new_path: PathBuf::from("src/lib.rs"),
+            status: GitFileStatus::Modified,
+            additions: 12,
+            deletions: 3,
+            binary: false,
+            hunks: Vec::new(),
+        };
+        assert_eq!(
+            super::git_review_file_stats_labels(&file),
+            ("+12".to_owned(), "-3".to_owned())
+        );
+        file.additions = 0;
+        file.deletions = 5;
+        assert_eq!(
+            super::git_review_file_stats_labels(&file),
+            ("+0".to_owned(), "-5".to_owned())
+        );
+    }
+
+    #[test]
+    fn git_review_wheel_gesture_locks_to_one_axis() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut gesture = super::GitReviewScrollGesture::default();
+        // A swipe that starts vertical stays vertical while the sideways part stays weak.
+        assert_eq!(
+            gesture.resolve_at(point(px(2.0), px(20.0)), TouchPhase::Started, start),
+            Some(super::GitReviewScrollAxis::Vertical)
+        );
+        assert_eq!(
+            gesture.resolve_at(
+                point(px(3.0), px(18.0)),
+                TouchPhase::Moved,
+                start + Duration::from_millis(10)
+            ),
+            Some(super::GitReviewScrollAxis::Vertical)
+        );
+        // A clearly dominant sideways delta switches the gesture instead of scrolling diagonally.
+        assert_eq!(
+            gesture.resolve_at(
+                point(px(40.0), px(4.0)),
+                TouchPhase::Moved,
+                start + Duration::from_millis(20)
+            ),
+            Some(super::GitReviewScrollAxis::Horizontal)
+        );
+        // After a pause the next event starts a new gesture and picks its dominant axis again.
+        assert_eq!(
+            gesture.resolve_at(
+                point(px(1.0), px(30.0)),
+                TouchPhase::Moved,
+                start + Duration::from_millis(200)
+            ),
+            Some(super::GitReviewScrollAxis::Vertical)
+        );
+        // Ending the gesture clears the axis so the next one is decided from scratch.
+        assert_eq!(
+            gesture.resolve_at(
+                point(px(10.0), px(10.0)),
+                TouchPhase::Ended,
+                start + Duration::from_millis(210)
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn host_completion_requires_enhanced_verified_line_report() {
         let enhanced = PaneKind::Ssh {
             host_id: "host".to_owned(),
@@ -34072,24 +34532,28 @@ mod tests {
         };
         assert!(remote_line_completion_available(
             &enhanced,
+            false,
             InteractionMode::NativePrompt,
             true,
             &integration
         ));
         assert!(!remote_line_completion_available(
             &classic,
+            false,
             InteractionMode::NativePrompt,
             true,
             &integration
         ));
         assert!(!remote_line_completion_available(
             &enhanced,
+            false,
             InteractionMode::InlinePassthrough,
             true,
             &integration
         ));
         assert!(!remote_line_completion_available(
             &enhanced,
+            false,
             InteractionMode::NativePrompt,
             false,
             &integration
@@ -34099,6 +34563,7 @@ mod tests {
         no_report.capabilities.remove("line-report");
         assert!(!remote_line_completion_available(
             &enhanced,
+            false,
             InteractionMode::NativePrompt,
             true,
             &no_report
@@ -34108,6 +34573,7 @@ mod tests {
         third_party.trust = IntegrationTrust::ThirdPartyOsc133;
         assert!(!remote_line_completion_available(
             &enhanced,
+            false,
             InteractionMode::NativePrompt,
             true,
             &third_party
@@ -34116,9 +34582,34 @@ mod tests {
         let local = PaneKind::LocalShell;
         assert!(!remote_line_completion_available(
             &local,
+            false,
             InteractionMode::NativePrompt,
             true,
             &integration
+        ));
+
+        // A remote-daemon pane reports its shell as a local shell, but its verified integration
+        // owns the host-side completion protocol just like enhanced SSH.
+        assert!(remote_line_completion_available(
+            &local,
+            true,
+            InteractionMode::NativePrompt,
+            true,
+            &integration
+        ));
+        assert!(!remote_line_completion_available(
+            &local,
+            true,
+            InteractionMode::NativePrompt,
+            true,
+            &no_report
+        ));
+        assert!(!remote_line_completion_available(
+            &local,
+            true,
+            InteractionMode::NativePrompt,
+            true,
+            &third_party
         ));
     }
 

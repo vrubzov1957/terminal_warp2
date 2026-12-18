@@ -24,8 +24,28 @@ __nexus_osc() {
   printf '\e]%s\e\\' "$1"
 }
 
+# Report the real runtime platform (distro id when available, otherwise the kernel name).
+__nexus_detect_platform() {
+  local key value id=""
+  if [[ -r /etc/os-release ]]; then
+    while IFS='=' read -r key value; do
+      if [[ "$key" == "ID" ]]; then
+        id="${(Q)value}"
+        break
+      fi
+    done < /etc/os-release
+  fi
+  if [[ -z "$id" ]]; then
+    id="${(L)$(uname -s 2>/dev/null)}"
+  fi
+  printf '%s' "${id:-linux}"
+}
+typeset -g __NEXUS_REMOTE_PLATFORM="${NEXUS_REMOTE_PLATFORM:-$(__nexus_detect_platform)}"
+typeset -g __NEXUS_CAPS="osc133,osc7,catalog,line-clear"
+typeset -g __NEXUS_LINE_REPORT_BOUND=0
+
 __nexus_private_event() {
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;event=$1;caps=osc133,osc7,catalog,line-clear"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;platform=${__NEXUS_REMOTE_PLATFORM};event=$1;caps=${__NEXUS_CAPS}"
 }
 
 __nexus_emit_marker() {
@@ -105,11 +125,28 @@ __nexus_clear_native_line() {
 }
 zle -N __nexus_clear_native_line
 
+# Answer a Nexus completion request with ZLE's current buffer. Advertised only after the
+# widget is bound in the emacs keymap.
+__nexus_report_line() {
+  local __nexus_line="${BUFFER:-}"
+  local __nexus_encoded
+  __nexus_encoded="$(printf '%s' "$__nexus_line" | base64 2>/dev/null | tr -d '\n')"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=zsh;platform=${__NEXUS_REMOTE_PLATFORM};event=line;line=${__nexus_encoded}"
+}
+zle -N __nexus_report_line
+
 __nexus_bind_native_line_clear() {
   local keymap
   for keymap in emacs viins vicmd; do
     bindkey -M "$keymap" $'\e[99;78~' __nexus_clear_native_line 2>/dev/null || true
   done
+  if [[ "$__NEXUS_LINE_REPORT_BOUND" != 1 ]] \
+      && bindkey -M emacs $'\e\C-_' __nexus_report_line 2>/dev/null; then
+    bindkey -M viins $'\e\C-_' __nexus_report_line 2>/dev/null || true
+    bindkey -M vicmd $'\e\C-_' __nexus_report_line 2>/dev/null || true
+    typeset -g __NEXUS_LINE_REPORT_BOUND=1
+    typeset -g __NEXUS_CAPS="osc133,osc7,catalog,line-clear,line-report"
+  fi
 }
 
 __nexus_preexec() {

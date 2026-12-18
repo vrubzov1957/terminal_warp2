@@ -2393,29 +2393,50 @@ impl WorkspaceView {
 
     fn filtered_session_indices(&self, cx: &gpui::App) -> Vec<usize> {
         let query = self.session_filter.read(cx).value().trim().to_lowercase();
-        if query.is_empty() {
-            return (0..self.sessions.len()).collect();
+        let matches = |session: &SessionRecord| {
+            query.is_empty()
+                || Self::session_label(session).to_lowercase().contains(&query)
+                || session
+                    .root_cwd
+                    .as_ref()
+                    .is_some_and(|cwd| cwd.display().to_string().to_lowercase().contains(&query))
+                || self.tabs.iter().any(|tab| {
+                    tab.session_id == session.id
+                        && tab
+                            .active_pane()
+                            .read(cx)
+                            .title()
+                            .to_lowercase()
+                            .contains(&query)
+                })
+        };
+        // Local sessions form the `This Mac` group; remote-daemon sessions are listed under
+        // their host in the `Remote` section, in host-inventory order. The returned positions
+        // are the flat keyboard-navigation order over both groups.
+        let mut local = Vec::new();
+        let mut remote: Vec<usize> = Vec::new();
+        for (index, session) in self.sessions.iter().enumerate() {
+            if !matches(session) {
+                continue;
+            }
+            if session.endpoint.is_local() {
+                local.push(index);
+            } else {
+                remote.push(index);
+            }
         }
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| {
-                Self::session_label(session).to_lowercase().contains(&query)
-                    || session.root_cwd.as_ref().is_some_and(|cwd| {
-                        cwd.display().to_string().to_lowercase().contains(&query)
-                    })
-                    || self.tabs.iter().any(|tab| {
-                        tab.session_id == session.id
-                            && tab
-                                .active_pane()
-                                .read(cx)
-                                .title()
-                                .to_lowercase()
-                                .contains(&query)
-                    })
-            })
-            .map(|(index, _)| index)
-            .collect()
+        let host_order = |session: &SessionRecord| -> usize {
+            let SessionEndpoint::RemoteDaemon { host_id } = &session.endpoint else {
+                return usize::MAX;
+            };
+            self.remote_hosts
+                .iter()
+                .position(|host| &host.id == host_id)
+                .unwrap_or(usize::MAX)
+        };
+        remote.sort_by_key(|index| (host_order(&self.sessions[*index]), *index));
+        local.extend(remote);
+        local
     }
 
     fn accept_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6836,6 +6857,43 @@ impl WorkspaceView {
                 SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
                 SessionEndpoint::Local => None,
             })
+    }
+
+    /// Remote identity of a tab for strip/rail rendering: managed SSH tabs resolve through the
+    /// SSH host store, remote-daemon tabs through the owning session's host inventory entry.
+    fn tab_remote_identity(&self, tab: &Tab, _cx: &gpui::App) -> (bool, Option<String>) {
+        if tab.ssh_host_id.is_some() {
+            let label = tab.ssh_title.clone().or_else(|| {
+                tab.ssh_host_id.and_then(|host_id| {
+                    self.ssh_hosts
+                        .iter()
+                        .find(|host| host.id == host_id)
+                        .map(ssh_host_tab_title)
+                })
+            });
+            return (true, label);
+        }
+        let host_id = self
+            .sessions
+            .iter()
+            .find(|session| session.id == tab.session_id)
+            .and_then(|session| match &session.endpoint {
+                SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
+                SessionEndpoint::Local => None,
+            });
+        match host_id {
+            Some(host_id) => {
+                let label = self
+                    .remote_hosts
+                    .iter()
+                    .find(|host| host.id == host_id)
+                    .map(|host| host.label.clone())
+                    .or_else(|| tab.ssh_title.clone())
+                    .unwrap_or(host_id);
+                (true, Some(label))
+            }
+            None => (false, None),
+        }
     }
 
     /// The inventory entry for the active session's remote daemon, if the session has one.
@@ -14082,20 +14140,14 @@ impl WorkspaceView {
                             self.screen == WorkspaceScreen::Terminal && index == active_tab;
                         let pane = tab.active_pane().read(cx);
                         let running_command = pane.active_command_name();
+                        let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                         // The label always names the tab after its focused pane: a split moves
                         // focus between panes without changing the tab, so a cached title would
                         // keep naming the pane that happened to be active when the tab opened.
                         let title_source = focused_pane_tab_title(
                             running_command,
-                            tab.ssh_host_id.is_some(),
-                            tab.ssh_host_id.and_then(|host_id| {
-                                tab.ssh_title.clone().or_else(|| {
-                                    self.ssh_hosts
-                                        .iter()
-                                        .find(|host| host.id == host_id)
-                                        .map(ssh_host_tab_title)
-                                })
-                            }),
+                            remote,
+                            remote_label,
                             pane.tab_directory_name(),
                         );
                         // Ellipsize against the settled slot width, never the spring position.
@@ -14125,7 +14177,6 @@ impl WorkspaceView {
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
                         let tab_activity = pane.tab_activity();
-                        let remote = tab.ssh_host_id.is_some();
                         let icon_kind = if remote {
                             TabKindIcon::Ssh
                         } else if tab.project_workspace_id.is_some() {
@@ -14447,18 +14498,11 @@ impl WorkspaceView {
                                 self.tabs.iter().find(|tab| tab.id == overlay_tab_id)
                         {
                             let pane = tab.active_pane().read(cx);
-                            let remote = tab.ssh_host_id.is_some();
+                            let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                             let title_source = focused_pane_tab_title(
                                 pane.active_command_name(),
                                 remote,
-                                tab.ssh_host_id.and_then(|host_id| {
-                                    tab.ssh_title.clone().or_else(|| {
-                                        self.ssh_hosts
-                                            .iter()
-                                            .find(|host| host.id == host_id)
-                                            .map(ssh_host_tab_title)
-                                    })
-                                }),
+                                remote_label,
                                 pane.tab_directory_name(),
                             );
                             let icon_kind = if remote {
@@ -14701,18 +14745,12 @@ impl WorkspaceView {
                 let tab = &self.tabs[index];
                 let pane = tab.active_pane().read(cx);
                 let running_command = pane.active_command_name();
+                let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                 // Same contract as the horizontal strip: the rail row names the focused pane.
                 let title_source = focused_pane_tab_title(
                     running_command,
-                    tab.ssh_host_id.is_some(),
-                    tab.ssh_host_id.and_then(|host_id| {
-                        tab.ssh_title.clone().or_else(|| {
-                            self.ssh_hosts
-                                .iter()
-                                .find(|host| host.id == host_id)
-                                .map(ssh_host_tab_title)
-                        })
-                    }),
+                    remote,
+                    remote_label,
                     pane.tab_directory_name(),
                 );
                 let title = tab_title_layout(
@@ -14725,7 +14763,6 @@ impl WorkspaceView {
                     0.0,
                     window,
                 );
-                let remote = tab.ssh_host_id.is_some();
                 let icon_kind = if remote {
                     TabKindIcon::Ssh
                 } else if tab.project_workspace_id.is_some() {
@@ -15184,18 +15221,11 @@ impl WorkspaceView {
             && let Some(tab) = self.tabs.iter().find(|tab| tab.id == overlay_tab_id)
         {
             let pane = tab.active_pane().read(cx);
-            let remote = tab.ssh_host_id.is_some();
+            let (remote, remote_label) = self.tab_remote_identity(tab, cx);
             let title_source = focused_pane_tab_title(
                 pane.active_command_name(),
                 remote,
-                tab.ssh_host_id.and_then(|host_id| {
-                    tab.ssh_title.clone().or_else(|| {
-                        self.ssh_hosts
-                            .iter()
-                            .find(|host| host.id == host_id)
-                            .map(ssh_host_tab_title)
-                    })
-                }),
+                remote_label,
                 pane.tab_directory_name(),
             );
             let icon_kind = if remote {
@@ -16191,10 +16221,7 @@ impl WorkspaceView {
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let remote = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|tab| tab.ssh_host_id.is_some());
+        let remote = pane.read(cx).is_remote_session();
         let (
             title,
             cwd,
@@ -16244,17 +16271,29 @@ impl WorkspaceView {
         // The header's OS mark: the pane's verified runtime platform wins over the host's
         // configured/inferred one, because the SSH integration reports what the machine actually
         // is. Local panes have no connection id and render nothing.
-        let header_platform = connection_id.as_deref().and_then(|connection_id| {
+        let header_platform = if connection_id.is_some() {
+            connection_id.as_deref().and_then(|connection_id| {
+                remote_platform
+                    .as_deref()
+                    .and_then(ssh_host_platform_from_remote)
+                    .or_else(|| {
+                        uuid::Uuid::parse_str(connection_id)
+                            .ok()
+                            .and_then(|id| {
+                                self.ssh_hosts.iter().find(|host| host.id == SshHostId(id))
+                            })
+                            .map(resolved_ssh_host_platform)
+                    })
+            })
+        } else if remote {
+            // A remote-daemon pane has no SSH connection id; the integration's platform report
+            // is the host's OS mark.
             remote_platform
                 .as_deref()
                 .and_then(ssh_host_platform_from_remote)
-                .or_else(|| {
-                    uuid::Uuid::parse_str(connection_id)
-                        .ok()
-                        .and_then(|id| self.ssh_hosts.iter().find(|host| host.id == SshHostId(id)))
-                        .map(resolved_ssh_host_platform)
-                })
-        });
+        } else {
+            None
+        };
         // At the filesystem root the directory name and the cwd chip are both `/`. Rendering
         // both produced the `>_ / /` header; keep one separator.
         let title_matches_cwd = cwd == title;
@@ -17379,6 +17418,108 @@ impl WorkspaceView {
         (index < 8).then(|| format!("⌘{}", index + 1))
     }
 
+    /// One selectable session row in the switcher, shared by the local group and the
+    /// per-host remote groups so hover, selection, rename and context-menu behavior stay equal.
+    fn render_session_switcher_row(
+        &mut self,
+        index: usize,
+        position: usize,
+        highlighted: usize,
+        active_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let session = self.sessions[index].clone();
+        let label = Self::session_label(&session);
+        let is_active = session.id == active_id;
+        let selected = position == highlighted;
+        let shortcut = Self::session_shortcut_label(index);
+        let session_id = session.id;
+        let endpoint_remote = !session.endpoint.is_local();
+        div()
+            .id(("session-switcher-row", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(36.0))
+            .px_2()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected || is_active, |this| {
+                this.bg(rgba_opacity(
+                    Palette::accent(),
+                    if selected { 0.22 } else { 0.10 },
+                ))
+            })
+            .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.18)))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if this.session_switcher.is_some() && this.session_switcher_index != position {
+                    this.session_switcher_index = position;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(index) = this.session_index_of(session_id) {
+                        this.switch_session(index, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.session_context_menu = Some(SessionContextMenuState {
+                        session_id,
+                        anchor: event.position,
+                    });
+                    cx.notify();
+                }),
+            )
+            .text_size(px(13.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .child(div().flex_shrink_0().child(if endpoint_remote {
+                tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent())
+            } else {
+                tab_kind_icon(TabKindIcon::Workspace, 1, 1.0, Palette::muted())
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(14.0))
+                    .text_color(Palette::accent())
+                    .child(if is_active { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .when_some(shortcut, |this, shortcut| {
+                        this.child(
+                            div()
+                                .w(px(26.0))
+                                .text_right()
+                                .text_size(px(10.0))
+                                .text_color(Palette::faint())
+                                .child(shortcut),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// The anchored session dropdown: filter, `This Mac` group, rows, then New Session and the
     /// remote-host seam. Layout follows the supplied Rex screenshots.
     fn render_session_switcher(
@@ -17470,113 +17611,68 @@ impl WorkspaceView {
             );
         }
         for (position, index) in filtered.iter().copied().enumerate() {
-            let session = self.sessions[index].clone();
-            let label = Self::session_label(&session);
-            let is_active = session.id == active_id;
-            let selected = position == highlighted;
-            let shortcut = Self::session_shortcut_label(index);
-            let session_id = session.id;
-            let endpoint_remote = !session.endpoint.is_local();
-            rows.push(
-                div()
-                    .id(("session-switcher-row", index))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.0))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected || is_active, |this| {
-                        this.bg(rgba_opacity(
-                            Palette::accent(),
-                            if selected { 0.22 } else { 0.10 },
-                        ))
-                    })
-                    .hover(|this| this.bg(rgba_opacity(Palette::accent(), 0.18)))
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.session_switcher.is_some()
-                            && this.session_switcher_index != position
-                        {
-                            this.session_switcher_index = position;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(index) = this.session_index_of(session_id) {
-                                this.switch_session(index, window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.session_context_menu = Some(SessionContextMenuState {
-                                session_id,
-                                anchor: event.position,
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(div().flex_shrink_0().child(if endpoint_remote {
-                        tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent())
-                    } else {
-                        tab_kind_icon(TabKindIcon::Workspace, 1, 1.0, Palette::muted())
-                    }))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(14.0))
-                            .text_color(Palette::accent())
-                            .child(if is_active { "✓" } else { "" }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .when_some(shortcut, |this, shortcut| {
-                                this.child(
-                                    div()
-                                        .w(px(26.0))
-                                        .text_right()
-                                        .text_size(px(10.0))
-                                        .text_color(Palette::faint())
-                                        .child(shortcut),
-                                )
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            if !self.sessions[index].endpoint.is_local() {
+                continue;
+            }
+            rows.push(self.render_session_switcher_row(
+                index,
+                position,
+                highlighted,
+                active_id,
+                cx,
+            ));
         }
 
         let mut remote_rows: Vec<AnyElement> = Vec::new();
-        for (position, host) in self.remote_hosts.clone().into_iter().enumerate() {
-            let host_id = host.id.clone();
-            let connecting = self.remote_connecting.as_deref() == Some(host.id.as_str());
+        let filtered_remote: Vec<(usize, usize, String)> = filtered
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(position, index)| {
+                let session = &self.sessions[index];
+                match &session.endpoint {
+                    SessionEndpoint::RemoteDaemon { host_id } => {
+                        Some((position, index, host_id.clone()))
+                    }
+                    SessionEndpoint::Local => None,
+                }
+            })
+            .collect();
+        let mut grouped_hosts: Vec<(String, String)> = Vec::new();
+        for host in self.remote_hosts.clone() {
+            grouped_hosts.push((host.id.clone(), host.label.clone()));
+        }
+        for (_, _, host_id) in &filtered_remote {
+            if !grouped_hosts.iter().any(|(id, _)| id == host_id) {
+                let label = self
+                    .sessions
+                    .iter()
+                    .find(|session| {
+                        matches!(
+                            &session.endpoint,
+                            SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id
+                        )
+                    })
+                    .map(|session| Self::session_label(session))
+                    .unwrap_or_else(|| host_id.clone());
+                grouped_hosts.push((host_id.clone(), label));
+            }
+        }
+        for (position, (host_id, host_label)) in grouped_hosts.into_iter().enumerate() {
+            let connecting = self.remote_connecting.as_deref() == Some(host_id.as_str());
+            let endpoint = self
+                .remote_hosts
+                .iter()
+                .find(|host| host.id == host_id)
+                .and_then(|host| host.endpoint().map(ToOwned::to_owned));
+            let host_connect_id = host_id.clone();
             remote_rows.push(
                 div()
                     .id(("remote-host-row", position))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(36.0))
+                    .h(px(34.0))
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -17585,7 +17681,7 @@ impl WorkspaceView {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.open_remote_session(&host_id, window, cx);
+                            this.open_remote_session(&host_connect_id, window, cx);
                         }),
                     )
                     .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent()))
@@ -17596,7 +17692,7 @@ impl WorkspaceView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(host.label.clone()),
+                            .child(host_label.clone()),
                     )
                     .child(
                         div()
@@ -17610,13 +17706,27 @@ impl WorkspaceView {
                             .child(if connecting {
                                 nexus_i18n::tr("Connecting…").to_owned()
                             } else {
-                                host.endpoint()
-                                    .unwrap_or(nexus_i18n::tr("no endpoint"))
-                                    .to_owned()
+                                endpoint.unwrap_or_else(|| nexus_i18n::tr("no endpoint").to_owned())
                             }),
                     )
                     .into_any_element(),
             );
+            for (row_position, index, _) in &filtered_remote {
+                if self.sessions[*index].endpoint
+                    != (SessionEndpoint::RemoteDaemon {
+                        host_id: host_id.clone(),
+                    })
+                {
+                    continue;
+                }
+                remote_rows.push(self.render_session_switcher_row(
+                    *index,
+                    *row_position,
+                    highlighted,
+                    active_id,
+                    cx,
+                ));
+            }
         }
 
         let remote_section = if remote_rows.is_empty() {

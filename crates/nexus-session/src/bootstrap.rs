@@ -376,13 +376,23 @@ mod tests {
             .expect("PS1 install close")
             .0;
         assert!(ps1.contains(r"caps=bootstrap\a\e]"));
-        assert!(ps1.contains(r"event=B;caps=osc133,osc7,catalog,line-clear\a\e]"));
+        assert!(ps1.contains(r#"event=B;caps='"\${__NEXUS_CAPS}"$'\a\e]"#));
         assert!(ps1.contains(r"133;B\a\]"));
         assert!(!ps1.contains(r"133;B\e\\"));
         assert!(BASH_INTEGRATION.contains(r#""\e[99;78~": kill-whole-line"#));
         assert!(ZSH_INTEGRATION.contains("__nexus_clear_native_line"));
         assert!(ZSH_INTEGRATION.contains("$'\\e[99;78~'"));
         assert!(ZSH_INTEGRATION.contains("event=B;caps=osc133,osc7,catalog,line-clear"));
+        // Host-side Tab completion: both standard integrations bind the private line-report
+        // sequence and advertise `line-report` only after the binding succeeds.
+        assert!(BASH_INTEGRATION.contains("__nexus_report_line"));
+        assert!(BASH_INTEGRATION.contains(r#"bind -x '"\e\C-_": __nexus_report_line'"#));
+        assert!(BASH_INTEGRATION.contains("line-clear,line-report"));
+        assert!(BASH_INTEGRATION.contains("platform=${__NEXUS_REMOTE_PLATFORM}"));
+        assert!(ZSH_INTEGRATION.contains("__nexus_report_line"));
+        assert!(ZSH_INTEGRATION.contains("$'\\e\\C-_'"));
+        assert!(ZSH_INTEGRATION.contains("line-clear,line-report"));
+        assert!(ZSH_INTEGRATION.contains("platform=${__NEXUS_REMOTE_PLATFORM}"));
     }
 
     #[test]

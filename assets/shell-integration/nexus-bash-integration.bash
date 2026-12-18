@@ -24,8 +24,32 @@ __nexus_osc() {
   printf '\e]%s\e\\' "$1"
 }
 
+# Report the real runtime platform (distro id when available, otherwise the kernel name).
+# Remote daemons spawn a local shell without knowing the client's view of the host, so the
+# integration itself is the only truthful source for the header's OS mark and remote tips.
+__nexus_detect_platform() {
+  local key value id=""
+  if [[ -r /etc/os-release ]]; then
+    while IFS='=' read -r key value; do
+      if [[ "$key" == "ID" ]]; then
+        id="${value//\"/}"
+        id="${id//\'/}"
+        break
+      fi
+    done < /etc/os-release
+  fi
+  if [[ -z "$id" ]]; then
+    id="$(uname -s 2>/dev/null)"
+    id="${id,,}"
+  fi
+  printf '%s' "${id:-linux}"
+}
+__NEXUS_REMOTE_PLATFORM="${NEXUS_REMOTE_PLATFORM:-$(__nexus_detect_platform)}"
+__NEXUS_CAPS="osc133,osc7,catalog,line-clear"
+__NEXUS_LINE_REPORT_BOUND=0
+
 __nexus_private_event() {
-  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;event=$1;caps=osc133,osc7,catalog,line-clear"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;platform=${__NEXUS_REMOTE_PLATFORM};event=$1;caps=${__NEXUS_CAPS}"
 }
 
 __nexus_emit_marker() {
@@ -102,6 +126,16 @@ for __nexus_keymap in vi-command vi-move; do
 done
 unset __nexus_keymap
 
+# Answer a Nexus completion request with Readline's current buffer. The composer sends the
+# draft plus Tab and then this private Meta-Control sequence, so host-native completion can be
+# mirrored back without guessing at echo. Advertised only after the binding exists.
+__nexus_report_line() {
+  local __nexus_line="${READLINE_LINE:-}"
+  local __nexus_encoded
+  __nexus_encoded="$(printf '%s' "$__nexus_line" | base64 2>/dev/null | tr -d '\n')"
+  __nexus_osc "633;Nexus;session=${NEXUS_SESSION_ID};version=2;shell=bash;platform=${__NEXUS_REMOTE_PLATFORM};event=line;line=${__nexus_encoded}"
+}
+
 __nexus_preexec() {
   [[ "$__NEXUS_IN_PROMPT_COMMAND" == 1 ]] && return 0
   [[ "$BASH_COMMAND" == __nexus_* ]] && return 0
@@ -118,6 +152,15 @@ __nexus_preexec() {
 __nexus_prompt_command() {
   local exit_code=$?
   __NEXUS_IN_PROMPT_COMMAND=1
+  # bash 3.2 rejects `bind -x` without a line buffer, so install the report binding at the
+  # first real prompt and advertise `line-report` only after it succeeded.
+  if [[ "${BASH_VERSINFO[0]:-0}" -ge 4 ]] \
+      && [[ "$__NEXUS_LINE_REPORT_BOUND" != "1" ]] \
+      && bind -x '"\e\C-_": __nexus_report_line' 2>/dev/null; then
+    bind -m vi-insert -x '"\e\C-_": __nexus_report_line' 2>/dev/null || true
+    __NEXUS_LINE_REPORT_BOUND=1
+    __NEXUS_CAPS="osc133,osc7,catalog,line-clear,line-report"
+  fi
   if [[ "$__NEXUS_COMMAND_ACTIVE" == 1 ]]; then
     __nexus_emit_marker D "$exit_code"
   fi
@@ -150,7 +193,7 @@ fi
 # backslash pairs with the readline `\]` close token and leaks a visible
 # `]` into the rendered prompt, corrupting its width calculation.
 if [[ "${PS1:-}" != *'633;Nexus;'* ]]; then
-  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=bootstrap-prompt-ready;caps=bootstrap\a\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;event=B;caps=osc133,osc7,catalog,line-clear\a\e]133;B\a\]'
+  PS1="${PS1}"$'\[\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;platform='"${__NEXUS_REMOTE_PLATFORM}"$';event=bootstrap-prompt-ready;caps=bootstrap\a\e]633;Nexus;session='"${NEXUS_SESSION_ID}"$';version=2;shell=bash;platform='"${__NEXUS_REMOTE_PLATFORM}"$';event=B;caps='"\${__NEXUS_CAPS}"$'\a\e]133;B\a\]'
 fi
 
 # Bash offers no fully composable DEBUG trap API. Chain instead of drop: save
