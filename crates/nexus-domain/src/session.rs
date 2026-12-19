@@ -197,6 +197,77 @@ pub struct ClipboardRequest {
     pub text: String,
 }
 
+/// Live state reported by a coding agent or another terminal program through `OSC 7501`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// The program is waiting for the next command. No tab indicator is shown.
+    #[default]
+    Idle,
+    /// The program is doing work.
+    Working,
+    /// The program finished its work and its result is ready.
+    Done,
+    /// The program waits for the user (permission, question, authentication).
+    Blocked,
+    /// The program failed.
+    Error,
+}
+
+impl AgentState {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "idle" => Some(Self::Idle),
+            "working" => Some(Self::Working),
+            "done" => Some(Self::Done),
+            "blocked" => Some(Self::Blocked),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One program-status record for a pane. `app` is the stable program id (for example
+/// `opencode` or `claude-code`); `title` is the agent session name shown in the tab when the
+/// agent is active. `message` carries the short human-readable detail for the tooltip.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    #[serde(default)]
+    pub state: AgentState,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub progress: Option<u8>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+impl AgentStatus {
+    /// Whether the status deserves a tab marker and can override the tab title.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.state, AgentState::Idle)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectionSnapshot {
     pub generation: u64,
@@ -216,6 +287,8 @@ pub struct ProjectionSnapshot {
     pub shell_catalog: crate::ShellCatalog,
     pub diagnostics: Vec<String>,
     pub clipboard_request: Option<ClipboardRequest>,
+    #[serde(default)]
+    pub agent_status: Option<AgentStatus>,
     pub visual_epoch: u64,
 }
 
@@ -248,6 +321,7 @@ impl ProjectionSnapshot {
             shell_catalog: self.shell_catalog.clone(),
             diagnostics: self.diagnostics.clone(),
             clipboard_request: self.clipboard_request.clone(),
+            agent_status: self.agent_status.clone(),
             visual_epoch: self.visual_epoch,
         }
     }
@@ -272,6 +346,7 @@ impl ProjectionSnapshot {
             shell_catalog: crate::ShellCatalog::default(),
             diagnostics: Vec::new(),
             clipboard_request: None,
+            agent_status: None,
             visual_epoch: 0,
         }
     }

@@ -209,6 +209,22 @@ enum Command {
         #[command(subcommand)]
         command: Option<HostsCommand>,
     },
+    /// Report coding-agent state and session title for a pane.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Install, inspect or remove the Nexus skill and hooks for coding agents.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+    /// Internal integration commands used by agent skills and hooks.
+    #[command(name = "__internal", hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: InternalCommand,
+    },
     /// Generate shell completion.
     Completion {
         #[arg(value_enum)]
@@ -261,6 +277,81 @@ enum ServerCommand {
     Uninstall {
         /// Remote endpoint: ssh://[user@]host[:port].
         endpoint: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentCommand {
+    /// Report agent state for one pane. Targets `NEXUS_PANE_KEY` by default.
+    Report {
+        /// State to report: idle, working, done, blocked, error or clear.
+        #[arg(long, value_enum)]
+        state: commands::agent::ReportState,
+        /// Stable program id, for example `opencode` or `claude-code`.
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
+        /// Human session title shown in the tab while the agent is active.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Short human-readable detail for the tooltip.
+        #[arg(long, value_name = "TEXT")]
+        message: Option<String>,
+        /// Blocked kind: permission, question or auth.
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Optional progress percentage (0-100).
+        #[arg(long, value_name = "PERCENT")]
+        progress: Option<u8>,
+        /// The agent's own session id.
+        #[arg(long, value_name = "ID")]
+        session_id: Option<String>,
+        #[command(flatten)]
+        selectors: Selectors,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillCommand {
+    /// Install the skill stub, `SessionStart` hooks and `OpenCode` plugin.
+    Setup {
+        /// Agent to configure; repeat or omit for all supported agents.
+        #[arg(long, value_enum)]
+        agent: Vec<commands::skill::AgentKind>,
+        /// Show what would change without writing files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace a foreign skill or plugin file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the installed skill and integration state per agent.
+    Status {
+        /// Agent to inspect; repeat or omit for all supported agents.
+        #[arg(long, value_enum)]
+        agent: Vec<commands::skill::AgentKind>,
+    },
+    /// Remove Nexus skill entries, hooks and plugins without touching user entries.
+    Remove {
+        /// Agent to clean; repeat or omit for all supported agents.
+        #[arg(long, value_enum)]
+        agent: Vec<commands::skill::AgentKind>,
+        /// Show what would change without writing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print the current agent guide.
+    Show,
+}
+
+#[derive(Subcommand, Debug)]
+enum InternalCommand {
+    /// Print the current agent guide.
+    Skill,
+    /// Print the short `SessionStart` context for a hook.
+    SessionStart {
+        /// Agent name from the installed hook.
+        #[arg(long, default_value = "unknown")]
+        agent: String,
     },
 }
 
@@ -476,6 +567,60 @@ fn run(context: &Context, command: Command) -> Result<i32> {
             }
             HostsCommand::Remove { target } => commands::hosts::remove(context, &target),
             HostsCommand::Check => commands::hosts::check(context),
+        },
+        Command::Agent { command } => match command {
+            AgentCommand::Report {
+                state,
+                agent,
+                title,
+                message,
+                kind,
+                progress,
+                session_id,
+                selectors,
+            } => commands::agent::report(
+                context,
+                &commands::agent::ReportOptions {
+                    state: Some(state),
+                    agent,
+                    title,
+                    message,
+                    kind,
+                    progress,
+                    session_id,
+                    selection: Selection::from(&selectors),
+                },
+            ),
+        },
+        Command::Skill { command } => match command {
+            SkillCommand::Setup {
+                agent,
+                dry_run,
+                force,
+            } => commands::skill::setup(
+                context,
+                &commands::skill::SkillOptions {
+                    agents: agent,
+                    dry_run,
+                    force,
+                },
+            ),
+            SkillCommand::Status { agent } => commands::skill::status(context, &agent),
+            SkillCommand::Remove { agent, dry_run } => commands::skill::remove(
+                context,
+                &commands::skill::SkillOptions {
+                    agents: agent,
+                    dry_run,
+                    force: false,
+                },
+            ),
+            SkillCommand::Show => commands::skill::show(context),
+        },
+        Command::Internal { command } => match command {
+            InternalCommand::Skill => commands::skill::show(context),
+            InternalCommand::SessionStart { agent } => {
+                commands::skill::session_start(context, &agent)
+            }
         },
         Command::Completion { shell } => {
             commands::misc::completion(shell);

@@ -358,6 +358,7 @@ mod tests {
             pane_kind: PaneKind::LocalShell,
             cwd: None,
             title: Some(label.to_owned()),
+            agent_status: None,
             shell_family: ShellFamily::default(),
             shell_runtime: ShellRuntime::Other,
             dimensions: TerminalDimensions::default(),

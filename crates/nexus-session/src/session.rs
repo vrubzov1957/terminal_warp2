@@ -3,7 +3,7 @@ use crate::{
     TerminalWakeupReason,
 };
 use nexus_domain::{
-    AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
+    AgentStatus, AppConfig, BlockId, CommandRejection, CommandSource, PaneId, PreparedCommand,
     ProjectionSnapshot, SessionId, ShellFamily, ShellRuntime, TerminalDimensions,
 };
 use nexus_terminal::{
@@ -643,6 +643,25 @@ impl SessionHandle {
         let _ = self.local().core_tx.try_send(CoreCommand::PublishSnapshot);
     }
 
+    /// Apply an out-of-band agent status report (`None` clears the record).
+    pub fn report_agent_status(&self, status: Option<AgentStatus>) -> io::Result<()> {
+        if let Self::Remote(remote) = self {
+            return remote.report_agent_status(status);
+        }
+        self.local()
+            .core_tx
+            .try_send(CoreCommand::ReportAgent(status))
+            .map_err(|error| match error {
+                flume::TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "command queue is busy; retry after pending terminal work is processed",
+                ),
+                flume::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "projection worker closed")
+                }
+            })
+    }
+
     pub fn interrupt(&self) -> io::Result<()> {
         if let Self::Remote(remote) = self {
             return remote.interrupt();
@@ -1179,6 +1198,7 @@ enum CoreCommand {
     InterruptRequested,
     ClearVisualHistory,
     RemoveBlock(BlockId),
+    ReportAgent(Option<AgentStatus>),
     AcknowledgeClipboard(u64),
     ChildExited(Option<i32>),
     PublishSnapshot,
@@ -2171,6 +2191,9 @@ fn spawn_projection_worker(
                             let bytes = coalesce_semantic_bytes(bytes, &bytes_rx);
                             let before = engine.active_block_id();
                             engine.advance(&bytes);
+                            for reply in engine.take_terminal_replies() {
+                                let _ = writer_tx.try_send(reply);
+                            }
                             let after = engine.active_block_id();
                             // Cells printed since the last trusted prompt start. When the
                             // completing batch carried a fresh A, this count matches the
@@ -2331,6 +2354,16 @@ fn spawn_projection_worker(
                         Some(WorkerMessage::Command(Ok(CoreCommand::RemoveBlock(block_id)))) => {
                             engine.remove_block(block_id);
                             publish_engine_snapshot(&snapshot_tx, &mut engine);
+                        }
+                        Some(WorkerMessage::Command(Ok(CoreCommand::ReportAgent(status)))) => {
+                            engine.apply_agent_status(status);
+                            publish_engine_snapshot(&snapshot_tx, &mut engine);
+                            request_terminal_wakeup(
+                                &frame_request_tx,
+                                &frame_request_drain,
+                                &terminal,
+                                TerminalWakeupReason::Lifecycle,
+                            );
                         }
                         Some(WorkerMessage::Command(Ok(CoreCommand::AcknowledgeClipboard(
                             request_id,

@@ -275,6 +275,104 @@ fn cli_reads_types_and_waits_without_a_gui() {
 }
 
 #[test]
+fn agent_report_updates_the_pane_snapshot_and_inspect_json() {
+    let Some(daemon_binary) = daemon_binary() else {
+        eprintln!("skipping CLI e2e: build nexus-daemon first (full workspace test does)");
+        return;
+    };
+    let home = tempfile::tempdir().expect("isolated HOME");
+    let endpoint = home.path().join("agent.sock");
+    let _daemon = start_daemon(&daemon_binary, &endpoint, home.path());
+    let client = connect_with_retry(&endpoint);
+    let attachment = client
+        .attach_or_create(
+            PANE_KEY,
+            shell_spec(home.path()),
+            launch_settings(),
+            TerminalDimensions {
+                cols: 80,
+                rows: 24,
+                pixel_width: 640,
+                pixel_height: 384,
+            },
+            "merino-dark".to_owned(),
+            PaneMeta {
+                workspace_session_id: "sess-e2e".to_owned(),
+                workspace_session_label: "E2E".to_owned(),
+                tab_id: "tab-e2e".to_owned(),
+                tab_label: "e2e-tab".to_owned(),
+                pane_label: "e2e".to_owned(),
+            },
+        )
+        .expect("pane attach");
+    drop(attachment.io);
+    drop(client);
+
+    let report = nexus(
+        &endpoint,
+        &[
+            "agent",
+            "report",
+            "--pane",
+            PANE_KEY,
+            "--state",
+            "blocked",
+            "--agent",
+            "opencode",
+            "--title",
+            "Fix login flow",
+            "--kind",
+            "permission",
+            "--message",
+            "Needs approval",
+            "--progress",
+            "40",
+            "--session-id",
+            "ses_1",
+            "--json",
+        ],
+    );
+    assert!(
+        report.status.success(),
+        "agent report failed: {}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&report.stdout).expect("report JSON");
+    assert_eq!(report_json["reported"], true);
+    assert_eq!(report_json["state"], "blocked");
+
+    let inspect = nexus(&endpoint, &["inspect", "--pane", PANE_KEY, "--json"]);
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("inspect JSON");
+    let agent = &inspect_json["agent_status"];
+    assert_eq!(agent["state"], "blocked");
+    assert_eq!(agent["app"], "opencode");
+    assert_eq!(agent["title"], "Fix login flow");
+    assert_eq!(agent["message"], "Needs approval");
+    assert_eq!(agent["kind"], "permission");
+    assert_eq!(agent["progress"], 40);
+    assert_eq!(agent["session_id"], "ses_1");
+
+    let clear = nexus(
+        &endpoint,
+        &[
+            "agent", "report", "--pane", PANE_KEY, "--state", "clear", "--json",
+        ],
+    );
+    assert!(clear.status.success());
+    let inspect = nexus(&endpoint, &["inspect", "--pane", PANE_KEY, "--json"]);
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("inspect JSON after clear");
+    assert!(inspect_json["agent_status"].is_null());
+}
+
+#[test]
 fn events_streams_ndjson_and_flushes() {
     use std::io::{BufRead, BufReader};
 

@@ -556,6 +556,7 @@ fn open_main_window(
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,
+            app_owns_titlebar_drag: true,
             app_id: Some("dev.nexus.NexusTerminal".to_owned()),
             ..Default::default()
         },

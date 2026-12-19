@@ -17,7 +17,7 @@ use crate::{
     },
     font_family_available,
     motion::{SpringValue, close_config, floating_config, focus_config, split_config},
-    native_window, normalized_font_family_names,
+    normalized_font_family_names,
     pane::{GitBadge, TabActivity, migrate_snapshot_output_to_store},
     resolve_runtime_terminal_font_family,
     services::{AppServices, AppToast},
@@ -47,12 +47,12 @@ use nexus_activity::{
 use nexus_ai::AiActivityState;
 use nexus_ai::{AiEvent, AiMessage, AiMessageRole, AiMode, AiTurnControl, AiTurnRequest};
 use nexus_domain::{
-    AiProviderProfile, AiProviderProfileKind, AppConfig, CursorStyle, LayoutAxis, LayoutCommand,
-    LayoutFloatingPane, LayoutPane, LayoutPaneKind, LayoutResult, LayoutSession, LayoutSplit,
-    LayoutTab, PaneKind, RunningCommandPresentation, SessionEndpoint, SessionId, SessionRecord,
-    SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy, VtEngineKind,
-    WorkspaceLayout, diff_layouts, generated_session_label, parse_terminal_line_height,
-    step_terminal_line_height,
+    AgentState, AiProviderProfile, AiProviderProfileKind, AppConfig, CursorStyle, LayoutAxis,
+    LayoutCommand, LayoutFloatingPane, LayoutPane, LayoutPaneKind, LayoutResult, LayoutSession,
+    LayoutSplit, LayoutTab, PaneKind, RunningCommandPresentation, SessionEndpoint, SessionId,
+    SessionRecord, SessionStatus, TERMINAL_LINE_HEIGHT_DEFAULT, TabId, TabLineageId, UpdatePolicy,
+    VtEngineKind, WorkspaceLayout, diff_layouts, generated_session_label,
+    parse_terminal_line_height, step_terminal_line_height,
 };
 use nexus_history::HistoryClearScope;
 use nexus_intelligence::{TargetLocation, open_local_target};
@@ -13909,7 +13909,6 @@ impl WorkspaceView {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    native_window::set_titlebar_window_movable(false);
                     if this.session_switcher.is_some() {
                         this.close_session_switcher(window, cx);
                     } else {
@@ -14122,20 +14121,11 @@ impl WorkspaceView {
             .items_center()
             .h(px(40.0 * zoom))
             .bg(Palette::background())
-            .capture_any_mouse_down(cx.listener(|_, event: &MouseDownEvent, _, _| {
-                if event.button == MouseButton::Left {
-                    // The top bar is inside the transparent native titlebar on macOS.
-                    // Default to UI-owned input; the two explicit blank drag surfaces
-                    // below opt back into native window movement for this same press.
-                    native_window::set_titlebar_window_movable(false);
-                }
-            }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
                 if event.button != MouseButton::Left {
                     return;
                 }
 
-                native_window::set_titlebar_window_movable(true);
                 if this.tab_drag.take().is_some() {
                     tracing::debug!(
                         target: "nexus::tab_drag",
@@ -14147,7 +14137,6 @@ impl WorkspaceView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    native_window::set_titlebar_window_movable(true);
                     if this.tab_drag.take().is_some() {
                         tracing::debug!(
                             target: "nexus::tab_drag",
@@ -14166,15 +14155,8 @@ impl WorkspaceView {
                     .when(!tab_drag_active, |this| {
                         this.window_control_area(WindowControlArea::Drag)
                     })
-                    .on_hover(cx.listener(move |_, hovered: &bool, _, _| {
-                        // Arm AppKit before mouse-down so a fresh gesture in this
-                        // intentionally blank titlebar region still moves the window.
-                        if *hovered && !tab_drag_active {
-                            native_window::set_titlebar_window_movable(true);
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, _| {
-                        native_window::set_titlebar_window_movable(true);
+                    .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, window, _| {
+                        window.start_window_move();
                     }),
             )
             .child(self.render_session_pill(zoom, window, cx))
@@ -14315,7 +14297,6 @@ impl WorkspaceView {
                     ))
                     .on_drop::<TabDragPayload>(cx.listener(
                         |this, dragged: &TabDragPayload, _, cx| {
-                            native_window::set_titlebar_window_movable(true);
                             let final_index = this
                                 .tabs
                                 .iter()
@@ -14393,7 +14374,24 @@ impl WorkspaceView {
                             pane.tab_shell_name(),
                             self.config.appearance.tab_show_shell,
                             pane.tab_cwd_label(),
+                            pane.agent_tab_title(),
                         );
+                        let tab_activity = pane.tab_activity();
+                        let tab_agent_state = pane.agent_status().map(|status| status.state);
+                        let leading_status = tab_activity != TabActivity::Idle
+                            || tab_agent_state.is_some_and(|state| state != AgentState::Idle);
+                        let leading_gap = if leading_status {
+                            let base = TAB_STATUS_TITLE_GAP * zoom;
+                            if tab_agent_state.is_some_and(|state| state != AgentState::Idle) {
+                                base + 4.0 * zoom
+                            } else {
+                                base
+                            }
+                        } else {
+                            0.0
+                        };
+                        let title_gutter = tab_gutter.0 + leading_gap;
+                        let title_left = px(title_gutter);
                         let title_font_size = TextScale::from_ui_font_size(
                             self.config.effective_ui_font_size(),
                         )
@@ -14411,7 +14409,7 @@ impl WorkspaceView {
                             tab_width,
                             self.config.appearance.resolved_ui_font_family(),
                             title_font_size,
-                            tab_gutter.0 + tab_gutter.1,
+                            title_gutter + tab_gutter.1,
                             window,
                         );
                         let animated_width = px(tab_widths
@@ -14420,10 +14418,10 @@ impl WorkspaceView {
                             .unwrap_or(f32::from(tab_width)));
                         let tooltip_cwd = pane.current_cwd().display().to_string();
                         let tooltip_command = pane.active_command_line();
+                        let tooltip_agent = pane.agent_status().map(agent_tooltip_text);
                         let status = pane.status();
                         let dormant = pane.is_dormant();
                         let draft = pane.has_draft(cx);
-                        let tab_activity = pane.tab_activity();
                         let icon_kind = if remote {
                             TabKindIcon::Ssh
                         } else if tab.project_workspace_id.is_some() {
@@ -14518,26 +14516,21 @@ impl WorkspaceView {
                             .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
                             .when(dragging_source, |this| this.opacity(0.0))
                             .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
-                            .on_hover(cx.listener(|_, hovered: &bool, _, _| {
-                                if *hovered {
-                                    // Pre-arm UI ownership before AppKit sees mouseDown.
-                                    // mouseDown capture below repeats this defensively, but
-                                    // hover is what closes the native-titlebar timing window.
-                                    native_window::set_titlebar_window_movable(false);
-                                }
-                            }))
                             .when(!tab_drag_active && self.tab_menu.is_none(), |this| {
                                 this.tooltip({
                                     let cwd = tooltip_cwd.clone();
                                     let command = tooltip_command.clone();
+                                    let agent = tooltip_agent.clone();
                                     move |window, cx| {
                                         let cwd = cwd.clone();
                                         let command = command.clone();
+                                        let agent = agent.clone();
                                         gpui_component::tooltip::Tooltip::element(move |_, _| {
                                             tab_tooltip_content(
                                                 cwd.clone(),
                                                 command.clone(),
                                                 remote,
+                                                agent.clone(),
                                             )
                                         })
                                         .build(window, cx)
@@ -14609,7 +14602,7 @@ impl WorkspaceView {
                                     // under the close button: the reserved gutters shrink first,
                                     // then the title gets a real, shrinkable box.
                                     .justify_start()
-                                    .pl(px(tab_gutter.0))
+                                    .pl(title_left)
                                     .pr(px(tab_gutter.1))
                                     .overflow_hidden()
                                     .child(tab_title_row(
@@ -14648,17 +14641,15 @@ impl WorkspaceView {
                                                 ))
                                             }),
                                     )
-                                    .when(!spinner_visible, |this| {
-                                        this.when(tab_activity != TabActivity::Idle, |this| {
-                                            this.child(
-                                                div()
-                                                    .size(px(6.0 * zoom))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(tab_activity_color(tab_activity)),
-                                            )
-                                        })
-                                    }),
+                                    .when_some(
+                                        tab_status_indicator(
+                                            tab_activity,
+                                            tab_agent_state,
+                                            spinner_visible,
+                                            zoom,
+                                        ),
+                                        gpui::ParentElement::child,
+                                    ),
                             )
                             .child(
                                 div()
@@ -14759,6 +14750,7 @@ impl WorkspaceView {
                                 pane.tab_shell_name(),
                                 self.config.appearance.tab_show_shell,
                                 pane.tab_cwd_label(),
+                                pane.agent_tab_title(),
                             );
                             let icon_kind = if remote {
                                 TabKindIcon::Ssh
@@ -14859,17 +14851,9 @@ impl WorkspaceView {
                     .when(!tab_drag_active, |this| {
                         this.window_control_area(WindowControlArea::Drag)
                     })
-                    .on_hover(cx.listener(move |_, hovered: &bool, _, _| {
-                        // Re-enable native movement before a new press in the
-                        // intentionally blank gap, never while a tab drag is active.
-                        if *hovered && !tab_drag_active {
-                            native_window::set_titlebar_window_movable(true);
-                        }
-                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            native_window::set_titlebar_window_movable(true);
                             let now = Instant::now();
                             let double_click =
                                 this.last_tab_gap_click.is_some_and(|previous| {
@@ -14887,6 +14871,9 @@ impl WorkspaceView {
                                     cx,
                                 );
                                 this.scroll_active_tab_into_view();
+                            } else {
+                                cx.stop_propagation();
+                                window.start_window_move();
                             }
                         }),
                     ),
@@ -15010,6 +14997,7 @@ impl WorkspaceView {
                     pane.tab_shell_name(),
                     self.config.appearance.tab_show_shell,
                     pane.tab_cwd_label(),
+                    pane.agent_tab_title(),
                 );
                 let title = tab_title_layout(
                     &mut self.tab_title_layouts,
@@ -15057,11 +15045,13 @@ impl WorkspaceView {
                     icon_kind,
                     leaf_count,
                     pane.tab_activity(),
+                    pane.agent_status().map(|status| status.state),
                     icon_color,
                     connection_busy,
                     pane.has_draft(cx),
                     pane.current_cwd().display().to_string(),
                     pane.active_command_line(),
+                    pane.agent_status().map(agent_tooltip_text),
                     remote,
                     presences.get(&tab.id).copied().unwrap_or(1.0),
                 )
@@ -15258,11 +15248,13 @@ impl WorkspaceView {
             icon_kind,
             leaf_count,
             activity,
+            agent_state,
             icon_color,
             connection_busy,
             draft,
             tooltip_cwd,
             tooltip_command,
+            tooltip_agent,
             remote,
             presence,
         ) in rows
@@ -15327,11 +15319,18 @@ impl WorkspaceView {
                     this.tooltip({
                         let cwd = tooltip_cwd.clone();
                         let command = tooltip_command.clone();
+                        let agent = tooltip_agent.clone();
                         move |window, cx| {
                             let cwd = cwd.clone();
                             let command = command.clone();
+                            let agent = agent.clone();
                             gpui_component::tooltip::Tooltip::element(move |_, _| {
-                                tab_tooltip_content(cwd.clone(), command.clone(), remote)
+                                tab_tooltip_content(
+                                    cwd.clone(),
+                                    command.clone(),
+                                    remote,
+                                    agent.clone(),
+                                )
                             })
                             .build(window, cx)
                         }
@@ -15349,15 +15348,10 @@ impl WorkspaceView {
                             this.child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color))
                         }),
                 )
-                .when(!spinner_visible && activity != TabActivity::Idle, |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(6.0 * zoom))
-                            .rounded_full()
-                            .bg(tab_activity_color(activity)),
-                    )
-                })
+                .when_some(
+                    tab_status_indicator(activity, agent_state, spinner_visible, zoom),
+                    gpui::ParentElement::child,
+                )
                 .when(pinned, |this| this.child("⌖"))
                 .child(tab_title_row(title.clone(), px(11.0 * zoom * 0.45)))
                 .when(draft, |this| {
@@ -15484,6 +15478,7 @@ impl WorkspaceView {
                 pane.tab_shell_name(),
                 self.config.appearance.tab_show_shell,
                 pane.tab_cwd_label(),
+                pane.agent_tab_title(),
             );
             let icon_kind = if remote {
                 TabKindIcon::Ssh
@@ -15576,6 +15571,7 @@ impl WorkspaceView {
             });
         div()
             .id("vertical-tabs-rail")
+            .relative()
             .flex()
             .flex_row()
             .h_full()
@@ -15583,6 +15579,20 @@ impl WorkspaceView {
             .w(px(width * zoom))
             .flex_shrink_0()
             .bg(Palette::background())
+            // The traffic-light band above the rail has no controls of its own; on macOS the
+            // window is app-owned, so this blank strip must start the native move explicitly.
+            .child(
+                div()
+                    .id("vertical-tabs-drag-band")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(rail_top_inset))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    }),
+            )
             .on_drag_move::<VerticalTabsDragPayload>(cx.listener(
                 |this, event: &DragMoveEvent<VerticalTabsDragPayload>, _, cx| {
                     let raw = f32::from(event.event.position.x - event.bounds.origin.x) + 2.0;
@@ -15672,7 +15682,17 @@ impl WorkspaceView {
                                         this.open_command_palette_action(window, cx);
                                     })),
                             )
-                            .child(div().flex_1())
+                            // Blank middle of the rail header: like the horizontal tab gap, it is
+                            // part of the window's drag surface.
+                            .child(
+                                div()
+                                    .id("vertical-tabs-drag-spacer")
+                                    .flex_1()
+                                    .h_full()
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.start_window_move();
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("vertical-new-tab")
@@ -20422,7 +20442,10 @@ impl WorkspaceView {
                     .w(px(inset))
                     .h_full()
                     .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    }),
             )
             .child(
                 div()
@@ -20451,11 +20474,18 @@ impl WorkspaceView {
                     .text_color(Palette::foreground())
                     .child(nexus_i18n::tr("Settings")),
             )
-            .child(div().flex_1().when(cfg!(target_os = "windows"), |this| {
-                // The native title bar is hidden on Windows, so the empty middle of this bar
-                // must opt into native dragging explicitly.
-                this.window_control_area(WindowControlArea::Drag)
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .when(cfg!(target_os = "windows"), |this| {
+                        // The native title bar is hidden on Windows, so the empty middle of this bar
+                        // must opt into native dragging explicitly.
+                        this.window_control_area(WindowControlArea::Drag)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    }),
+            )
             .child({
                 let dark = Self::current_theme_is_dark();
                 div()
@@ -24729,6 +24759,7 @@ fn open_settings_window(
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,
+            app_owns_titlebar_drag: true,
             app_id: Some("dev.nexus.NexusTerminal".to_owned()),
             ..Default::default()
         },
@@ -25000,17 +25031,21 @@ fn focused_pane_tab_title(
     shell_name: Option<String>,
     show_shell: bool,
     path: String,
+    agent_title: Option<&str>,
 ) -> TabTitleParts {
-    let primary = if remote {
-        running_command
-            .filter(|command| command != "ssh")
-            .or(remote_label)
-            .unwrap_or_else(|| "SSH session".to_owned())
-    } else {
-        running_command
-            .or_else(|| show_shell.then_some(shell_name).flatten())
-            .unwrap_or(directory_name)
-    };
+    let primary =
+        if let Some(agent_title) = agent_title.map(str::trim).filter(|title| !title.is_empty()) {
+            agent_title.to_owned()
+        } else if remote {
+            running_command
+                .filter(|command| command != "ssh")
+                .or(remote_label)
+                .unwrap_or_else(|| "SSH session".to_owned())
+        } else {
+            running_command
+                .or_else(|| show_shell.then_some(shell_name).flatten())
+                .unwrap_or(directory_name)
+        };
     TabTitleParts { primary, path }
 }
 
@@ -25057,7 +25092,32 @@ fn ssh_host_tab_title(host: &SshHost) -> String {
 /// an abbreviated path here would reproduce exactly the problem the tooltip exists to solve.
 /// The result is erased to `AnyElement` because the tooltip builder must outlive the render that
 /// produced it, so nothing here may borrow from the caller's strings.
-fn tab_tooltip_content(cwd: String, command: Option<String>, remote: bool) -> AnyElement {
+fn agent_tooltip_text(status: &nexus_domain::AgentStatus) -> String {
+    let mut text = format!(
+        "{} · {}",
+        status.app.as_deref().unwrap_or("agent"),
+        status.state.as_str()
+    );
+    if let Some(kind) = status.kind.as_deref() {
+        text.push_str(" · ");
+        text.push_str(kind);
+    }
+    if let Some(progress) = status.progress {
+        let _ = write!(text, " · {progress}%");
+    }
+    if let Some(message) = status.message.as_deref() {
+        text.push_str(" — ");
+        text.push_str(message);
+    }
+    text
+}
+
+fn tab_tooltip_content(
+    cwd: String,
+    command: Option<String>,
+    remote: bool,
+    agent: Option<String>,
+) -> AnyElement {
     let labelled = |label: &'static str, value: String| {
         div()
             .flex()
@@ -25092,6 +25152,9 @@ fn tab_tooltip_content(cwd: String, command: Option<String>, remote: bool) -> An
         ));
     if let Some(command) = command {
         column = column.child(labelled(nexus_i18n::tr("Running command"), command));
+    }
+    if let Some(agent) = agent {
+        column = column.child(labelled(nexus_i18n::tr("Agent"), agent));
     }
     column.into_any_element()
 }
@@ -25164,6 +25227,65 @@ fn tab_activity_color(activity: TabActivity) -> gpui::Rgba {
         TabActivity::FailedRecently => Palette::danger(),
     }
 }
+
+/// Agent state uses an outer ring; the shell command lifecycle keeps the solid inner dot.
+fn tab_agent_color(state: AgentState) -> Option<gpui::Rgba> {
+    match state {
+        AgentState::Idle => None,
+        AgentState::Working => Some(Palette::accent()),
+        AgentState::Blocked => Some(Palette::warning()),
+        AgentState::Done => Some(Palette::success()),
+        AgentState::Error => Some(Palette::danger()),
+    }
+}
+
+/// Leading status marker for a tab. A solid dot shows command activity (running / unread
+/// success / unread failure). A hollow ring around it shows the coding-agent state, so both
+/// signals stay visible at once without sharing or replacing each other's meaning.
+fn tab_status_indicator(
+    activity: TabActivity,
+    agent_state: Option<AgentState>,
+    spinner_visible: bool,
+    zoom: f32,
+) -> Option<AnyElement> {
+    let show_activity = !spinner_visible && activity != TabActivity::Idle;
+    let agent_color = agent_state.and_then(tab_agent_color);
+    match (show_activity, agent_color) {
+        (false, None) => None,
+        (true, None) => Some(
+            div()
+                .flex_shrink_0()
+                .size(px(6.0 * zoom))
+                .rounded_full()
+                .bg(tab_activity_color(activity))
+                .into_any_element(),
+        ),
+        (show_activity, Some(agent_color)) => Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(10.0 * zoom))
+                .rounded_full()
+                .border_1()
+                .border_color(agent_color)
+                .when(show_activity, |this| {
+                    this.child(
+                        div()
+                            .size(px(4.5 * zoom))
+                            .rounded_full()
+                            .bg(tab_activity_color(activity)),
+                    )
+                })
+                .into_any_element(),
+        ),
+    }
+}
+
+/// Extra gap between a visible leading status marker and the horizontal tab title. The
+/// vertical rail already separates the icon, marker and title through its flex gap.
+const TAB_STATUS_TITLE_GAP: f32 = 8.0;
 
 /// Resolve the glyph tint for a tab.
 ///
@@ -27895,20 +28017,22 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis, SshTabPresence,
-        TabColor, ai_provider_selection_label, close_tab_selection, closing_divider_factor,
-        command_palette_matches, custom_action_matches, default_floating_rect,
-        displayed_ssh_host_platform, ellipsize_middle, ellipsize_tab_title_with,
-        floating_dock_target, floating_from_persisted, floating_moved_rect, floating_resized_rect,
-        focused_pane_tab_title, format_bytes, hosts_grid_card_width, hosts_grid_columns,
-        human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
-        maximize_transition_rects, openssh_version, palette_reveal_scroll_delta, pane_header_fit,
-        parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
-        remote_host_session_ids, remote_path_display, render_tab_title_parts, resolve_user_home,
-        resolved_ssh_host_platform, settings_section_matches, settings_window_enabled_from,
+        AgentState, FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis,
+        SshTabPresence, TabColor, ai_provider_selection_label, close_tab_selection,
+        closing_divider_factor, command_palette_matches, custom_action_matches,
+        default_floating_rect, displayed_ssh_host_platform, ellipsize_middle,
+        ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
+        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
+        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
+        layout_batch_key, lerp_floating_rect, maximize_transition_rects, openssh_version,
+        palette_reveal_scroll_delta, pane_header_fit, parse_ssh_tags,
+        persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_host_session_ids,
+        remote_path_display, render_tab_title_parts, resolve_user_home, resolved_ssh_host_platform,
+        settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
-        tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
+        tab_agent_color, tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width,
+        tail_tab_title,
     };
     #[cfg(feature = "mascot")]
     use super::{MASCOT_EFFECTIVE_MAX_FPS, mascot_frame_delay, mascot_state_needs_animation};
@@ -28575,6 +28699,7 @@ mod tests {
             Some("zsh".to_owned()),
             false,
             "~/Dev/project".to_owned(),
+            None,
         );
         assert_eq!(parts.primary, "cargo");
         assert_eq!(parts.path, "~/Dev/project");
@@ -28586,6 +28711,7 @@ mod tests {
             Some("zsh".to_owned()),
             false,
             "~/Dev/terminal_warp2".to_owned(),
+            None,
         );
         assert_eq!(parts.primary, "terminal_warp2");
     }
@@ -28600,6 +28726,7 @@ mod tests {
             Some("zsh".to_owned()),
             true,
             "~/Dev/terminal_warp2".to_owned(),
+            None,
         );
         assert_eq!(with_shell.primary, "zsh");
         assert_eq!(with_shell.path, "~/Dev/terminal_warp2");
@@ -28612,6 +28739,7 @@ mod tests {
             Some("zsh".to_owned()),
             true,
             "~/Dev/terminal_warp2".to_owned(),
+            None,
         );
         assert_eq!(running.primary, "cargo");
         // Remote tabs keep the host label even when the setting is on.
@@ -28623,6 +28751,7 @@ mod tests {
             Some("zsh".to_owned()),
             true,
             "/srv/app".to_owned(),
+            None,
         );
         assert_eq!(remote.primary, "build-box");
     }
@@ -28638,6 +28767,7 @@ mod tests {
                 None,
                 false,
                 "/srv/app".to_owned(),
+                None,
             )
             .primary
         };
@@ -28652,8 +28782,46 @@ mod tests {
             None,
             false,
             String::new(),
+            None,
         );
         assert_eq!(unnamed.primary, "SSH session");
+    }
+
+    #[test]
+    fn agent_title_overrides_the_tab_primary_title_when_active() {
+        let parts = focused_pane_tab_title(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+            Some("Fix login flow"),
+        );
+        assert_eq!(parts.primary, "Fix login flow");
+        assert_eq!(parts.path, "~/Dev/terminal_warp2");
+
+        let blank = focused_pane_tab_title(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+            Some("   "),
+        );
+        assert_eq!(blank.primary, "cargo");
+    }
+
+    #[test]
+    fn agent_status_ring_has_a_colour_only_for_live_states() {
+        assert_eq!(tab_agent_color(AgentState::Idle), None);
+        assert!(tab_agent_color(AgentState::Working).is_some());
+        assert!(tab_agent_color(AgentState::Blocked).is_some());
+        assert!(tab_agent_color(AgentState::Done).is_some());
+        assert!(tab_agent_color(AgentState::Error).is_some());
     }
 
     #[test]

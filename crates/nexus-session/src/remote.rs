@@ -44,6 +44,8 @@ pub trait RemoteSessionOps: Send + Sync {
 
     fn acknowledge_clipboard_request(&self, request_id: u64);
 
+    fn report_agent_status(&self, status: Option<nexus_domain::AgentStatus>) -> io::Result<()>;
+
     fn terminate(&self) -> io::Result<()>;
 
     /// Detach this client without terminating the pane on the server.

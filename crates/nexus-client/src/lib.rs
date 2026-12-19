@@ -15,7 +15,7 @@ pub use remote::{
 };
 
 use flume::{Receiver, Sender};
-use nexus_domain::{BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
+use nexus_domain::{AgentStatus, BlockId, CommandSource, ProjectionSnapshot, TerminalDimensions};
 use nexus_ipc::{
     CONTROL_API_VERSION, ClientInfo, ClientMessage, ControlAction, ControlReply, ErrorCode,
     PaneAttached, PaneCapture, PaneCommand, PaneCommandResult, PaneInfo, PaneMeta, PaneSpawnSpec,
@@ -1310,6 +1310,26 @@ impl DaemonClient {
             })
     }
 
+    /// Report an agent state for a pane (`None` clears the current record). The daemon forwards
+    /// it to the pane's projection worker, which publishes a new snapshot.
+    pub fn report_agent_status(
+        &self,
+        pane_key: &str,
+        status: Option<AgentStatus>,
+    ) -> Result<(), DaemonError> {
+        match self.request(
+            Request::Command {
+                pane_key: pane_key.to_owned(),
+                command: PaneCommand::ReportAgent { status },
+            },
+            Duration::from_secs(5),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            _ => Err(DaemonError::Unexpected),
+        }
+    }
+
     /// Submit a line through the session's semantic command path (`nexus send --submit`). Returns
     /// the new block id so callers can correlate the command with archive/events.
     pub fn submit(&self, pane_key: &str, command: &str) -> Result<BlockId, DaemonError> {
@@ -1596,6 +1616,11 @@ impl RemoteSessionOps for RemoteSessionOpsImpl {
             &self.pane_key,
             PaneCommand::AcknowledgeClipboard { request_id },
         );
+    }
+
+    fn report_agent_status(&self, status: Option<AgentStatus>) -> io::Result<()> {
+        self.client
+            .send_command(&self.pane_key, PaneCommand::ReportAgent { status })
     }
 
     fn terminate(&self) -> io::Result<()> {

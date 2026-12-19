@@ -1,9 +1,9 @@
 use crate::{TerminalWidthPolicy, TranscriptBuffer, TranscriptLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nexus_domain::{
-    BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust, InteractionMode,
-    MouseTracking, PaneId, PaneKind, PreparedCommand, ProjectionSnapshot, RemoteCwdConfidence,
-    RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
+    AgentState, AgentStatus, BlockId, BlockRecord, BlockStatus, CommandSource, IntegrationTrust,
+    InteractionMode, MouseTracking, PaneId, PaneKind, PreparedCommand, ProjectionSnapshot,
+    RemoteCwdConfidence, RemoteInteractionMode, SessionId, SessionStatus, StyledLine,
 };
 use percent_encoding::percent_decode_str;
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -319,6 +319,7 @@ impl ProjectionEngine {
         self.performer.snapshot.status = SessionStatus::Exited;
         self.performer.snapshot.interaction_mode = InteractionMode::ClassicTerminalFallback;
         self.performer.snapshot.active_block = None;
+        self.performer.clear_transient_agent_status();
         self.performer.protocol_state = ProtocolState::Disconnected;
         self.performer.bump_generation(true);
     }
@@ -431,6 +432,22 @@ impl ProjectionEngine {
         self.performer
             .snapshot
             .bounded_clone(usize::MAX, usize::MAX)
+    }
+
+    /// Take terminal replies produced while parsing the last input bytes (for example the
+    /// `OSC 7501` feature-detection answer). The session worker writes them back to the PTY.
+    #[must_use]
+    pub fn take_terminal_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.performer.terminal_replies)
+    }
+
+    /// Apply an agent status reported out of band by the CLI (for example from an `OpenCode`
+    /// plugin). `None` clears the current record. This shares the same snapshot field and
+    /// lifecycle as `OSC 7501` reports from the PTY.
+    pub fn apply_agent_status(&mut self, status: Option<AgentStatus>) {
+        if self.performer.set_agent_status(status) {
+            self.performer.bump_generation(true);
+        }
     }
 
     #[must_use]
@@ -634,6 +651,7 @@ struct SemanticPerformer {
     /// addressing is treated as a screen takeover and the pane switches to capture mode until
     /// the next prompt marker.
     detect_screen_takeover: bool,
+    terminal_replies: Vec<Vec<u8>>,
     synthetic_fullscreen_active: bool,
     saw_hidden_cursor: bool,
     absolute_cursor_moves: u32,
@@ -664,6 +682,7 @@ impl SemanticPerformer {
             critical_dirty: true,
             prompt_cells_since_marker: 0,
             detect_screen_takeover: false,
+            terminal_replies: Vec::new(),
             synthetic_fullscreen_active: false,
             saw_hidden_cursor: false,
             absolute_cursor_moves: 0,
@@ -802,6 +821,7 @@ impl SemanticPerformer {
         match command {
             "133" => self.handle_osc_133(params),
             "633" => self.handle_osc_633(params),
+            "7501" => self.handle_osc_7501(params),
             "7" => self.handle_osc_7(params),
             "8" => self.handle_osc_8(params),
             "0" | "1" | "2" => {
@@ -989,6 +1009,104 @@ impl SemanticPerformer {
         self.bump_generation(true);
     }
 
+    fn set_agent_status(&mut self, status: Option<AgentStatus>) -> bool {
+        if self.snapshot.agent_status == status {
+            return false;
+        }
+        self.snapshot.agent_status = status;
+        true
+    }
+
+    fn clear_transient_agent_status(&mut self) {
+        if self
+            .snapshot
+            .agent_status
+            .as_ref()
+            .is_some_and(|status| matches!(status.state, AgentState::Working | AgentState::Blocked))
+        {
+            self.snapshot.agent_status = None;
+        }
+    }
+
+    /// `OSC 7501; pairs ST` — Program Status (Rex compatible). Supported keys: `state`, `app`,
+    /// `kind`, `progress`, `title` (base64 UTF-8), `msg` (base64 UTF-8), `session_id`. `state=clear`
+    /// removes the record. `OSC 7501;?` answers the feature query. Unknown states are ignored
+    /// instead of being treated as `idle`.
+    fn handle_osc_7501(&mut self, params: &[&[u8]]) {
+        let raw = params
+            .iter()
+            .skip(1)
+            .filter_map(|value| std::str::from_utf8(value).ok())
+            .collect::<Vec<_>>()
+            .join(";");
+        let raw = raw.trim();
+        if raw == "?" {
+            self.terminal_replies.push(
+                b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+                    .to_vec(),
+            );
+            return;
+        }
+        if raw.is_empty() {
+            return;
+        }
+        let mut next = self.snapshot.agent_status.clone().unwrap_or_default();
+        let mut clear = false;
+        let mut changed = false;
+        for pair in raw.split(':') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            match key {
+                "state" => match value {
+                    "clear" => clear = true,
+                    other => match AgentState::parse(other) {
+                        Some(state) => {
+                            next.state = state;
+                            changed = true;
+                        }
+                        None => return,
+                    },
+                },
+                "app" => {
+                    next.app = non_empty_limited(value, 64);
+                    changed = true;
+                }
+                "kind" => {
+                    next.kind = non_empty_limited(value, 32);
+                    changed = true;
+                }
+                "progress" => {
+                    next.progress = value.parse::<u8>().ok().map(|value| value.min(100));
+                    changed = true;
+                }
+                "title" => {
+                    next.title = decode_7501_text(value, 256);
+                    changed = true;
+                }
+                "msg" => {
+                    next.message = decode_7501_text(value, 512);
+                    changed = true;
+                }
+                "session_id" | "session" => {
+                    next.session_id = non_empty_limited(value, 128);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if clear {
+            if self.set_agent_status(None) {
+                self.bump_generation(true);
+            }
+            return;
+        }
+        if changed {
+            self.snapshot.agent_status = Some(next);
+            self.bump_generation(true);
+        }
+    }
+
     fn handle_osc_133(&mut self, params: &[&[u8]]) {
         let marker = params
             .get(1)
@@ -1063,6 +1181,7 @@ impl SemanticPerformer {
         }
         self.in_prompt = true;
         self.in_command_echo = false;
+        self.clear_transient_agent_status();
         self.protocol_state = ProtocolState::Prompt;
         self.set_lifecycle_mode(InteractionMode::NativePrompt);
     }
@@ -1477,6 +1596,34 @@ fn param_values(params: &Params) -> Vec<u16> {
         .iter()
         .map(|subparams| subparams.first().copied().unwrap_or(0))
         .collect()
+}
+
+fn non_empty_limited(value: &str, limit: usize) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.chars().take(limit).collect())
+    }
+}
+
+fn decode_7501_text(value: &str, limit: usize) -> Option<String> {
+    let decoded = BASE64
+        .decode(value)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| value.to_owned());
+    let clean: String = decoded
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(limit)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
 }
 
 fn decode_file_uri(raw: &str) -> Option<(PathBuf, bool)> {
@@ -2402,6 +2549,94 @@ mod tests {
         }
         let snapshot = engine.snapshot();
         assert_eq!(snapshot.blocks.len(), 2);
+    }
+
+    #[test]
+    fn osc_7501_updates_agent_status_and_decodes_title_and_message() {
+        let mut engine = engine();
+        let title = BASE64.encode("Fix login flow");
+        let message = BASE64.encode("Waiting for approval");
+        engine.advance(
+            &osc(&format!(
+                "7501;state=blocked:app=opencode:kind=permission:progress=40:title={title}:msg={message}:session_id=ses_1"
+            )),
+        );
+        let status = engine.snapshot().agent_status.expect("agent status");
+        assert_eq!(status.state, AgentState::Blocked);
+        assert_eq!(status.app.as_deref(), Some("opencode"));
+        assert_eq!(status.kind.as_deref(), Some("permission"));
+        assert_eq!(status.progress, Some(40));
+        assert_eq!(status.title.as_deref(), Some("Fix login flow"));
+        assert_eq!(status.message.as_deref(), Some("Waiting for approval"));
+        assert_eq!(status.session_id.as_deref(), Some("ses_1"));
+    }
+
+    #[test]
+    fn osc_7501_clear_removes_the_record_and_unknown_state_is_ignored() {
+        let mut engine = engine();
+        engine.advance(&osc("7501;state=working:app=claude-code"));
+        assert!(engine.snapshot().agent_status.is_some());
+        engine.advance(&osc("7501;state=unknown:app=claude-code"));
+        assert_eq!(
+            engine
+                .snapshot()
+                .agent_status
+                .as_ref()
+                .map(|status| status.state),
+            Some(AgentState::Working)
+        );
+        engine.advance(&osc("7501;state=clear"));
+        assert!(engine.snapshot().agent_status.is_none());
+    }
+
+    #[test]
+    fn osc_7501_query_returns_supported_states_and_kinds() {
+        let mut engine = engine();
+        engine.advance(&osc("7501;?"));
+        let replies = engine.take_terminal_replies();
+        assert_eq!(replies.len(), 1);
+        let reply = std::str::from_utf8(&replies[0]).expect("utf8 reply");
+        assert!(reply.contains("states=idle,working,done,blocked,error"));
+        assert!(reply.contains("kinds=permission,question,auth"));
+    }
+
+    #[test]
+    fn prompt_start_clears_transient_agent_state_but_keeps_done() {
+        let mut engine = engine();
+        advance_trusted_marker(&mut engine, "A");
+        advance_trusted_marker(&mut engine, "B");
+        engine.advance(&osc("7501;state=blocked:app=claude-code"));
+        advance_trusted_marker(&mut engine, "A");
+        assert!(engine.snapshot().agent_status.is_none());
+
+        engine.advance(&osc("7501;state=done:app=claude-code:title=Report"));
+        advance_trusted_marker(&mut engine, "A");
+        let status = engine
+            .snapshot()
+            .agent_status
+            .expect("done survives prompt");
+        assert_eq!(status.state, AgentState::Done);
+        assert_eq!(status.title.as_deref(), Some("Report"));
+    }
+
+    #[test]
+    fn apply_agent_status_updates_snapshot_for_cli_reports() {
+        let mut engine = engine();
+        let generation = engine.snapshot().generation;
+        engine.apply_agent_status(Some(AgentStatus {
+            state: AgentState::Working,
+            app: Some("opencode".to_owned()),
+            title: Some("Refactor parser".to_owned()),
+            ..AgentStatus::default()
+        }));
+        let snapshot = engine.snapshot();
+        assert!(snapshot.generation > generation);
+        assert_eq!(
+            snapshot.agent_status.as_ref().map(|status| status.state),
+            Some(AgentState::Working)
+        );
+        engine.apply_agent_status(None);
+        assert!(engine.snapshot().agent_status.is_none());
     }
 
     #[test]

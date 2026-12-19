@@ -169,6 +169,7 @@ impl PaneHost {
             pane_kind: self.pane_kind.clone(),
             cwd: snapshot.cwd.clone(),
             title: snapshot.title.clone(),
+            agent_status: snapshot.agent_status.clone(),
             shell_family: self.shell_family,
             shell_runtime: self.shell_runtime,
             dimensions,
@@ -1663,6 +1664,13 @@ fn apply_command_response(pane: &PaneHost, command: PaneCommand) -> Response {
             |()| Response::Ok,
         ),
         PaneCommand::RemoveBlock { block_id } => pane.handle.remove_block(block_id).map_or_else(
+            |error| Response::Error {
+                code: ErrorCode::Io,
+                message: error.to_string(),
+            },
+            |()| Response::Ok,
+        ),
+        PaneCommand::ReportAgent { status } => pane.handle.report_agent_status(status).map_or_else(
             |error| Response::Error {
                 code: ErrorCode::Io,
                 message: error.to_string(),

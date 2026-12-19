@@ -48,10 +48,10 @@ use nexus_ai::{
 };
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
-    AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest, CommandSource,
-    HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy, PaneKind,
-    ProjectionSnapshot, RemoteInteractionMode, RequestId, RunningCommandPresentation, SessionId,
-    SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalColor,
+    AgentStatus, AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest,
+    CommandSource, HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy,
+    PaneKind, ProjectionSnapshot, RemoteInteractionMode, RequestId, RunningCommandPresentation,
+    SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalColor,
     TerminalDimensions, TerminalModes, TextStyle, config::CursorStyle,
 };
 use nexus_ergonomics::next_command::{
@@ -7241,6 +7241,7 @@ impl PaneView {
                     let old_foreground_input_active =
                         this.foreground_input_active_for_mode(old_mode);
                     let old_session_status = this.snapshot.status;
+                    let old_agent_status = this.snapshot.agent_status.clone();
                     let old_active_block = this.snapshot.active_block;
                     let old_block_count = this.snapshot.blocks.len();
                     let old_last_block_state = this
@@ -7509,7 +7510,8 @@ impl PaneView {
                     let lifecycle_changed = block_lifecycle_changed
                         || previous_bootstrap_phase != this.session_bootstrap_phase
                         || mode_changed
-                        || foreground_owner_changed;
+                        || foreground_owner_changed
+                        || old_agent_status != this.snapshot.agent_status;
                     let semantic_refresh = snapshot_semantic_refreshes(
                         lifecycle_changed,
                         block_lifecycle_changed,
@@ -8270,6 +8272,7 @@ impl PaneView {
             shell_catalog: source.shell_catalog.clone(),
             diagnostics: source.diagnostics.clone(),
             clipboard_request: source.clipboard_request.clone(),
+            agent_status: source.agent_status.clone(),
             visual_epoch: source.visual_epoch,
         };
         if snapshot.active_block.is_some() {
@@ -8442,6 +8445,21 @@ impl PaneView {
             self.session_bootstrap_phase,
             SessionBootstrapPhase::Ready | SessionBootstrapPhase::ClassicFallbackReady
         )
+    }
+
+    /// The live agent status reported by `OSC 7501` or `nexus agent report`.
+    #[must_use]
+    pub fn agent_status(&self) -> Option<&AgentStatus> {
+        self.snapshot.agent_status.as_ref()
+    }
+
+    /// Agent session title for the tab while the agent is active.
+    #[must_use]
+    pub fn agent_tab_title(&self) -> Option<&str> {
+        self.agent_status()
+            .filter(|status| status.is_active())
+            .and_then(|status| status.title.as_deref())
+            .filter(|title| !title.trim().is_empty())
     }
 
     /// Project the pane's lifecycle into the single value a tab pill renders.

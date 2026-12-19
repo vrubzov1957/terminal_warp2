@@ -56,7 +56,7 @@ pub fn run(context: &Context, target: Option<&str>, selection: &Selection) -> Re
                 context.write_json(&pane_json(&pane))?;
             } else {
                 context.write_text(&format!(
-                    "pane: {}\nlabel: {}\nsession: {}\ntab: {}\nprocess session: {}\nprocess pane: {}\ncwd: {}\ntitle: {}\nalive: {}\nattached clients: {}\nsize: {}x{}\nkind: {:?}\nshell: {:?}/{:?}\n",
+                    "pane: {}\nlabel: {}\nsession: {}\ntab: {}\nprocess session: {}\nprocess pane: {}\ncwd: {}\ntitle: {}\nagent: {}\nalive: {}\nattached clients: {}\nsize: {}x{}\nkind: {:?}\nshell: {:?}/{:?}\n",
                     pane.pane_key,
                     pane_label(&pane),
                     pane.meta.workspace_session_id,
@@ -65,6 +65,9 @@ pub fn run(context: &Context, target: Option<&str>, selection: &Selection) -> Re
                     pane.process_pane_id,
                     pane.cwd.as_deref().map_or_else(|| "-".to_owned(), |path| path.display().to_string()),
                     pane.title.as_deref().unwrap_or("-"),
+                    pane.agent_status
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |status| format!("{} ({})", status.state.as_str(), status.app.as_deref().unwrap_or("agent"))),
                     pane.alive,
                     pane.attached_clients,
                     pane.dimensions.cols,
@@ -120,6 +123,7 @@ fn pane_json(pane: &nexus_ipc::PaneInfo) -> serde_json::Value {
         "process_pane_id": pane.process_pane_id.to_string(),
         "cwd": pane.cwd,
         "title": pane.title,
+        "agent_status": pane.agent_status,
         "alive": pane.alive,
         "attached_clients": pane.attached_clients,
         "dimensions": {

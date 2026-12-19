@@ -8,7 +8,6 @@ mod heartbeat;
 mod keymap;
 mod launch;
 mod motion;
-mod native_window;
 mod pane;
 mod semantic_output;
 mod services;

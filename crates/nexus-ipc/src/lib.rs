@@ -13,8 +13,8 @@ pub mod platform;
 
 use nexus_domain::config::VtEngineKind;
 use nexus_domain::{
-    BlockId, CommandSource, LayoutCommand, LayoutResult, PaneId, PaneKind, ProjectionSnapshot,
-    SessionId, ShellConfig, ShellFamily, ShellRuntime, TerminalDimensions,
+    AgentStatus, BlockId, CommandSource, LayoutCommand, LayoutResult, PaneId, PaneKind,
+    ProjectionSnapshot, SessionId, ShellConfig, ShellFamily, ShellRuntime, TerminalDimensions,
 };
 use nexus_session::{SessionChannelGauge, TerminalGridStats, TerminalSurfaceFrame};
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,8 @@ pub struct PaneInfo {
     pub pane_kind: PaneKind,
     pub cwd: Option<PathBuf>,
     pub title: Option<String>,
+    #[serde(default)]
+    pub agent_status: Option<AgentStatus>,
     pub shell_family: ShellFamily,
     pub shell_runtime: ShellRuntime,
     pub dimensions: TerminalDimensions,
@@ -254,6 +256,9 @@ pub enum PaneCommand {
     ClearVisualHistory,
     RemoveBlock {
         block_id: BlockId,
+    },
+    ReportAgent {
+        status: Option<AgentStatus>,
     },
     RequestSnapshot,
     AcknowledgeClipboard {

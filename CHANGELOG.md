@@ -1,3 +1,28 @@
+# Iteration 178 — coding-agent integration, agent status in tabs, horizontal dot gap, macOS header drag
+
+- **Coding agents can report live state and a session title.** A new Rex-compatible `OSC 7501`
+  terminal sequence and `nexus agent report` command write an agent status record into the pane
+  snapshot. The tab title uses the reported session title while the agent is active, and
+  `nexus inspect` shows the same record.
+- **Agent state has its own tab marker.** The command activity dot stays solid (running / success /
+  failure); the agent state is an outer ring around it (working accent, blocked warning, done
+  success, error danger), or a ring alone when no command is running. The tab tooltip lists the
+  agent state, program, title and message.
+- **Skill and hooks are managed by the CLI.** `nexus skill setup`, `status`, `remove` and `show`
+  install a small skill stub that points at the dynamic guide from `nexus __internal skill`, add
+  fail-open `SessionStart` hooks for Claude Code, Codex and Gemini CLI, and install the OpenCode
+  plugin. Paths follow `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `XDG_CONFIG_HOME`
+  and `PI_CODING_AGENT_DIR`; existing hooks and unrelated settings are preserved. Pi gets the skill
+  only because it has no hook mechanism used here; Aider is not integrated.
+- **Horizontal tab titles clear the status dot.** The title gets a left gap when the activity dot or
+  agent ring is visible; the vertical rail is unchanged.
+- **The macOS window drags by its header again.** The header uses app-owned titlebar drag
+  (`app_owns_titlebar_drag` plus explicit `start_window_move()` on blank header regions) instead of
+  toggling native window movability, with no visual change. This covers the horizontal top bar
+  (traffic-light inset and tab gap) and, for vertical tabs, the traffic-light band above the rail
+  and the blank middle of the rail header row; the Settings titlebar keeps its drag strip and blank
+  middle. Tab drag and double-click on the tab gap keep working.
+
 # Repository hygiene — no machine-specific values in tracked files
 
 - **Local paths, hosts and test addresses were removed from the repository.** Absolute home
