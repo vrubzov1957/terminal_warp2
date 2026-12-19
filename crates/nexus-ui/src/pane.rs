@@ -5342,6 +5342,12 @@ pub struct PaneView {
     git_request_pending: bool,
     git_review_open: bool,
     git_review_loading: bool,
+    /// A silent post-open snapshot refresh is in flight; further Git poll ticks skip until it
+    /// lands so a fast-changing repository cannot queue duplicate review requests.
+    git_review_refresh_pending: bool,
+    /// Last `.git/HEAD` (and branch ref) signature observed while the review was open, so a
+    /// commit, reset or amend refreshes the diff even when the line counters stay equal.
+    git_review_head_signature: Option<String>,
     git_review_generation: u64,
     git_review_mode: GitDiffMode,
     git_review_snapshot: Option<Arc<GitReviewSnapshot>>,
@@ -5360,6 +5366,9 @@ pub struct PaneView {
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
     tab_active: bool,
+    /// True while this pane's tab is the visible tab, independent of which leaf in a split holds
+    /// keyboard focus. Git Review uses it to keep polling while a sibling pane is focused.
+    tab_visible: bool,
     focused_block: Option<BlockId>,
     selected_blocks: HashSet<BlockId>,
     block_selection_anchor: Option<BlockId>,
@@ -6213,6 +6222,8 @@ impl PaneView {
             git_request_pending: false,
             git_review_open: false,
             git_review_loading: false,
+            git_review_refresh_pending: false,
+            git_review_head_signature: None,
             git_review_generation: 0,
             git_review_mode: GitDiffMode::AllLocal,
             git_review_snapshot: None,
@@ -6231,6 +6242,7 @@ impl PaneView {
             last_catalog_generation: 0,
             last_git_completed_block: None,
             tab_active: true,
+            tab_visible: true,
             focused_block: None,
             selected_blocks: HashSet::new(),
             block_selection_anchor: None,
@@ -6559,7 +6571,15 @@ impl PaneView {
                     .await;
                 let keep_running = this
                     .update_in(cx, |this, window, cx| {
-                        if !this.tab_active || !this.config.ergonomics.git.enabled {
+                        if !this.config.ergonomics.git.enabled {
+                            return true;
+                        }
+                        // The focused pane polls its Git context; a visible Git Review pane
+                        // keeps polling even while its sibling terminal has focus, so the diff
+                        // stays current when the user commits or resets from the shell.
+                        let should_poll =
+                            this.tab_active || (this.tab_visible && this.git_review_open);
+                        if !should_poll {
                             return true;
                         }
                         this.last_git_refresh_at = None;
@@ -8025,6 +8045,31 @@ impl PaneView {
             .map_or_else(|| self.title(), ToOwned::to_owned)
     }
 
+    /// Shell interpreter name for the optional interpreter-first tab label (`zsh`, `bash`, …).
+    ///
+    /// Unknown executables return `None` so the tab falls back to the folder name rather than
+    /// showing a meaningless `unknown` label.
+    #[must_use]
+    pub fn tab_shell_name(&self) -> Option<String> {
+        match self.shell_family() {
+            ShellFamily::Unknown => None,
+            family => Some(family.as_str().to_owned()),
+        }
+    }
+
+    /// Current directory shown dim after the tab's primary label, with the user's home folded to
+    /// `~`. Remote paths keep their literal form because the local home is not the server home.
+    #[must_use]
+    pub fn tab_cwd_label(&self) -> String {
+        let cwd = self.effective_cwd();
+        let home = if self.is_remote_session() {
+            None
+        } else {
+            tab_home_directory()
+        };
+        tab_cwd_label_for(cwd, home.as_deref())
+    }
+
     #[must_use]
     pub fn active_command_name(&self) -> Option<String> {
         self.snapshot
@@ -8654,6 +8699,22 @@ impl PaneView {
         }
     }
 
+    pub fn set_tab_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.tab_visible == visible {
+            return;
+        }
+        self.tab_visible = visible;
+        if !visible {
+            return;
+        }
+        // A Git Review pane that becomes visible again catches up immediately instead of
+        // waiting for the next slow poll tick.
+        if self.git_review_open && !self.snapshot.cwd_is_remote && !self.git_request_pending {
+            self.last_git_refresh_at = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_tab_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if active {
             self.background_completion_attention.acknowledge();
@@ -9081,6 +9142,13 @@ impl PaneView {
         // transitions the shell behind it goes through (running command → prompt).
         if self.clipboard_confirmation.is_some() {
             self.clipboard_focus.focus(window, cx);
+            return;
+        }
+        // An open Git Review surface owns the pane's keyboard input. Without this branch a
+        // click on the pane header or a workspace focus change put focus on the shell hidden
+        // behind the review instead of the review itself.
+        if self.git_review_open {
+            self.git_review_focus.focus(window, cx);
             return;
         }
         if self.foreground_input_active_for_mode(mode) {
@@ -10560,10 +10628,34 @@ impl PaneView {
                                 && response.generation <= this.snapshot.generation
                                 && this.effective_cwd() == cwd.as_path() =>
                         {
-                            this.controller.git_context = response.context;
+                            let previous_context = std::mem::replace(
+                                &mut this.controller.git_context,
+                                response.context,
+                            );
+                            let context_changed = this.controller.git_context != previous_context;
+                            let head_signature = this
+                                .controller
+                                .git_context
+                                .repository_root
+                                .as_deref()
+                                .and_then(git_watch_signature);
+                            let head_changed = head_signature != this.git_review_head_signature;
                             this.last_git_cwd = Some(cwd.clone());
                             this.last_git_completed_block = completed_block;
                             this.last_git_refresh_at = Some(Instant::now());
+                            if this.git_review_open {
+                                if (context_changed || head_changed)
+                                    && let Some(root) =
+                                        this.controller.git_context.repository_root.clone()
+                                {
+                                    // Keep the previous signature until a snapshot actually
+                                    // lands: if a load or refresh is already in flight this call
+                                    // is skipped, and the next poll must still see the change.
+                                    this.refresh_git_review_silently(root, window, cx);
+                                }
+                            } else {
+                                this.git_review_head_signature = head_signature;
+                            }
                         }
                         Ok(_) => {
                             this.request_git_refresh(window, cx);
@@ -10616,6 +10708,29 @@ impl PaneView {
         self.request_git_review(root, self.git_review_mode, window, cx);
     }
 
+    /// Re-request the open review's snapshot after a Git poll observed a change.
+    ///
+    /// The first load keeps showing the loading row; this silent path keeps the current diff on
+    /// screen until the new snapshot lands, ignores identical snapshots and restores the scroll
+    /// offsets so a refresh never jumps the user back to the top.
+    fn refresh_git_review_silently(
+        &mut self,
+        repository_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_review_open
+            || self.snapshot.cwd_is_remote
+            || self.git_review_loading
+            || self.git_review_refresh_pending
+        {
+            return;
+        }
+        self.git_review_refresh_pending = true;
+        let mode = self.git_review_mode;
+        self.send_git_review_request(repository_root, mode, true, window, cx);
+    }
+
     fn request_git_review(
         &mut self,
         repository_root: PathBuf,
@@ -10623,11 +10738,28 @@ impl PaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.git_review_generation = self.git_review_generation.saturating_add(1);
-        let generation = self.git_review_generation;
         self.git_review_loading = true;
+        self.git_review_refresh_pending = false;
         self.git_review_error = None;
         self.git_review_mode = mode;
+        self.git_review_head_signature = git_watch_signature(&repository_root);
+        self.send_git_review_request(repository_root, mode, false, window, cx);
+    }
+
+    fn send_git_review_request(
+        &mut self,
+        repository_root: PathBuf,
+        mode: GitDiffMode,
+        preserve_scroll: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.git_review_generation = self.git_review_generation.saturating_add(1);
+        let generation = self.git_review_generation;
+        // Remember the HEAD signature this request is reading. It becomes the accepted
+        // signature only when the matching snapshot arrives, so a commit during the load is
+        // detected again on the next poll instead of being silently consumed.
+        let request_head_signature = git_watch_signature(&repository_root);
         let mebibyte = 1024usize * 1024;
         let limits = GitReviewLimits {
             soft_limit_lines: self.config.git_review.soft_limit_lines,
@@ -10666,7 +10798,11 @@ impl PaneView {
         };
         let Ok(receiver) = self.services.git_review.request(request) else {
             self.git_review_loading = false;
-            self.git_review_error = Some(nexus_i18n::tr("Git Review service is busy").to_owned());
+            self.git_review_refresh_pending = false;
+            if !preserve_scroll {
+                self.git_review_error =
+                    Some(nexus_i18n::tr("Git Review service is busy").to_owned());
+            }
             cx.notify();
             return;
         };
@@ -10677,15 +10813,29 @@ impl PaneView {
                     return;
                 }
                 this.git_review_loading = false;
+                this.git_review_refresh_pending = false;
                 match result {
                     Ok(Ok(response)) if response.generation == generation => {
-                        this.git_review_snapshot = Some(Arc::new(response.snapshot));
-                        this.git_review_error = None;
-                        this.rebuild_git_review_rows();
+                        this.git_review_head_signature
+                            .clone_from(&request_head_signature);
+                        if preserve_scroll {
+                            this.apply_git_review_snapshot_refresh(response.snapshot);
+                        } else {
+                            this.git_review_snapshot = Some(Arc::new(response.snapshot));
+                            this.git_review_error = None;
+                            this.rebuild_git_review_rows();
+                        }
                     }
                     Ok(Ok(_)) => {}
+                    Ok(Err(error)) if preserve_scroll => {
+                        // Keep the last good diff visible; the next Git poll retries.
+                        tracing::debug!(%error, "Git Review silent refresh failed");
+                    }
                     Ok(Err(error)) => {
                         this.git_review_error = Some(error.to_string());
+                    }
+                    Err(_) if preserve_scroll => {
+                        tracing::debug!("Git Review silent refresh worker stopped");
                     }
                     Err(_) => {
                         this.git_review_error = Some(
@@ -10698,6 +10848,30 @@ impl PaneView {
         });
         self.tasks.push(task);
         cx.notify();
+    }
+
+    /// Replace the open review snapshot without resetting the user's scroll position.
+    ///
+    /// The row list and scroll handles stay the same objects; only the rows are rebuilt from the
+    /// new snapshot, and the previous offsets are written back so a commit, reset or file edit
+    /// does not send the diff back to the top. An identical snapshot is a no-op.
+    fn apply_git_review_snapshot_refresh(&mut self, snapshot: GitReviewSnapshot) {
+        if self.git_review_snapshot.as_deref() == Some(&snapshot) {
+            return;
+        }
+        let vertical_offset = self.git_review_diff_scroll.0.borrow().base_handle.offset();
+        let horizontal_offset = self.git_review_horizontal_scroll.offset();
+        let snapshot = Arc::new(snapshot);
+        let (rows, max_line_chars) = git_review_render_rows(&snapshot);
+        self.git_review_snapshot = Some(snapshot);
+        self.git_review_error = None;
+        self.git_review_render_rows = rows;
+        self.git_review_max_line_chars = max_line_chars;
+        self.recompute_git_review_matches(false);
+        let base_handle = self.git_review_diff_scroll.0.borrow().base_handle.clone();
+        base_handle.set_offset(vertical_offset);
+        self.git_review_horizontal_scroll
+            .set_offset(horizontal_offset);
     }
 
     fn reset_git_review_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10785,6 +10959,9 @@ impl PaneView {
     fn close_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_review_open = false;
         self.git_review_error = None;
+        self.git_review_loading = false;
+        self.git_review_refresh_pending = false;
+        self.git_review_head_signature = None;
         // The snapshot can be several megabytes and is re-requested from the service cache on the
         // next open; keeping it here was one of the unbounded secondary caches in the report.
         self.git_review_snapshot = None;
@@ -22868,19 +23045,25 @@ impl PaneView {
                         .child(list),
                 )
                 .child(
+                    // This transparent surface stays in front of the list so its wheel and
+                    // click handlers run first. It must NOT use `.occlude()`: an occluding
+                    // hitbox hides the pane card hitbox from the mouse hit test, which is what
+                    // stopped clicks on the diff text from focusing the pane (only the
+                    // uncovered header worked). Propagation is stopped explicitly instead.
                     div()
                         .id("git-review-wheel-surface")
                         .absolute()
                         .inset_0()
-                        .occlude()
                         .on_scroll_wheel(cx.listener(
                             |this, event: &ScrollWheelEvent, window, cx| {
+                                cx.stop_propagation();
                                 this.handle_git_review_wheel(event, window, cx);
                             },
                         ))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.git_review_focus.focus(window, cx);
                                 cx.notify();
                             }),
@@ -22898,7 +23081,6 @@ impl PaneView {
             .id("git-review-overlay")
             .absolute()
             .inset_0()
-            .occlude()
             .track_focus(&self.git_review_focus)
             .on_scroll_wheel(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
@@ -26632,6 +26814,7 @@ impl GitReviewScrollGesture {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_git_review_unified_row(
     snapshot: &GitReviewSnapshot,
     row: Option<GitReviewRenderRow>,
@@ -29695,6 +29878,7 @@ enum ClipboardDialogKey {
 
 /// Escape denies; plain Enter allows once; every other key is swallowed so it cannot reach the
 /// terminal behind the modal.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn clipboard_dialog_key(key: &str, modifiers: &gpui::Modifiers) -> ClipboardDialogKey {
     if key.eq_ignore_ascii_case("escape") {
         ClipboardDialogKey::Deny
@@ -30827,6 +31011,33 @@ fn byte_offset_to_input_position(text: &str, offset: usize) -> Position {
 }
 
 /// Short branch label for the header: detached hashes stay short, long branch names ellipsize.
+/// Local home directory used to fold a tab path to `~`.
+fn tab_home_directory() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if home.as_os_str().is_empty() || !home.is_dir() {
+        return None;
+    }
+    Some(home)
+}
+
+/// Format a tab's working directory: exactly the home becomes `~`, a descendant becomes
+/// `~/relative` with forward slashes, everything else keeps its native form.
+fn tab_cwd_label_for(cwd: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if cwd == home {
+            return "~".to_owned();
+        }
+        if let Ok(relative) = cwd.strip_prefix(home) {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if relative.is_empty() {
+                return "~".to_owned();
+            }
+            return format!("~/{relative}");
+        }
+    }
+    cwd.display().to_string()
+}
+
 fn git_badge_for(git: &GitContext) -> Option<GitBadge> {
     if !git.is_repository() {
         return None;
@@ -30859,9 +31070,8 @@ fn compact_git_branch(branch: &str) -> String {
 /// Cheap live signature for git: the repository root, `.git/HEAD` and the current ref content.
 ///
 /// Kept as a HEAD/branch fingerprint alongside the working-tree poll; it deliberately does not
-/// run `git`, so it costs one small file read on the UI thread. The active pane now polls the full
-/// Git context, so this fingerprint survives only for its unit test.
-#[cfg(test)]
+/// run `git`, so it costs one small file read on the UI thread. A commit, reset or amend changes
+/// this signature, which lets an open Git Review refresh even when the line counters stay equal.
 fn git_watch_signature(cwd: &Path) -> Option<String> {
     let mut directory = Some(cwd);
     let mut root = None;
@@ -31308,14 +31518,14 @@ mod tests {
         stabilized_bootstrap_phase, stabilized_terminal_columns, styled_line_display_width,
         styled_line_fits_terminal_row, styled_line_hard_wrap_ranges, styled_line_slice,
         styled_line_visual_ranges, styled_run_grapheme_spans, submit_phase_accepts_commands,
-        syntax_highlight_ranges, terminal_ascii_repertoire, terminal_ascii_row_source,
-        terminal_grid_fragments, terminal_hard_wrap_ranges, terminal_row_geometry,
-        terminal_scene_source, timeline_drag_edge_step, timeline_fallback_item_range,
-        timeline_output_horizontal_padding_px, timeline_overdraw_pixels,
-        timeline_selection_range_for, timeline_tail_bottom_padding_px, timeline_text_drag_exceeded,
-        transcript_line_selection_range, trim_persisted_output_tails, virtual_output_total_lines,
-        workspace_search_local_matches, workspace_search_overlay_items, workspace_search_path_key,
-        workspace_search_path_matches, workspace_search_preview_status,
+        syntax_highlight_ranges, tab_cwd_label_for, terminal_ascii_repertoire,
+        terminal_ascii_row_source, terminal_grid_fragments, terminal_hard_wrap_ranges,
+        terminal_row_geometry, terminal_scene_source, timeline_drag_edge_step,
+        timeline_fallback_item_range, timeline_output_horizontal_padding_px,
+        timeline_overdraw_pixels, timeline_selection_range_for, timeline_tail_bottom_padding_px,
+        timeline_text_drag_exceeded, transcript_line_selection_range, trim_persisted_output_tails,
+        virtual_output_total_lines, workspace_search_local_matches, workspace_search_overlay_items,
+        workspace_search_path_key, workspace_search_path_matches, workspace_search_preview_status,
         workspace_search_row_presentation,
     };
     use crate::semantic_output::ipv4_segments;
@@ -31716,6 +31926,26 @@ mod tests {
             }],
             wrapped: false,
         }
+    }
+
+    #[test]
+    fn tab_cwd_label_folds_the_home_directory_to_tilde() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(tab_cwd_label_for(home, Some(home)), "~");
+        assert_eq!(
+            tab_cwd_label_for(Path::new("/Users/alice/Dev/nexus"), Some(home)),
+            "~/Dev/nexus"
+        );
+        assert_eq!(
+            tab_cwd_label_for(Path::new("/Users/alice2/Dev"), Some(home)),
+            "/Users/alice2/Dev"
+        );
+        assert_eq!(
+            tab_cwd_label_for(Path::new("/srv/app"), Some(home)),
+            "/srv/app"
+        );
+        // Remote panes pass no local home, so the path stays literal.
+        assert_eq!(tab_cwd_label_for(Path::new("/root/app"), None), "/root/app");
     }
 
     fn empty_paint_chunk() -> Arc<TerminalScenePaintChunk> {

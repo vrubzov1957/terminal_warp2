@@ -430,6 +430,11 @@ pub struct AppearanceConfig {
     pub vertical_tabs: bool,
     /// Width of the vertical tab rail in logical pixels, clamped to 140..360.
     pub vertical_tabs_width: f32,
+    /// Name a non-running local tab after its shell interpreter (zsh, bash, …) instead of the
+    /// current folder. Off by default: the folder name stays the primary tab label.
+    pub tab_show_shell: bool,
+    /// Show an animated spinner in place of the tab icon while a command runs. Off by default.
+    pub tab_running_spinner: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -450,6 +455,8 @@ impl Default for AppearanceConfig {
             composer_height: None,
             vertical_tabs: false,
             vertical_tabs_width: 200.0,
+            tab_show_shell: false,
+            tab_running_spinner: false,
         }
     }
 }
@@ -2148,6 +2155,8 @@ keep_command_bar_for_short_commands = false
         assert!(!config.appearance.sync_with_os);
         assert!(!config.appearance.vertical_tabs);
         assert!((config.appearance.vertical_tabs_width - 200.0).abs() < f32::EPSILON);
+        assert!(!config.appearance.tab_show_shell);
+        assert!(!config.appearance.tab_running_spinner);
         assert!(!config.skills.enabled);
         assert_eq!(
             crate::theme::ThemeId::from_name("nexus-eva-dim"),

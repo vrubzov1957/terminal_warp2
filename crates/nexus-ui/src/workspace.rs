@@ -1355,13 +1355,72 @@ impl Render for TabDragPreview {
     }
 }
 
+/// Small child view that owns one tab's running-command spinner.
+///
+/// `with_animation` calls `window.request_animation_frame()`, which notifies the window's
+/// current view. Painting the spinner directly in `WorkspaceView` therefore re-rendered the
+/// whole workspace every frame. As a child entity it only re-renders itself, so the animation
+/// never touches the terminal panes, the tab strip layout or the rest of the window. GPUI
+/// already skips the animation entirely when reduce-motion is on.
+struct TabSpinner {
+    color: gpui::Rgba,
+    size: Pixels,
+}
+
+impl TabSpinner {
+    fn update_style(&mut self, color: gpui::Rgba, size: Pixels, cx: &mut Context<Self>) {
+        if self.color != color || self.size != size {
+            self.color = color;
+            self.size = size;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for TabSpinner {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Bundle the arc directly instead of going through gpui-component's asset-path icon: the
+        // app does not register that icon bundle, so `Spinner::new()` painted an empty box in the
+        // tab strip. Rotating the SVG here keeps the tint (`self.color`) and one entity repaint
+        // per frame.
+        let animation = gpui::Animation::new(std::time::Duration::from_secs_f64(0.8))
+            .repeat()
+            .with_easing(gpui::ease_in_out);
+        gpui::svg()
+            .data(include_bytes!("../assets/icons/spinner.svg"))
+            .size(self.size)
+            .text_color(self.color)
+            .with_animation("tab-spinner", animation, |svg, delta| {
+                svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(delta)))
+            })
+    }
+}
+
+/// Return the cached spinner entity for a tab, creating or re-tinting it as needed.
+fn tab_spinner_entity(
+    spinners: &mut HashMap<TabId, Entity<TabSpinner>>,
+    tab_id: TabId,
+    color: gpui::Rgba,
+    zoom: f32,
+    cx: &mut App,
+) -> Entity<TabSpinner> {
+    let size = px(14.0 * zoom);
+    if let Some(spinner) = spinners.get(&tab_id) {
+        spinner.update(cx, |spinner, cx| spinner.update_style(color, size, cx));
+        return spinner.clone();
+    }
+    let spinner = cx.new(|_| TabSpinner { color, size });
+    spinners.insert(tab_id, spinner.clone());
+    spinner
+}
+
 /// The pill that follows the pointer during a tab reorder, rendered inside its own strip.
 ///
 /// It keeps the real icon, tint, title, activity dot and close cross of the source tab, so the
 /// gesture reads as lifting the tab rather than swapping in a generic `>_` card.
 #[allow(clippy::too_many_arguments)]
 fn tab_drag_pill(
-    title: &str,
+    title: &TabTitleParts,
     icon_kind: TabKindIcon,
     icon_color: gpui::Rgba,
     leaf_count: usize,
@@ -1385,9 +1444,7 @@ fn tab_drag_pill(
         .flex_shrink_0()
         .overflow_hidden()
         .px(px(9.0 * zoom))
-        .when(axis == TabDragAxis::Horizontal, |this| {
-            this.rounded_full().justify_center()
-        })
+        .when(axis == TabDragAxis::Horizontal, gpui::Styled::rounded_full)
         .when(axis == TabDragAxis::Vertical, gpui::Styled::rounded_full)
         .bg(Palette::surface_raised())
         .border_1()
@@ -1414,15 +1471,10 @@ fn tab_drag_pill(
             )
         })
         .when(pinned, |this| this.child("⌖"))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(title.to_owned()),
-        )
+        .child(tab_title_row(
+            RenderedTabTitle::from_parts(title),
+            px(4.0 * zoom),
+        ))
         .when(draft, |this| {
             this.child(
                 div()
@@ -1448,16 +1500,41 @@ fn tab_drag_pill(
         .into_any_element()
 }
 
+/// The two parts of a tab label, matching Rex: a bright primary name (running command, shell
+/// interpreter or folder) and a muted working-directory path that is clipped first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TabTitleParts {
+    primary: String,
+    path: String,
+}
+
+/// Ellipsized pair ready to paint in the tab strip or the vertical rail.
+#[derive(Clone, Debug, Default)]
+struct RenderedTabTitle {
+    primary: SharedString,
+    path: SharedString,
+}
+
+impl RenderedTabTitle {
+    fn from_parts(parts: &TabTitleParts) -> Self {
+        Self {
+            primary: parts.primary.clone().into(),
+            path: parts.path.clone().into(),
+        }
+    }
+}
+
 /// Rendered tab label for one tab at one slot geometry. The label is recomputed only when the
 /// source title or the settled slot width/font changes, so the UI thread shapes a tab title once
 /// per resize/title change instead of on every terminal frame.
 #[derive(Clone, Debug)]
 struct TabTitleLayout {
-    source: String,
+    primary_source: String,
+    path_source: String,
     slot_width_bits: u32,
     font_size_bits: u32,
     gutter_bits: u32,
-    rendered: SharedString,
+    rendered: RenderedTabTitle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1635,6 +1712,22 @@ struct SessionSwitcherState {
 struct SessionContextMenuState {
     session_id: SessionId,
     anchor: Point<Pixels>,
+}
+
+/// Right-click menu on a remote-host header in the session switcher.
+#[derive(Clone, Debug)]
+struct RemoteHostContextMenuState {
+    host_id: String,
+    anchor: Point<Pixels>,
+}
+
+/// Pending `Remove Remote Host…` confirmation. Removal is local forgetting: the host entry and
+/// its sessions disappear from this window and `hosts.json`, while the remote daemon keeps
+/// running for other clients until `nexus server uninstall` is run on the server.
+#[derive(Clone, Debug)]
+struct RemoteHostRemovalState {
+    host_id: String,
+    label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1834,6 +1927,7 @@ pub struct WorkspaceView {
     tab_slot_positions: HashMap<TabId, usize>,
     tab_slide: HashMap<TabId, SpringValue>,
     tab_title_layouts: HashMap<TabId, TabTitleLayout>,
+    tab_spinners: HashMap<TabId, Entity<TabSpinner>>,
     closing_tabs: Vec<ClosingTabGhost>,
     split_motion: HashMap<(SplitId, usize), SpringValue>,
     /// True from the split/close gesture until every split spring settles. The renderer
@@ -1949,6 +2043,8 @@ pub struct WorkspaceView {
     remote_add_error: Option<String>,
     remote_add_endpoint: Entity<InputState>,
     remote_connecting: Option<String>,
+    remote_host_context_menu: Option<RemoteHostContextMenuState>,
+    remote_host_removal: Option<RemoteHostRemovalState>,
     ssh_filter: Entity<InputState>,
     ssh_search_open: bool,
     ssh_form_open: bool,
@@ -2603,6 +2699,143 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Forget a remote host locally: close its sessions and tabs in this window, remove the
+    /// inventory entry (`hosts.json`) and drop cached tunnels. The remote daemon is shared and
+    /// keeps running for other clients until someone removes it on the server with
+    /// `nexus server uninstall`.
+    fn remove_remote_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_host_removal = None;
+        self.remote_host_context_menu = None;
+        self.session_context_menu = None;
+        self.session_switcher = None;
+        self.session_rename_target = None;
+
+        let host_label = self
+            .remote_hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.label.clone())
+            .or_else(|| {
+                self.sessions.iter().find_map(|session| {
+                    matches!(
+                        &session.endpoint,
+                        SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id
+                    )
+                    .then(|| Self::session_label(session))
+                })
+            })
+            .unwrap_or_else(|| host_id.to_owned());
+
+        if let Err(error) = self.services.remote_hosts.remove(host_id) {
+            self.push_toast(
+                nexus_i18n::tr_args(
+                    "Could not remove remote host “{host}”",
+                    &[("host", &host_label)],
+                ),
+                error.to_string(),
+                NotificationLevel::Error,
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        self.services.invalidate_remote(host_id);
+        self.reload_remote_hosts(cx);
+        if self.remote_connecting.as_deref() == Some(host_id) {
+            self.remote_connecting = None;
+        }
+
+        self.sync_active_session_tab();
+        let removed_session_ids = remote_host_session_ids(&self.sessions, host_id);
+        if !removed_session_ids.is_empty() {
+            let active_session_id = self.active_session_id();
+            let active_removed = removed_session_ids.contains(&active_session_id);
+            let removed_index = self
+                .sessions
+                .iter()
+                .position(|session| removed_session_ids.contains(&session.id))
+                .unwrap_or(0);
+            let removed_set: std::collections::HashSet<SessionId> =
+                removed_session_ids.iter().copied().collect();
+
+            for index in (0..self.tabs.len()).rev() {
+                if !removed_set.contains(&self.tabs[index].session_id) {
+                    continue;
+                }
+                let tab = self.tabs.remove(index);
+                tab.close_all_sessions(cx);
+                self.tab_widths.remove(&tab.id);
+                self.tab_opacity.remove(&tab.id);
+                self.tab_spinners.remove(&tab.id);
+                self.tab_title_layouts.remove(&tab.id);
+                self.tab_slide.remove(&tab.id);
+                self.tab_slot_positions.remove(&tab.id);
+            }
+            self.closing_tabs
+                .retain(|ghost| !removed_set.contains(&ghost.session_id));
+            self.tab_drag = None;
+            self.tab_drag_settle = None;
+            self.sessions
+                .retain(|session| !removed_set.contains(&session.id));
+
+            if self.sessions.is_empty() {
+                // The window always owns at least one local session; create a fresh one so the
+                // workspace is usable immediately after forgetting the only remote host.
+                let cwd = self
+                    .config
+                    .shell
+                    .initial_cwd
+                    .clone()
+                    .or_else(user_home_directory)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.active_session = 0;
+                self.active_tab = 0;
+                let label = nexus_domain::generated_session_label(std::iter::empty::<&str>());
+                self.create_session(label, cwd, window, cx);
+            } else {
+                self.active_session = if active_removed {
+                    removed_index.min(self.sessions.len() - 1)
+                } else {
+                    self.session_index_of(active_session_id).unwrap_or(0)
+                };
+                self.rebuild_session_links();
+                let session_id = self.active_session_id();
+                self.active_tab = self.sessions[self.active_session]
+                    .active_tab
+                    .and_then(|tab_id| {
+                        self.tabs
+                            .iter()
+                            .position(|tab| tab.id == tab_id && tab.session_id == session_id)
+                    })
+                    .or_else(|| self.session_tab_indices(session_id).first().copied())
+                    .unwrap_or(0);
+                if self.session_tab_indices(session_id).is_empty() {
+                    let cwd = self
+                        .config
+                        .shell
+                        .initial_cwd
+                        .clone()
+                        .or_else(user_home_directory)
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    self.insert_local_tab(self.tabs.len(), false, cwd, window, cx);
+                }
+            }
+        }
+        self.sync_tab_activity(cx);
+        self.focus_active(window, cx);
+        self.push_toast(
+            nexus_i18n::tr_args("Removed remote host “{host}”", &[("host", &host_label)]),
+            nexus_i18n::tr(
+                "Its sessions were closed here. The remote daemon keeps running; use `nexus server uninstall` on the server to remove it.",
+            ),
+            NotificationLevel::Success,
+            None,
+        );
+        cx.notify();
+    }
+
     fn move_tab_to_index(&mut self, source_id: TabId, target_index: usize) -> bool {
         let Some(from) = self.tabs.iter().position(|tab| tab.id == source_id) else {
             return false;
@@ -3189,6 +3422,7 @@ impl WorkspaceView {
             tab_slot_positions: HashMap::new(),
             tab_slide: HashMap::new(),
             tab_title_layouts: HashMap::new(),
+            tab_spinners: HashMap::new(),
             closing_tabs: Vec::new(),
             split_motion: HashMap::new(),
             split_layout_animating: false,
@@ -3279,6 +3513,8 @@ impl WorkspaceView {
             remote_add_error: None,
             remote_add_endpoint,
             remote_connecting: None,
+            remote_host_context_menu: None,
+            remote_host_removal: None,
             ssh_filter,
             ssh_search_open: false,
             ssh_form_open: false,
@@ -4177,6 +4413,7 @@ impl WorkspaceView {
             self.tabs.iter().map(|tab| tab.id).collect();
         self.tab_opacity.retain(|id, _| live_tabs.contains(id));
         self.tab_widths.retain(|id, _| live_tabs.contains(id));
+        self.tab_spinners.retain(|id, _| live_tabs.contains(id));
         self.tab_title_layouts
             .retain(|id, _| live_tabs.contains(id));
         for tab in &self.tabs {
@@ -9004,6 +9241,7 @@ impl WorkspaceView {
             .map_or(244.0 * self.config.appearance.zoom, SpringValue::position);
         let ghost_title: SharedString = tab.active_pane().read(cx).title().into();
         self.tab_widths.remove(&tab.id);
+        self.tab_spinners.remove(&tab.id);
         self.tab_title_layouts.remove(&tab.id);
         // Land the surviving pills on the same snappy curve as a closing pane; the target width
         // changes on the next render because the visible tab count dropped.
@@ -10498,7 +10736,10 @@ impl WorkspaceView {
             let focused = tab.group.focused();
             for (pane_id, pane) in tab.panes() {
                 let active = tab_active && pane_id == focused;
-                pane.update(cx, |pane, cx| pane.set_tab_active(active, cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_tab_visible(tab_active, cx);
+                    pane.set_tab_active(active, cx);
+                });
             }
         }
     }
@@ -14144,12 +14385,19 @@ impl WorkspaceView {
                         // The label always names the tab after its focused pane: a split moves
                         // focus between panes without changing the tab, so a cached title would
                         // keep naming the pane that happened to be active when the tab opened.
-                        let title_source = focused_pane_tab_title(
+                        let title_parts = focused_pane_tab_title(
                             running_command,
                             remote,
                             remote_label,
                             pane.tab_directory_name(),
+                            pane.tab_shell_name(),
+                            self.config.appearance.tab_show_shell,
+                            pane.tab_cwd_label(),
                         );
+                        let title_font_size = TextScale::from_ui_font_size(
+                            self.config.effective_ui_font_size(),
+                        )
+                        .tab();
                         // Ellipsize against the settled slot width, never the spring position.
                         // Recomputing the label from the animated width changed the string and
                         // re-shaped its text runs on every frame of an open/close; the pill
@@ -14159,11 +14407,10 @@ impl WorkspaceView {
                         let title = tab_title_layout(
                             &mut self.tab_title_layouts,
                             tab.id,
-                            &title_source,
+                            &title_parts,
                             tab_width,
                             self.config.appearance.resolved_ui_font_family(),
-                            TextScale::from_ui_font_size(self.config.effective_ui_font_size())
-                                .tab(),
+                            title_font_size,
                             tab_gutter.0 + tab_gutter.1,
                             window,
                         );
@@ -14205,6 +14452,18 @@ impl WorkspaceView {
                         let tab_group: SharedString = format!("tab-hover-{index}").into();
                         let tab_color = tab.color;
                         let icon_color = tab_icon_color(tab_color, remote, connection_active);
+                        let spinner_visible = connection_busy
+                            || (self.config.appearance.tab_running_spinner
+                                && tab_activity == TabActivity::Running);
+                        let spinner = spinner_visible.then(|| {
+                            tab_spinner_entity(
+                                &mut self.tab_spinners,
+                                tab.id,
+                                icon_color,
+                                zoom,
+                                cx,
+                            )
+                        });
                         let tab_id = tab.id;
                         let dragging_source = self
                             .tab_drag
@@ -14345,25 +14604,18 @@ impl WorkspaceView {
                                     .inset_0()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    // Narrow tabs keep the title from sliding under the close
-                                    // button: the reserved gutters shrink first, then the title
-                                    // gets a real, shrinkable box.
+                                    // Rex-style label: left-aligned primary name followed by
+                                    // the muted path. Narrow tabs keep the title from sliding
+                                    // under the close button: the reserved gutters shrink first,
+                                    // then the title gets a real, shrinkable box.
+                                    .justify_start()
                                     .pl(px(tab_gutter.0))
                                     .pr(px(tab_gutter.1))
                                     .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(title),
-                                    ),
+                                    .child(tab_title_row(
+                                        title,
+                                        px(title_font_size * 0.45),
+                                    )),
                             )
                             .child(
                                 div()
@@ -14384,10 +14636,10 @@ impl WorkspaceView {
                                             .justify_center()
                                             .w(px(16.0 * zoom))
                                             .flex_shrink_0()
-                                            .when(connection_busy, |this| {
-                                                this.child(Spinner::new())
+                                            .when_some(spinner.clone(), |this, spinner| {
+                                                this.child(spinner)
                                             })
-                                            .when(!connection_busy, |this| {
+                                            .when(!spinner_visible, |this| {
                                                 this.child(tab_kind_icon(
                                                     icon_kind,
                                                     leaf_count,
@@ -14396,7 +14648,7 @@ impl WorkspaceView {
                                                 ))
                                             }),
                                     )
-                                    .when(!connection_busy, |this| {
+                                    .when(!spinner_visible, |this| {
                                         this.when(tab_activity != TabActivity::Idle, |this| {
                                             this.child(
                                                 div()
@@ -14499,11 +14751,14 @@ impl WorkspaceView {
                         {
                             let pane = tab.active_pane().read(cx);
                             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-                            let title_source = focused_pane_tab_title(
+                            let title_parts = focused_pane_tab_title(
                                 pane.active_command_name(),
                                 remote,
                                 remote_label,
                                 pane.tab_directory_name(),
+                                pane.tab_shell_name(),
+                                self.config.appearance.tab_show_shell,
+                                pane.tab_cwd_label(),
                             );
                             let icon_kind = if remote {
                                 TabKindIcon::Ssh
@@ -14526,7 +14781,7 @@ impl WorkspaceView {
                                     .top(px(0.0))
                                     .h_full()
                                     .child(tab_drag_pill(
-                                        &title_source,
+                                        &title_parts,
                                         icon_kind,
                                         icon_color,
                                         tab.group.leaf_count(),
@@ -14747,16 +15002,19 @@ impl WorkspaceView {
                 let running_command = pane.active_command_name();
                 let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                 // Same contract as the horizontal strip: the rail row names the focused pane.
-                let title_source = focused_pane_tab_title(
+                let title_parts = focused_pane_tab_title(
                     running_command,
                     remote,
                     remote_label,
                     pane.tab_directory_name(),
+                    pane.tab_shell_name(),
+                    self.config.appearance.tab_show_shell,
+                    pane.tab_cwd_label(),
                 );
                 let title = tab_title_layout(
                     &mut self.tab_title_layouts,
                     tab.id,
-                    &title_source,
+                    &title_parts,
                     px((width - 74.0) * zoom),
                     self.config.appearance.resolved_ui_font_family(),
                     11.0 * zoom,
@@ -15025,6 +15283,10 @@ impl WorkspaceView {
                     .tab_drag_settle
                     .as_ref()
                     .is_some_and(|state| state.tab_id == tab_id);
+            let spinner_visible = connection_busy
+                || (self.config.appearance.tab_running_spinner && activity == TabActivity::Running);
+            let spinner = spinner_visible
+                .then(|| tab_spinner_entity(&mut self.tab_spinners, tab_id, icon_color, zoom, cx));
             let row = div()
                 .id(SharedString::from(format!("vertical-tab-{tab_id}")))
                 .group(format!("vertical-tab-group-{index}"))
@@ -15082,12 +15344,12 @@ impl WorkspaceView {
                         .justify_center()
                         .w(px(16.0 * zoom))
                         .flex_shrink_0()
-                        .when(connection_busy, |this| this.child(Spinner::new()))
-                        .when(!connection_busy, |this| {
+                        .when_some(spinner.clone(), gpui::ParentElement::child)
+                        .when(!spinner_visible, |this| {
                             this.child(tab_kind_icon(icon_kind, leaf_count, zoom, icon_color))
                         }),
                 )
-                .when(!connection_busy && activity != TabActivity::Idle, |this| {
+                .when(!spinner_visible && activity != TabActivity::Idle, |this| {
                     this.child(
                         div()
                             .flex_shrink_0()
@@ -15097,15 +15359,7 @@ impl WorkspaceView {
                     )
                 })
                 .when(pinned, |this| this.child("⌖"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(title.clone()),
-                )
+                .child(tab_title_row(title.clone(), px(11.0 * zoom * 0.45)))
                 .when(draft, |this| {
                     this.child(
                         div()
@@ -15222,11 +15476,14 @@ impl WorkspaceView {
         {
             let pane = tab.active_pane().read(cx);
             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-            let title_source = focused_pane_tab_title(
+            let title_parts = focused_pane_tab_title(
                 pane.active_command_name(),
                 remote,
                 remote_label,
                 pane.tab_directory_name(),
+                pane.tab_shell_name(),
+                self.config.appearance.tab_show_shell,
+                pane.tab_cwd_label(),
             );
             let icon_kind = if remote {
                 TabKindIcon::Ssh
@@ -15248,7 +15505,7 @@ impl WorkspaceView {
                     .top(px(list_top_inset + top))
                     .w(px(content_width))
                     .child(tab_drag_pill(
-                        &title_source,
+                        &title_parts,
                         icon_kind,
                         icon_color,
                         tab.group.leaf_count(),
@@ -17653,8 +17910,7 @@ impl WorkspaceView {
                             SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id
                         )
                     })
-                    .map(|session| Self::session_label(session))
-                    .unwrap_or_else(|| host_id.clone());
+                    .map_or_else(|| host_id.clone(), Self::session_label);
                 grouped_hosts.push((host_id.clone(), label));
             }
         }
@@ -17666,6 +17922,7 @@ impl WorkspaceView {
                 .find(|host| host.id == host_id)
                 .and_then(|host| host.endpoint().map(ToOwned::to_owned));
             let host_connect_id = host_id.clone();
+            let host_menu_id = host_id.clone();
             remote_rows.push(
                 div()
                     .id(("remote-host-row", position))
@@ -17682,6 +17939,18 @@ impl WorkspaceView {
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.open_remote_session(&host_connect_id, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.session_context_menu = None;
+                            this.remote_host_context_menu = Some(RemoteHostContextMenuState {
+                                host_id: host_menu_id.clone(),
+                                anchor: event.position,
+                            });
+                            cx.notify();
                         }),
                     )
                     .child(tab_kind_icon(TabKindIcon::Ssh, 1, 1.0, Palette::accent()))
@@ -17930,6 +18199,7 @@ impl WorkspaceView {
     fn close_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session_switcher = None;
         self.session_context_menu = None;
+        self.remote_host_context_menu = None;
         self.session_rename_target = None;
         self.remote_add_open = false;
         self.remote_add_error = None;
@@ -18086,9 +18356,35 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(index) = self.session_index_of(menu.session_id) else {
+            self.session_context_menu = None;
+            return div().into_any_element();
+        };
+        let label = Self::session_label(&self.sessions[index]);
+        let can_move_up = index > 0;
+        let can_move_down = index + 1 < self.sessions.len();
+        let can_close = self.sessions.len() > 1;
+        let session_id = menu.session_id;
+        let remote_host_id = match &self.sessions[index].endpoint {
+            SessionEndpoint::RemoteDaemon { host_id } => Some(host_id.clone()),
+            SessionEndpoint::Local => None,
+        };
+        let remote_host_label = remote_host_id.as_deref().map_or_else(
+            || label.clone(),
+            |host_id| {
+                self.remote_hosts
+                    .iter()
+                    .find(|host| host.id == host_id)
+                    .map_or_else(|| label.clone(), |host| host.label.clone())
+            },
+        );
         let viewport = window.viewport_size();
         let width = px(214.0);
-        let height = px(196.0);
+        let height = px(if remote_host_id.is_some() {
+            238.0
+        } else {
+            196.0
+        });
         let left = clamp_pixels(
             menu.anchor.x,
             px(8.0),
@@ -18099,15 +18395,6 @@ impl WorkspaceView {
             px(42.0),
             pixels_max(px(42.0), viewport.height - height - px(8.0)),
         );
-        let Some(index) = self.session_index_of(menu.session_id) else {
-            self.session_context_menu = None;
-            return div().into_any_element();
-        };
-        let label = Self::session_label(&self.sessions[index]);
-        let can_move_up = index > 0;
-        let can_move_down = index + 1 < self.sessions.len();
-        let can_close = self.sessions.len() > 1;
-        let session_id = menu.session_id;
 
         div()
             .id("session-context-menu")
@@ -18196,6 +18483,125 @@ impl WorkspaceView {
                     this.request_close_session(session_id, cx);
                 },
             ))
+            .when_some(remote_host_id, |this, host_id| {
+                let host_label = remote_host_label;
+                this.child(
+                    div()
+                        .h(px(1.0))
+                        .my_1()
+                        .mx_1()
+                        .bg(rgba_opacity(Palette::foreground(), 0.08)),
+                )
+                .child(
+                    div()
+                        .text_color(Palette::danger())
+                        .child(Self::session_menu_row(
+                            "session-context-remove-remote-host",
+                            "Remove Remote Host…",
+                            true,
+                            None,
+                            cx,
+                            move |this, _, cx| {
+                                this.session_context_menu = None;
+                                this.session_switcher = None;
+                                this.remote_host_removal = Some(RemoteHostRemovalState {
+                                    host_id: host_id.clone(),
+                                    label: host_label.clone(),
+                                });
+                                cx.notify();
+                            },
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_remote_host_context_menu(
+        &mut self,
+        menu: &RemoteHostContextMenuState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(label) = self
+            .remote_hosts
+            .iter()
+            .find(|host| host.id == menu.host_id)
+            .map(|host| host.label.clone())
+            .or_else(|| {
+                self.sessions.iter().find_map(|session| {
+                    matches!(
+                        &session.endpoint,
+                        SessionEndpoint::RemoteDaemon { host_id } if host_id == &menu.host_id
+                    )
+                    .then(|| Self::session_label(session))
+                })
+            })
+        else {
+            self.remote_host_context_menu = None;
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let width = px(214.0);
+        let height = px(86.0);
+        let left = clamp_pixels(
+            menu.anchor.x,
+            px(8.0),
+            pixels_max(px(8.0), viewport.width - width - px(8.0)),
+        );
+        let top = clamp_pixels(
+            menu.anchor.y,
+            px(42.0),
+            pixels_max(px(42.0), viewport.height - height - px(8.0)),
+        );
+        let host_id = menu.host_id.clone();
+        let host_label = label.clone();
+        div()
+            .id("remote-host-context-menu")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .text_size(px(11.5))
+            .text_color(Palette::foreground())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.5))
+                    .text_color(Palette::faint())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_color(Palette::danger())
+                    .child(Self::session_menu_row(
+                        "remote-host-context-remove",
+                        "Remove Remote Host…",
+                        true,
+                        None,
+                        cx,
+                        move |this, _, cx| {
+                            this.remote_host_context_menu = None;
+                            this.session_context_menu = None;
+                            this.session_switcher = None;
+                            this.remote_host_removal = Some(RemoteHostRemovalState {
+                                host_id: host_id.clone(),
+                                label: host_label.clone(),
+                            });
+                            cx.notify();
+                        },
+                    )),
+            )
             .into_any_element()
     }
 
@@ -18295,6 +18701,74 @@ impl WorkspaceView {
                             )),
                     ),
             )
+    }
+
+    fn render_remote_host_removal_confirmation(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.remote_host_removal.clone() else {
+            return div().into_any_element();
+        };
+        let host_id = pending.host_id.clone();
+        div()
+            .id("remote-host-removal-confirmation")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba_opacity(Palette::background(), 0.55))
+            .occlude()
+            .child(
+                div()
+                    .w(px(460.0))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(Palette::border())
+                    .bg(Palette::surface_raised())
+                    .p_5()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(Palette::foreground())
+                            .child(nexus_i18n::tr_args(
+                                "Remove remote host “{host}”?",
+                                &[("host", &pending.label)],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(11.0))
+                            .text_color(Palette::muted())
+                            .child(nexus_i18n::tr(
+                                "This closes its sessions and tabs in this window and forgets the host in hosts.json. The Nexus daemon on the server is shared with other clients and is not stopped or deleted; run `nexus server uninstall` there if you want it gone.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .mt_5()
+                            .child(dialog_button(
+                                "cancel-remove-remote-host",
+                                nexus_i18n::tr("Cancel"),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.remote_host_removal = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "confirm-remove-remote-host",
+                                nexus_i18n::tr("Remove Host"),
+                                true,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.remove_remote_host(&host_id, window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn filtered_commands(&self, cx: &App) -> Vec<PaletteEntry> {
@@ -21650,6 +22124,28 @@ impl WorkspaceView {
                         this.schedule_save_config(window, cx);
                     }),
                 ))
+                .child(toggle_row(
+                    nexus_i18n::tr("Show shell name in tab titles"),
+                    nexus_i18n::tr("Name a non-running local tab after its shell interpreter (zsh, bash, …) instead of the current folder."),
+                    self.config.appearance.tab_show_shell,
+                    "tab-show-shell-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.tab_show_shell =
+                            !this.config.appearance.tab_show_shell;
+                        this.schedule_save_config(window, cx);
+                    }),
+                ))
+                .child(toggle_row(
+                    nexus_i18n::tr("Running command spinner"),
+                    nexus_i18n::tr("Show a spinner in place of the tab icon while a command runs. Off by default."),
+                    self.config.appearance.tab_running_spinner,
+                    "tab-running-spinner-toggle",
+                    cx.listener(|this, _, window, cx| {
+                        this.config.appearance.tab_running_spinner =
+                            !this.config.appearance.tab_running_spinner;
+                        this.schedule_save_config(window, cx);
+                    }),
+                ))
                 .child(setting_value_row(
                     nexus_i18n::tr("Window close behavior"),
                     nexus_i18n::tr("Keep in Dock; reopen on Dock click").to_owned(),
@@ -23956,6 +24452,16 @@ impl Render for WorkspaceView {
                     this.session_context_menu = None;
                     cx.notify();
                 }
+                if this.remote_host_context_menu.is_some() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.remote_host_context_menu = None;
+                    cx.notify();
+                }
+                if this.remote_host_removal.is_some() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.remote_host_removal = None;
+                    cx.notify();
+                }
             }))
             .on_key_down(cx.listener(|this, _, window, cx| {
                 this.reconnect_active_ssh_if_needed(window, cx);
@@ -24082,7 +24588,9 @@ impl Render for WorkspaceView {
                 |this, menu| this.child(self.render_tab_color_submenu_overlay(menu, window, cx)),
             )
             .when(
-                self.session_switcher.is_some() || self.session_context_menu.is_some(),
+                self.session_switcher.is_some()
+                    || self.session_context_menu.is_some()
+                    || self.remote_host_context_menu.is_some(),
                 |this| {
                     this.child(
                         div()
@@ -24104,6 +24612,7 @@ impl Render for WorkspaceView {
                                 cx.listener(|this, _, _, cx| {
                                     this.session_switcher = None;
                                     this.session_context_menu = None;
+                                    this.remote_host_context_menu = None;
                                     this.session_rename_target = None;
                                     cx.notify();
                                 }),
@@ -24117,8 +24626,14 @@ impl Render for WorkspaceView {
             .when_some(self.session_context_menu, |this, menu| {
                 this.child(self.render_session_context_menu(menu, window, cx))
             })
+            .when_some(self.remote_host_context_menu.clone(), |this, menu| {
+                this.child(self.render_remote_host_context_menu(&menu, window, cx))
+            })
             .when(self.session_close_confirmation.is_some(), |this| {
                 this.child(self.render_session_close_confirmation(cx))
+            })
+            .when(self.remote_host_removal.is_some(), |this| {
+                this.child(self.render_remote_host_removal_confirmation(cx))
             })
             .when(self.command_palette_open, |this| {
                 this.child(self.render_command_palette(cx))
@@ -24465,20 +24980,65 @@ fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
 /// time. The label therefore has to be recomputed from the live focused pane on every render;
 /// caching the pane that was active when the tab opened would leave the strip naming the wrong
 /// directory and running command after a split.
+/// Resolve the two-part tab label from the tab's **focused** pane.
+///
+/// Splitting a tab adds panes without changing the tab, and focus can move between them at any
+/// time. The label therefore has to be recomputed from the live focused pane on every render;
+/// caching the pane that was active when the tab opened would leave the strip naming the wrong
+/// directory and running command after a split.
+///
+/// The primary name is the running command, else (with `show_shell`) the shell interpreter name,
+/// else the folder name; remote tabs keep the host label. The path is always the focused pane's
+/// working directory with the home folder folded to `~`. When `render_tab_title_parts` cannot
+/// fit the path, it clips the path from the right and keeps the primary name intact.
+#[allow(clippy::too_many_arguments)]
 fn focused_pane_tab_title(
     running_command: Option<String>,
     remote: bool,
     remote_label: Option<String>,
     directory_name: String,
-) -> String {
-    if remote {
+    shell_name: Option<String>,
+    show_shell: bool,
+    path: String,
+) -> TabTitleParts {
+    let primary = if remote {
         running_command
             .filter(|command| command != "ssh")
             .or(remote_label)
             .unwrap_or_else(|| "SSH session".to_owned())
     } else {
-        running_command.unwrap_or(directory_name)
-    }
+        running_command
+            .or_else(|| show_shell.then_some(shell_name).flatten())
+            .unwrap_or(directory_name)
+    };
+    TabTitleParts { primary, path }
+}
+
+/// Paint one two-part tab label: bright primary name, then the muted path clipped on the right.
+fn tab_title_row(rendered: RenderedTabTitle, gap: Pixels) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .justify_start()
+        .gap(gap)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(div().flex_shrink_0().child(rendered.primary))
+        .when(!rendered.path.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(Palette::faint())
+                    .child(rendered.path),
+            )
+        })
+        .into_any_element()
 }
 
 fn ssh_host_tab_title(host: &SshHost) -> String {
@@ -24534,6 +25094,17 @@ fn tab_tooltip_content(cwd: String, command: Option<String>, remote: bool) -> An
         column = column.child(labelled(nexus_i18n::tr("Running command"), command));
     }
     column.into_any_element()
+}
+
+/// Session ids whose endpoint is the given remote daemon host.
+fn remote_host_session_ids(sessions: &[SessionRecord], host_id: &str) -> Vec<SessionId> {
+    sessions
+        .iter()
+        .filter_map(|session| match &session.endpoint {
+            SessionEndpoint::RemoteDaemon { host_id: id } if id == host_id => Some(session.id),
+            _ => None,
+        })
+        .collect()
 }
 
 fn user_home_directory() -> Option<PathBuf> {
@@ -24810,18 +25381,19 @@ fn ellipsize_tab_title_with(
 fn tab_title_layout(
     cache: &mut HashMap<TabId, TabTitleLayout>,
     tab_id: TabId,
-    source: &str,
+    parts: &TabTitleParts,
     slot_width: Pixels,
     font_family: &str,
     font_size_px: f32,
     gutter_px: f32,
     window: &mut Window,
-) -> SharedString {
+) -> RenderedTabTitle {
     let slot_width_bits = f32::from(slot_width).to_bits();
     let font_size_bits = font_size_px.to_bits();
     let gutter_bits = gutter_px.to_bits();
     if let Some(cached) = cache.get(&tab_id)
-        && cached.source == source
+        && cached.primary_source == parts.primary
+        && cached.path_source == parts.path
         && cached.slot_width_bits == slot_width_bits
         && cached.font_size_bits == font_size_bits
         && cached.gutter_bits == gutter_bits
@@ -24849,11 +25421,22 @@ fn tab_title_layout(
                 .width,
         )
     };
-    let rendered: SharedString = ellipsize_tab_title_with(source, available, &mut measure).into();
+    let (primary, path) = render_tab_title_parts(
+        &parts.primary,
+        &parts.path,
+        available,
+        font_size_px,
+        &mut measure,
+    );
+    let rendered = RenderedTabTitle {
+        primary: primary.into(),
+        path: path.into(),
+    };
     cache.insert(
         tab_id,
         TabTitleLayout {
-            source: source.to_owned(),
+            primary_source: parts.primary.clone(),
+            path_source: parts.path.clone(),
             slot_width_bits,
             font_size_bits,
             gutter_bits,
@@ -24861,6 +25444,49 @@ fn tab_title_layout(
         },
     );
     rendered
+}
+
+/// Fit the primary name and the path into `available_width`.
+///
+/// The primary name is never dropped for the path: if it does not fit on its own it is ellipsized
+/// and the path disappears. Otherwise the path takes the remaining width after the measured
+/// primary and the separator gap, and is ellipsized on the right. `measure` is injected so the
+/// rule is unit-testable without a window.
+fn render_tab_title_parts(
+    primary_source: &str,
+    path_source: &str,
+    available_width: f32,
+    font_size_px: f32,
+    measure: &mut impl FnMut(&str) -> f32,
+) -> (String, String) {
+    let primary = primary_source.trim();
+    let path = path_source.trim();
+    if primary.is_empty() {
+        return (
+            String::new(),
+            ellipsize_tab_title_with(path, available_width, measure),
+        );
+    }
+    let primary_width = measure(primary);
+    if primary_width > available_width {
+        return (
+            ellipsize_tab_title_with(primary, available_width, measure),
+            String::new(),
+        );
+    }
+    if path.is_empty() {
+        return (primary.to_owned(), String::new());
+    }
+    let gap = (font_size_px * 0.45).max(2.0);
+    let path_available = available_width - primary_width - gap;
+    if path_available <= 0.0 {
+        return (primary.to_owned(), String::new());
+    }
+    let path = ellipsize_tab_title_with(path, path_available, measure);
+    if path == "…" {
+        return (primary.to_owned(), String::new());
+    }
+    (primary.to_owned(), path)
 }
 
 /// Minimum system OpenSSH the app recommends. `ControlMaster` and `ProxyJump` are the features
@@ -27278,8 +27904,8 @@ mod tests {
         human_bytes, inferred_ssh_host_platform, layout_batch_key, lerp_floating_rect,
         maximize_transition_rects, openssh_version, palette_reveal_scroll_delta, pane_header_fit,
         parse_ssh_tags, persisted_split_kind_conflict, persisted_tab_from_layout, px,
-        remote_path_display, resolve_user_home, resolved_ssh_host_platform,
-        settings_section_matches, settings_window_enabled_from,
+        remote_host_session_ids, remote_path_display, render_tab_title_parts, resolve_user_home,
+        resolved_ssh_host_platform, settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
         tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width, tail_tab_title,
@@ -27941,40 +28567,150 @@ mod tests {
 
     #[test]
     fn tab_title_source_prefers_the_running_command_then_the_focused_directory() {
-        assert_eq!(
-            focused_pane_tab_title(Some("cargo".to_owned()), false, None, "terminal".to_owned()),
-            "cargo"
+        let parts = focused_pane_tab_title(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal".to_owned(),
+            Some("zsh".to_owned()),
+            false,
+            "~/Dev/project".to_owned(),
         );
-        assert_eq!(
-            focused_pane_tab_title(None, false, None, "terminal_warp2".to_owned()),
-            "terminal_warp2"
+        assert_eq!(parts.primary, "cargo");
+        assert_eq!(parts.path, "~/Dev/project");
+        let parts = focused_pane_tab_title(
+            None,
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            false,
+            "~/Dev/terminal_warp2".to_owned(),
         );
+        assert_eq!(parts.primary, "terminal_warp2");
+    }
+
+    #[test]
+    fn shell_name_replaces_the_folder_only_when_enabled_and_idle() {
+        let with_shell = focused_pane_tab_title(
+            None,
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+        );
+        assert_eq!(with_shell.primary, "zsh");
+        assert_eq!(with_shell.path, "~/Dev/terminal_warp2");
+        // A running command still wins over the interpreter name.
+        let running = focused_pane_tab_title(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+        );
+        assert_eq!(running.primary, "cargo");
+        // Remote tabs keep the host label even when the setting is on.
+        let remote = focused_pane_tab_title(
+            None,
+            true,
+            Some("build-box".to_owned()),
+            "ignored".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "/srv/app".to_owned(),
+        );
+        assert_eq!(remote.primary, "build-box");
     }
 
     #[test]
     fn remote_tab_title_source_skips_the_ssh_wrapper_and_falls_back_to_the_host() {
-        assert_eq!(
+        let remote = |command: Option<&str>| {
             focused_pane_tab_title(
-                Some("cargo".to_owned()),
+                command.map(ToOwned::to_owned),
                 true,
                 Some("build-box".to_owned()),
-                "ignored".to_owned()
-            ),
-            "cargo"
+                "ignored".to_owned(),
+                None,
+                false,
+                "/srv/app".to_owned(),
+            )
+            .primary
+        };
+        assert_eq!(remote(Some("cargo")), "cargo");
+        assert_eq!(remote(Some("ssh")), "build-box");
+        assert_eq!(remote(None), "build-box");
+        let unnamed = focused_pane_tab_title(
+            None,
+            true,
+            None,
+            "ignored".to_owned(),
+            None,
+            false,
+            String::new(),
         );
+        assert_eq!(unnamed.primary, "SSH session");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn two_part_tab_title_keeps_the_primary_name_and_clips_the_path_first() {
+        let measure = |text: &str| text.chars().count() as f32;
+        let (primary, path) = render_tab_title_parts(
+            "cargo",
+            "~/Dev/very_long_project_directory",
+            20.0,
+            10.0,
+            &mut measure.clone(),
+        );
+        assert_eq!(primary, "cargo");
+        assert!(path.starts_with("~/Dev/"));
+        assert!(path.ends_with('…'));
+        assert!(path.chars().count() <= 11);
+
+        // When the primary name alone does not fit it is ellipsized and the path is dropped.
+        let (primary, path) = render_tab_title_parts(
+            "a_very_long_command",
+            "~/Dev/app",
+            8.0,
+            10.0,
+            &mut measure.clone(),
+        );
+        assert!(primary.ends_with('…'));
+        assert_eq!(path, "");
+
+        // A path that cannot fit next to the primary name disappears instead of leaving "…".
+        let (primary, path) =
+            render_tab_title_parts("cargo", "~/Dev/app", 6.0, 10.0, &mut measure.clone());
+        assert_eq!(primary, "cargo");
+        assert_eq!(path, "");
+    }
+
+    #[test]
+    fn remote_host_session_ids_select_only_sessions_on_that_host() {
+        let local = nexus_domain::SessionRecord::new_local("Local");
+        let mut first = nexus_domain::SessionRecord::new_local("First");
+        first.endpoint = SessionEndpoint::RemoteDaemon {
+            host_id: "host-a".to_owned(),
+        };
+        let mut other = nexus_domain::SessionRecord::new_local("Other");
+        other.endpoint = SessionEndpoint::RemoteDaemon {
+            host_id: "host-b".to_owned(),
+        };
+        let mut second = nexus_domain::SessionRecord::new_local("Second");
+        second.endpoint = SessionEndpoint::RemoteDaemon {
+            host_id: "host-a".to_owned(),
+        };
+        let sessions = vec![local, first.clone(), other, second.clone()];
         assert_eq!(
-            focused_pane_tab_title(
-                Some("ssh".to_owned()),
-                true,
-                Some("build-box".to_owned()),
-                "ignored".to_owned()
-            ),
-            "build-box"
+            remote_host_session_ids(&sessions, "host-a"),
+            vec![first.id, second.id]
         );
-        assert_eq!(
-            focused_pane_tab_title(None, true, None, "ignored".to_owned()),
-            "SSH session"
-        );
+        assert!(remote_host_session_ids(&sessions, "missing").is_empty());
     }
 
     #[test]

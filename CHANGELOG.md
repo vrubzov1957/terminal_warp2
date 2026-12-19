@@ -14,6 +14,27 @@
 - **Personal sibling projects are no longer named.** `.llm/project.json` refers to a sibling
   reference project and a local Warp checkout instead of concrete directories.
 
+# Iteration 177 — Git Review focus and live refresh, tab labels, remote host removal, running spinner
+
+- **Git Review text clicks focus the pane.** Clicking the diff, its header or the search box focuses
+  the review pane like clicking the pane header; the click and wheel handlers no longer leave the
+  pane card behind an occluding hitbox and do not apply scroll twice.
+- **Git Review follows Git state changes.** While the review pane is visible, a commit, reset or
+  working-tree edit refreshes the diff in the background; scroll position is kept, unchanged
+  snapshots are not rebuilt, and a failed silent refresh keeps the last good diff.
+- **Tab labels follow the Rex layout.** Tabs (horizontal strip and vertical rail) show a bright
+  primary name followed by the working directory in dim text, left-aligned and clipped on the
+  right; the user's home folder appears as `~`. A new Appearance setting, off by default, uses the
+  shell interpreter name (`zsh`, `bash`, …) for an idle local tab instead of the folder name.
+- **Remote hosts can be removed from the session list.** Right-click a remote host row or remote
+  session row and choose `Remove Remote Host…`; after confirmation the host is removed from
+  `hosts.json`, its sessions and tabs close, cached tunnels drop, and the window keeps a local
+  session. The remote daemon keeps running until `nexus server uninstall` is run on the server.
+- **Running commands can show a spinner in the tab icon slot.** A new Appearance setting, off by
+  default, replaces the tab icon with a rotating spinner while a command runs; the spinner takes
+  the tab icon colour (including a custom tab colour). The spinner is its own tiny view, so only it
+  repaints per animation frame, not the workspace.
+
 # Iteration 176 — OSC 52 dialog, Git Review scrolling, remote daemon sessions, remote Tab completion
 
 - **The OSC 52 clipboard confirmation is a real modal.** The dialog is centred inside the pane with
