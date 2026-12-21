@@ -98,6 +98,12 @@ if [[ -n "$CHANNEL" ]] && command -v rustup >/dev/null 2>&1; then
   export PATH="$TOOLCHAIN_BIN:$PATH"
 fi
 
+# Materialize the patched gpui-base / alacritty_terminal sources and the effective lockfile
+# through the canonical wrapper. `cargo zigbuild` does not accept a global `--config` before
+# the subcommand, so pass the generated config at the subcommand level below instead.
+"$ROOT/scripts/cargo-nexus.sh" metadata --format-version 1 >/dev/null
+EFFECTIVE_CONFIG="$ROOT/target/nexus-third-party/cargo-nexus-effective-patch.toml"
+
 mkdir -p dist/linux-helper
 for target in $TARGETS; do
   arch="${target%%-*}"
@@ -109,7 +115,7 @@ for target in $TARGETS; do
     fi
   fi
   echo "[linux-helper] building $target ($arch)"
-  cargo zigbuild --release -p nexus-daemon --target "$target"
+  cargo zigbuild --config "$EFFECTIVE_CONFIG" --release -p nexus-daemon --target "$target"
   mkdir -p "dist/linux-helper/$arch"
   cp "target/$target/release/nexus-daemon" "dist/linux-helper/$arch/nexus-daemon"
   chmod 755 "dist/linux-helper/$arch/nexus-daemon"
