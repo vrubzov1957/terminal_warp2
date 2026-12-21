@@ -136,6 +136,8 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46319972e74179d707445f64aaa2893bbf6a111de3a9af29b7eb382f8b39e282"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -2325,6 +2327,8 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e9955b6f4b048fd50ca15fc8e225d80bb00ba9ebc8fecdddde5ad26dbef9270"
 dependencies = [
  "aho-corasick",
  "anyhow",
