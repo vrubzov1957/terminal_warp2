@@ -164,6 +164,10 @@ package-windows:
 package-linux:
     ./scripts/package-linux.sh
 
+# Build all desktop archives on GitHub Actions and publish the v<version> Release page.
+release-publish version="0.1.178":
+    gh workflow run release.yml --ref main -f version={{version}}
+
 # Regenerate deterministic app icons into assets/icons via the repo-local
 # tools/icons uv environment (never global site-packages).
 icons:

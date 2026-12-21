@@ -4,9 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version label for the artifacts
+        description: Version label for the artifacts and the published release (e.g. 0.1.178)
         required: true
-        default: 0.3.0-alpha.1
+        type: string
+        default: 0.1.178
+      publish:
+        description: Publish the GitHub Release page with attached archives and checksums
+        required: true
+        type: boolean
+        default: true
+
+# Actions artifacts are short-lived transfer storage (3 days); permanent downloads live
+# on the GitHub Release page published by the `publish-release` job below.
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -36,6 +48,7 @@ jobs:
         with:
           name: nexus-linux-helper
           path: dist/linux-helper
+          retention-days: 3
           if-no-files-found: error
 
   package-macos:
@@ -62,6 +75,7 @@ jobs:
         with:
           name: Nexus-Terminal-${{ inputs.version }}-macOS-unsigned
           path: dist/Nexus-Terminal-macos-unsigned.zip
+          retention-days: 3
           if-no-files-found: error
 
   package-windows:
@@ -87,6 +101,7 @@ jobs:
         with:
           name: Nexus-Terminal-${{ inputs.version }}-Windows-portable
           path: dist/Nexus-Terminal-windows-portable.zip
+          retention-days: 3
           if-no-files-found: error
 
   package-linux:
@@ -120,4 +135,79 @@ jobs:
         with:
           name: Nexus-Terminal-${{ inputs.version }}-Linux-x86_64
           path: dist/Nexus-Terminal-linux-x86_64.tar.gz
+          retention-days: 3
           if-no-files-found: error
+
+  # The permanent, shareable release page. GH CLI is preinstalled on ubuntu-latest and uses
+  # the job-scoped GITHUB_TOKEN, so the workflow needs no personal access token.
+  publish-release:
+    name: Publish GitHub Release
+    if: ${{ inputs.publish }}
+    needs: [package-macos, package-windows, package-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download desktop archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Nexus-Terminal-${{ inputs.version }}-*
+          path: dist/release
+          merge-multiple: true
+      - name: Download static helper
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-linux-helper
+          path: dist/helper
+      - name: Build checksums manifest and release notes
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist/release
+          sha256sum * > SHA256SUMS.txt
+          (cd ../helper && sha256sum x86_64/nexus-daemon) >> SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          python3 - "$VERSION" dist/release/SHA256SUMS.txt > /tmp/release-notes.md <<'PY'
+          import sys
+          from pathlib import Path
+
+          version, sums_path = sys.argv[1], sys.argv[2]
+          lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          headings = [i for i, line in enumerate(lines) if line.startswith("# ")]
+          section = ""
+          if headings:
+              end = headings[1] if len(headings) > 1 else len(lines)
+              section = "\n".join(lines[headings[0]:end]).strip()
+
+          notes = [
+              f"# Nexus Terminal {version}",
+              "",
+              "> **Unsigned builds.** The macOS bundle is ad-hoc signed, not notarized; "
+              "macOS may require right-click → Open or a Gatekeeper override. "
+              "Linux and Windows archives are portable builds without an installer.",
+              "",
+          ]
+          if section:
+              notes += [section, ""]
+          notes += ["## Checksums (SHA-256)", "", "```text", Path(sums_path).read_text(encoding="utf-8").strip(), "```", ""]
+          print("\n".join(notes))
+          PY
+          cat /tmp/release-notes.md
+      - name: Create or update the release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          TITLE="Nexus Terminal ${VERSION} (unsigned)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" dist/release/* --title "$TITLE" --notes-file /tmp/release-notes.md
+          fi
+          gh release view "$TAG" --json tagName,url,assets

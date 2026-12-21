@@ -126,6 +126,24 @@ just qa              # static + native gates
 The canonical Rust commands go through `./scripts/cargo-nexus.sh`, which keeps Cargo on the
 prepared `gpui-base` patch instead of silently resolving the registry copy.
 
+### Publishing a release
+
+The manual GitHub Action **Build unsigned desktop releases** (`.github/workflows/release.yml`)
+builds macOS, Windows and Linux portable archives plus the static Linux helper, attaches them
+with a SHA-256 manifest to a GitHub Release page `v<version>`, and uses the top section of
+`CHANGELOG.md` as release notes. Actions artifacts are short-lived (3 days); the Release page
+is the permanent download location.
+
+```bash
+just release-publish 0.1.178
+# or directly:
+gh workflow run release.yml --ref main -f version=0.1.178
+```
+
+You can also run it from **Actions → Build unsigned desktop releases → Run workflow** in the
+browser. Pass `-f publish=false` to build artifacts without creating a Release page.
+Re-running the same version replaces the assets on the existing `v<version>` page.
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
