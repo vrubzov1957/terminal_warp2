@@ -68,4 +68,8 @@ stage_linux_helper() {
 
   mkdir -p "$destination"
   cp -R "$source/." "$destination/"
+  # actions/download-artifact@v4 unpacks without Unix mode bits, so the helper copied from a
+  # release job's downloaded artifact arrives non-executable. Restore the bit on every staged
+  # helper binary; verify-package.py checks it on all desktop targets.
+  find "$destination" -type f -name 'nexus-daemon' -exec chmod 755 {} +
 }

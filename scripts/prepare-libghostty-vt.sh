@@ -62,6 +62,30 @@ fetch() {
   curl -fsSL --retry 3 --max-time 300 "$BASE_URL/$archive" -o "$TMP/$archive"
 }
 
+extract_zip() {
+  local archive="$1"
+  local destination="$2"
+  mkdir -p "$destination"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$archive" -d "$destination"
+    return
+  fi
+  # Git Bash on windows-latest ships without unzip; Python's stdlib zipfile is always available.
+  local python=""
+  local candidate
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      python="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$python" ]]; then
+    echo "[libghostty-vt] neither unzip nor Python is available to extract $archive" >&2
+    exit 2
+  fi
+  "$python" -m zipfile -e "$archive" "$destination"
+}
+
 finish() {
   local library="$1"
   local include="$2"
@@ -144,7 +168,7 @@ case "$PLATFORM" in
   macos)
     fetch "$ARCHIVE"
     verify_archive "$ARCHIVE"
-    unzip -q "$TMP/$ARCHIVE" -d "$TMP/unpacked"
+    extract_zip "$TMP/$ARCHIVE" "$TMP/unpacked"
     SLICE="$TMP/unpacked/ghostty-vt.xcframework/macos-arm64_x86_64"
     if [[ ! -f "$SLICE/libghostty-vt.a" || ! -d "$SLICE/Headers/ghostty" ]]; then
       echo "[libghostty-vt] macOS slice layout is unsupported" >&2
@@ -155,7 +179,7 @@ case "$PLATFORM" in
   windows)
     fetch "$ARCHIVE"
     verify_archive "$ARCHIVE"
-    unzip -q "$TMP/$ARCHIVE" -d "$TMP/unpacked"
+    extract_zip "$TMP/$ARCHIVE" "$TMP/unpacked"
     LIBRARY="$(find "$TMP/unpacked" -name 'ghostty-vt.lib' -print -quit)"
     RUNTIME="$(find "$TMP/unpacked" -name 'ghostty-vt.dll' -print -quit)"
     INCLUDE="$(find "$TMP/unpacked" -type d -path '*/include/ghostty' -print -quit)"
