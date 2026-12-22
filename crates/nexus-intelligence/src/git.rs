@@ -47,6 +47,11 @@ pub struct GitContext {
     pub behind: Option<u32>,
     pub operation: GitOperation,
     pub stale: bool,
+    /// Cheap working-tree fingerprint: hash of the dirty-path list from `git status` plus each
+    /// dirty file's size and mtime and the index file mtime. Two polls of the same repository
+    /// differ when a dirty file is edited in place, even if the changed-file counters and the
+    /// `git status` lines stay identical (for example fixing a typo in an already modified file).
+    pub worktree_fingerprint: u64,
 }
 
 impl GitContext {
@@ -381,11 +386,73 @@ fn query_context(
     if let Ok(numstat) = run_git(cwd, ["diff", "--numstat", "HEAD", "--"], timeout) {
         (context.added_lines, context.deleted_lines) = parse_numstat(&numstat);
     }
-    context.repository_root = Some(root);
+    context.repository_root = Some(root.clone());
+    context.worktree_fingerprint = worktree_fingerprint(&root, &status, git_dir.as_deref());
     if let Some(git_dir) = git_dir {
         context.operation = detect_operation(&git_dir);
     }
     Ok(context)
+}
+
+/// Hash of everything that can change a working-tree diff without changing `git status` counters:
+/// the status lines themselves, the size and mtime of each dirty path, and the index mtime.
+///
+/// No extra `git` process runs: the worker already has the `git status` output and only stats the
+/// paths that status reports. Zed refreshes its git repository from a debounced filesystem watcher
+/// for the same reason; polling with this fingerprint keeps the existing cadence and avoids adding
+/// a watcher dependency while still noticing in-place edits.
+fn worktree_fingerprint(root: &Path, status: &str, git_dir: Option<&Path>) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::UNIX_EPOCH;
+
+    let mut hasher = DefaultHasher::new();
+    status.hash(&mut hasher);
+    for line in status.lines() {
+        let Some(relative) = porcelain_v2_path(line) else {
+            continue;
+        };
+        let path = root.join(relative);
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            metadata.len().hash(&mut hasher);
+            if let Ok(modified) = metadata.modified()
+                && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+            {
+                duration.as_nanos().hash(&mut hasher);
+            }
+        }
+    }
+    if let Some(git_dir) = git_dir
+        && let Ok(metadata) = fs::metadata(git_dir.join("index"))
+    {
+        metadata.len().hash(&mut hasher);
+        if let Ok(modified) = metadata.modified()
+            && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+        {
+            duration.as_nanos().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// The changed path of a `git status --porcelain=v2` line, if the line names one.
+fn porcelain_v2_path(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("? ") {
+        return Some(rest);
+    }
+    if line.starts_with("1 ") {
+        return line.splitn(9, ' ').nth(8);
+    }
+    if line.starts_with("2 ") {
+        return line
+            .splitn(10, ' ')
+            .nth(9)
+            .and_then(|value| value.split('\t').next());
+    }
+    if line.starts_with("u ") {
+        return line.splitn(11, ' ').nth(10);
+    }
+    None
 }
 
 fn filesystem_git_fallback(cwd: &Path) -> Option<GitContext> {
@@ -693,6 +760,31 @@ mod tests {
             parse_numstat("10\t2\tsrc/lib.rs\n-\t-\tassets/logo.png\n3\t7\tREADME.md\n");
         assert_eq!(added, 13);
         assert_eq!(deleted, 9);
+    }
+
+    #[test]
+    fn worktree_fingerprint_changes_when_a_dirty_file_is_edited_in_place() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git_dir = temp.path().join(".git");
+        fs::create_dir(&git_dir).expect("create git dir");
+        let file = temp.path().join("README.md");
+        fs::write(&file, "hello\n").expect("write file");
+        let status = "1 .M N... 100644 100644 100644 a b README.md\n";
+        let first = worktree_fingerprint(temp.path(), status, Some(&git_dir));
+        // Same status line and same changed-file counters: only the file content changes.
+        fs::write(&file, "hello world\n").expect("edit file");
+        let second = worktree_fingerprint(temp.path(), status, Some(&git_dir));
+        assert_ne!(first, second);
+        assert_eq!(
+            porcelain_v2_path("2 R. N... 100644 100644 100644 a b R100 new name.txt\told name.txt"),
+            Some("new name.txt")
+        );
+        assert_eq!(porcelain_v2_path("? notes.md"), Some("notes.md"));
+        assert_eq!(
+            porcelain_v2_path("u UU N... 100644 100644 100644 100644 a b c conflict.txt"),
+            Some("conflict.txt")
+        );
+        assert_eq!(porcelain_v2_path("# branch.head main"), None);
     }
 
     #[test]

@@ -327,6 +327,12 @@ enum MiniAppPanelState {
 
 const MAX_VIRTUALIZED_GIT_DIFF_ROWS: usize = 100_000;
 const GIT_DIFF_ROW_HEIGHT: f32 = 19.0;
+/// Approximate advance of one monospace character in a Git Review diff row, used only to turn a
+/// pointer x position into a text column for selection.
+const GIT_REVIEW_CHAR_WIDTH: f32 = 5.7;
+/// Left edge of the diff text inside a line row: old-number gutter (44) + new-number gutter (44)
+/// + prefix column (18) + text padding (8).
+const GIT_REVIEW_LINE_TEXT_LEFT: f32 = 114.0;
 const WORKSPACE_SEARCH_FULL_FILE_ROW_HEIGHT: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -4864,6 +4870,40 @@ enum GitReviewNotice {
     NoText,
 }
 
+/// One end of a Git Review text selection: a render row and a byte offset inside that row's
+/// plain text (file path, hunk header, diff line or notice text).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GitReviewSelectionPoint {
+    row: usize,
+    byte: usize,
+}
+
+/// A text selection over the Git Review diff surface. `anchor` is where the drag started and
+/// `focus` is where the pointer is now; `dragging` stays true while the left button is held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GitReviewSelection {
+    anchor: GitReviewSelectionPoint,
+    focus: GitReviewSelectionPoint,
+    dragging: bool,
+}
+
+/// What a click on a Git Review file header opens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitReviewLinkTarget {
+    /// The changed file, through the local target opener (editor / default application).
+    File,
+    /// The folder that contains the changed file, in the system file manager.
+    Directory,
+}
+
+/// A plain click on a file header link that waits for mouse-up: releasing without dragging
+/// activates the link, dragging turns the gesture into a text selection instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GitReviewPendingClick {
+    file_index: usize,
+    target: GitReviewLinkTarget,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum GitReviewRenderRow {
     FileHeader {
@@ -5362,6 +5402,18 @@ pub struct PaneView {
     git_review_horizontal_scroll: ScrollHandle,
     git_review_scroll_gesture: GitReviewScrollGesture,
     git_review_render_rows: Arc<[GitReviewRenderRow]>,
+    /// Text selection over the rendered diff rows (anchor/focus in row + byte coordinates).
+    git_review_selection: Option<GitReviewSelection>,
+    /// Window-space anchor of the open Git Review context menu, if any.
+    git_review_menu: Option<Point<Pixels>>,
+    /// Header link waiting for a non-dragging mouse-up.
+    git_review_pending_click: Option<GitReviewPendingClick>,
+    /// True while the pointer is over a file header link; the diff surface then shows a
+    /// pointing-hand cursor.
+    git_review_hover_link: bool,
+    /// Window-space bounds of the diff body, recorded by a prepaint canvas and used to translate
+    /// pointer positions into row/column selection points.
+    git_review_body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     workspace_search_review: Option<WorkspaceSearchReviewState>,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
@@ -6238,6 +6290,11 @@ impl PaneView {
             git_review_horizontal_scroll: ScrollHandle::new(),
             git_review_scroll_gesture: GitReviewScrollGesture::default(),
             git_review_render_rows: Arc::from(Vec::<GitReviewRenderRow>::new()),
+            git_review_selection: None,
+            git_review_menu: None,
+            git_review_pending_click: None,
+            git_review_hover_link: false,
+            git_review_body_bounds: Rc::new(Cell::new(None)),
             workspace_search_review: None,
             last_catalog_generation: 0,
             last_git_completed_block: None,
@@ -8453,6 +8510,14 @@ impl PaneView {
         self.snapshot.agent_status.as_ref()
     }
 
+    /// Tab primary name while the Git Review surface is open in this pane.
+    ///
+    /// The dim path stays the pane's working directory; only the primary name changes to `Git`.
+    #[must_use]
+    pub fn git_review_tab_title(&self) -> Option<&'static str> {
+        self.git_review_open.then_some("Git")
+    }
+
     /// Agent session title for the tab while the agent is active.
     #[must_use]
     pub fn agent_tab_title(&self) -> Option<&str> {
@@ -9110,6 +9175,9 @@ impl PaneView {
         }
         self.git_review_open = true;
         self.git_review_error = None;
+        self.git_review_selection = None;
+        self.git_review_menu = None;
+        self.git_review_pending_click = None;
         self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.reset_git_review_search(window, cx);
         self.git_review_focus.focus(window, cx);
@@ -10720,6 +10788,9 @@ impl PaneView {
         };
         self.git_review_open = true;
         self.git_review_error = None;
+        self.git_review_selection = None;
+        self.git_review_menu = None;
+        self.git_review_pending_click = None;
         self.status_message = Some(nexus_i18n::tr("Opening Git Review…").to_owned());
         self.reset_git_review_search(window, cx);
         self.git_review_focus.focus(window, cx);
@@ -10885,6 +10956,11 @@ impl PaneView {
         self.git_review_error = None;
         self.git_review_render_rows = rows;
         self.git_review_max_line_chars = max_line_chars;
+        // Row indices and offsets belong to the old snapshot; drop any selection or menu
+        // instead of highlighting unrelated text in the new diff.
+        self.git_review_selection = None;
+        self.git_review_menu = None;
+        self.git_review_pending_click = None;
         self.recompute_git_review_matches(false);
         let base_handle = self.git_review_diff_scroll.0.borrow().base_handle.clone();
         base_handle.set_offset(vertical_offset);
@@ -10911,6 +10987,10 @@ impl PaneView {
         self.git_review_diff_scroll = UniformListScrollHandle::new();
         self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_scroll_gesture = GitReviewScrollGesture::default();
+        self.git_review_selection = None;
+        self.git_review_menu = None;
+        self.git_review_pending_click = None;
+        self.git_review_hover_link = false;
         self.recompute_git_review_matches(false);
     }
 
@@ -10991,7 +11071,172 @@ impl PaneView {
         self.git_review_diff_scroll = UniformListScrollHandle::new();
         self.git_review_horizontal_scroll = ScrollHandle::new();
         self.git_review_scroll_gesture = GitReviewScrollGesture::default();
+        self.git_review_selection = None;
+        self.git_review_menu = None;
+        self.git_review_pending_click = None;
+        self.git_review_hover_link = false;
+        self.git_review_body_bounds.set(None);
         self.focus_prompt(window, cx);
+        cx.notify();
+    }
+
+    /// Translate a window-space pointer position into a selection point (row + byte offset)
+    /// inside the Git Review rows. `None` before the body has been laid out or when no snapshot
+    /// is shown.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn git_review_position_for_point(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<GitReviewSelectionPoint> {
+        let bounds = self.git_review_body_bounds.get()?;
+        let snapshot = self.git_review_snapshot.as_deref()?;
+        let rows = &self.git_review_render_rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let vertical_offset = self
+            .git_review_diff_scroll
+            .0
+            .borrow()
+            .base_handle
+            .offset()
+            .y;
+        let horizontal_offset = self.git_review_horizontal_scroll.offset().x;
+        let local_y = position.y - bounds.origin.y - vertical_offset;
+        let row = (f32::from(local_y) / GIT_DIFF_ROW_HEIGHT).max(0.0).floor() as usize;
+        let row = row.min(rows.len() - 1);
+        let row_value = rows[row];
+        let text = git_review_row_plain_text(snapshot, row_value);
+        let local_x = position.x - bounds.origin.x - horizontal_offset;
+        let text_left = match row_value {
+            GitReviewRenderRow::FileHeader { .. } => 24.0_f32,
+            GitReviewRenderRow::HunkHeader { .. } => 12.0_f32,
+            _ => GIT_REVIEW_LINE_TEXT_LEFT,
+        };
+        let char_col = ((f32::from(local_x) - text_left) / GIT_REVIEW_CHAR_WIDTH)
+            .max(0.0)
+            .round() as usize;
+        let byte = text
+            .char_indices()
+            .nth(char_col)
+            .map_or(text.len(), |(index, _)| index);
+        Some(GitReviewSelectionPoint { row, byte })
+    }
+
+    /// Which file header link (file name or parent path) a pointer position hits.
+    fn git_review_link_target_at(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(usize, GitReviewLinkTarget)> {
+        let point = self.git_review_position_for_point(position)?;
+        let snapshot = self.git_review_snapshot.as_deref()?;
+        let row = *self.git_review_render_rows.get(point.row)?;
+        let GitReviewRenderRow::FileHeader { file_index } = row else {
+            return None;
+        };
+        let file = snapshot.files.get(file_index)?;
+        let display = file.display_path();
+        let file_name = display
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map_or_else(|| display.display().to_string(), ToOwned::to_owned);
+        let parent = display
+            .parent()
+            .map(|path| path.display().to_string())
+            .filter(|path| !path.is_empty() && path != ".")
+            .unwrap_or_default();
+        let text = git_review_row_plain_text(snapshot, row);
+        let col_chars = text
+            .get(..point.byte.min(text.len()))
+            .map_or(0, |slice| slice.chars().count());
+        let name_chars = file_name.chars().count();
+        if col_chars <= name_chars {
+            return Some((file_index, GitReviewLinkTarget::File));
+        }
+        if !parent.is_empty() {
+            let parent_chars = parent.chars().count();
+            if col_chars <= name_chars + 1 + parent_chars {
+                return Some((file_index, GitReviewLinkTarget::Directory));
+            }
+        }
+        None
+    }
+
+    /// Open the changed file, or the folder that contains it, from a Git Review file header.
+    fn activate_git_review_link(
+        &mut self,
+        file_index: usize,
+        target: GitReviewLinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.git_review_snapshot.clone() else {
+            return;
+        };
+        let Some(file) = snapshot.files.get(file_index) else {
+            return;
+        };
+        let relative = file.display_path().to_path_buf();
+        let full = snapshot.repository_root.join(&relative);
+        let path_label = relative.display().to_string();
+        self.status_message = Some(match target {
+            GitReviewLinkTarget::File => open_target_local(&full, TargetLocation::default())
+                .map_or_else(
+                    |error| error,
+                    |()| nexus_i18n::tr_args("Opening {path}", &[("path", &path_label)]),
+                ),
+            GitReviewLinkTarget::Directory => {
+                let directory = full
+                    .parent()
+                    .map_or_else(|| snapshot.repository_root.clone(), Path::to_path_buf);
+                reveal_local_target(&directory).map_or_else(
+                    |error| error,
+                    |()| nexus_i18n::tr_args("Revealing {path}", &[("path", &path_label)]),
+                )
+            }
+        });
+        cx.notify();
+    }
+
+    /// Copy the current Git Review text selection to the clipboard.
+    fn copy_git_review_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.git_review_snapshot.clone() else {
+            return false;
+        };
+        let Some(text) = git_review_selected_text(
+            &snapshot,
+            &self.git_review_render_rows,
+            self.git_review_selection,
+        ) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(nexus_i18n::tr("Copied diff selection").to_owned());
+        cx.notify();
+        true
+    }
+
+    /// Select the whole rendered diff surface (Cmd/Ctrl+A or the context menu).
+    fn select_all_git_review(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.git_review_snapshot.as_deref() else {
+            return;
+        };
+        let rows = &self.git_review_render_rows;
+        let Some(&last_row) = rows.last() else {
+            return;
+        };
+        let last_byte = git_review_row_plain_text(snapshot, last_row).len();
+        self.git_review_selection = Some(GitReviewSelection {
+            anchor: GitReviewSelectionPoint { row: 0, byte: 0 },
+            focus: GitReviewSelectionPoint {
+                row: rows.len() - 1,
+                byte: last_byte,
+            },
+            dragging: false,
+        });
         cx.notify();
     }
 
@@ -22932,6 +23177,92 @@ impl PaneView {
             .into_any_element()
     }
 
+    /// Right-click context menu for the Git Review diff: Copy the current selection or select
+    /// the whole diff surface.
+    fn render_git_review_context_menu(
+        &self,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bounds = self.content_bounds.get().unwrap_or_else(|| gpui::Bounds {
+            origin: Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size: gpui::size(px(360.0), px(480.0)),
+        });
+        let menu_width = px(190.0);
+        let margin = px(6.0);
+        let menu_height = px(2.0 * 34.0 + 8.0);
+        let local = anchor - bounds.origin;
+        let right_x = local.x + margin;
+        let requested_x = if right_x + menu_width <= bounds.size.width - margin {
+            right_x
+        } else {
+            local.x - menu_width - margin
+        };
+        let below_y = local.y + margin;
+        let requested_y = if below_y + menu_height <= bounds.size.height - margin {
+            below_y
+        } else {
+            local.y - menu_height - margin
+        };
+        let menu_x = clamp_pixels(
+            requested_x,
+            margin,
+            pixels_max(margin, bounds.size.width - menu_width - margin),
+        );
+        let menu_y = clamp_pixels(
+            requested_y,
+            margin,
+            pixels_max(margin, bounds.size.height - menu_height - margin),
+        );
+        div()
+            .id("git-review-context-menu")
+            .absolute()
+            .left(menu_x)
+            .top(menu_y)
+            .w(menu_width)
+            .rounded_lg()
+            .border_1()
+            .border_color(Palette::border())
+            .bg(Palette::surface_raised())
+            .shadow_lg()
+            .p_1()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(block_menu_action(
+                ("git-review-copy", 0usize),
+                nexus_i18n::tr("Copy"),
+                cx.listener(|this, _, _, cx| {
+                    this.copy_git_review_selection(cx);
+                    this.git_review_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .child(block_menu_action(
+                ("git-review-select-all", 0usize),
+                nexus_i18n::tr("Select all"),
+                cx.listener(|this, _, _, cx| {
+                    this.select_all_git_review(cx);
+                    this.git_review_menu = None;
+                    cx.notify();
+                }),
+            ))
+            .into_any_element()
+    }
+
     fn render_git_review(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loading = self.git_review_loading;
         let error = self.git_review_error.clone();
@@ -22965,6 +23296,9 @@ impl PaneView {
             .into();
         let max_chars_f32 = f32::from(u16::try_from(max_chars).unwrap_or(u16::MAX));
         let content_width = px(((max_chars_f32 * 7.4 + 140.0).max(600.0) * zoom).min(20_000.0));
+        let selection_bounds = self
+            .git_review_selection
+            .and_then(|selection| git_review_selection_bounds(selection, rows.len()));
         let body: AnyElement = if loading && snapshot.is_none() {
             div()
                 .flex()
@@ -23016,6 +23350,13 @@ impl PaneView {
                             let row = rows_for_list.get(index).copied();
                             let row_matched = matches_for_list.binary_search(&index).is_ok();
                             let active = matches_for_list.get(active_match) == Some(&index);
+                            let selection = match (selection_bounds, row) {
+                                (Some((start, end)), Some(row)) => {
+                                    let text_len = git_review_row_plain_text(snapshot, row).len();
+                                    git_review_selection_row_range(start, end, index, text_len)
+                                }
+                                _ => None,
+                            };
                             render_git_review_unified_row(
                                 snapshot,
                                 row,
@@ -23024,6 +23365,7 @@ impl PaneView {
                                 query_ascii,
                                 active,
                                 row_matched,
+                                selection,
                                 row_font.clone(),
                             )
                         })
@@ -23051,6 +23393,15 @@ impl PaneView {
                 .relative()
                 .overflow_hidden()
                 .bg(Palette::background())
+                .child({
+                    let bounds_sink = Rc::clone(&self.git_review_body_bounds);
+                    canvas(
+                        move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                })
                 .child(
                     div()
                         .id("git-review-unified-horizontal")
@@ -23078,11 +23429,110 @@ impl PaneView {
                                 this.handle_git_review_wheel(event, window, cx);
                             },
                         ))
+                        .when(self.git_review_hover_link, gpui::Styled::cursor_pointer)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.git_review_focus.focus(window, cx);
+                                this.git_review_menu = None;
+                                let alt = event.modifiers.alt;
+                                let modifier =
+                                    alt || event.modifiers.secondary() || event.modifiers.control;
+                                let link = this.git_review_link_target_at(event.position);
+                                if modifier && let Some((file_index, target)) = link {
+                                    let target = if alt {
+                                        GitReviewLinkTarget::Directory
+                                    } else {
+                                        target
+                                    };
+                                    this.git_review_pending_click = None;
+                                    this.activate_git_review_link(file_index, target, cx);
+                                } else {
+                                    this.git_review_pending_click =
+                                        link.map(|(file_index, target)| GitReviewPendingClick {
+                                            file_index,
+                                            target,
+                                        });
+                                    this.git_review_selection = this
+                                        .git_review_position_for_point(event.position)
+                                        .map(|point| GitReviewSelection {
+                                            anchor: point,
+                                            focus: point,
+                                            dragging: true,
+                                        });
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                            let hover = this.git_review_link_target_at(event.position).is_some();
+                            if hover != this.git_review_hover_link {
+                                this.git_review_hover_link = hover;
+                                cx.notify();
+                            }
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                // The release may land outside the diff surface; end the drag so
+                                // the next hover does not keep extending the selection.
+                                if let Some(selection) = this.git_review_selection.as_mut()
+                                    && selection.dragging
+                                {
+                                    selection.dragging = false;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if !this
+                                .git_review_selection
+                                .is_some_and(|selection| selection.dragging)
+                            {
+                                return;
+                            }
+                            if let Some(point) = this.git_review_position_for_point(event.position)
+                                && let Some(selection) = this.git_review_selection.as_mut()
+                                && selection.focus != point
+                            {
+                                selection.focus = point;
+                                this.git_review_pending_click = None;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                let mut changed = false;
+                                if let Some(selection) = this.git_review_selection.as_mut()
+                                    && selection.dragging
+                                {
+                                    selection.dragging = false;
+                                    changed = true;
+                                }
+                                if let Some(pending) = this.git_review_pending_click.take() {
+                                    let empty_selection =
+                                        this.git_review_selection.is_some_and(|selection| {
+                                            selection.anchor == selection.focus
+                                        });
+                                    if empty_selection {
+                                        this.activate_git_review_link(
+                                            pending.file_index,
+                                            pending.target,
+                                            cx,
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.git_review_focus.focus(window, cx);
+                                this.git_review_pending_click = None;
+                                this.git_review_menu = Some(event.position);
                                 cx.notify();
                             }),
                         ),
@@ -23105,9 +23555,19 @@ impl PaneView {
             }))
             .key_context("NexusGitReview")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                let key = event.keystroke.key.as_str();
+                if key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
                     this.close_git_review(window, cx);
+                } else if event.keystroke.modifiers.secondary() || event.keystroke.modifiers.control
+                {
+                    if key.eq_ignore_ascii_case("c") {
+                        cx.stop_propagation();
+                        this.copy_git_review_selection(cx);
+                    } else if key.eq_ignore_ascii_case("a") {
+                        cx.stop_propagation();
+                        this.select_all_git_review(cx);
+                    }
                 }
             }))
             .flex()
@@ -23171,6 +23631,32 @@ impl PaneView {
                     }),
             )
             .child(body)
+            .when(self.git_review_menu.is_some(), |this| {
+                this.child(
+                    div()
+                        .id("git-review-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.git_review_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.git_review_menu = Some(event.position);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when_some(self.git_review_menu, |this, anchor| {
+                this.child(self.render_git_review_context_menu(anchor, cx))
+            })
     }
 }
 
@@ -26614,6 +27100,7 @@ fn git_review_segments(
     active: bool,
     base_color: gpui::Rgba,
     changed_spans: &[nexus_git_review::DiffSpan],
+    selection: Option<std::ops::Range<usize>>,
 ) -> Vec<AnyElement> {
     let match_ranges = git_review_match_ranges(text, query_lower, query_ascii, matched);
     let changed_ranges: Vec<std::ops::Range<usize>> = changed_spans
@@ -26626,10 +27113,17 @@ fn git_review_segments(
             .then_some(span.start..span.end)
         })
         .collect();
+    let selection = selection.filter(|range| {
+        range.start < range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end)
+    });
     let mut breaks = vec![0usize, text.len()];
     for range in match_ranges
         .iter()
         .chain(changed_ranges.iter())
+        .chain(selection.iter())
         .filter(|range| text.is_char_boundary(range.start) && text.is_char_boundary(range.end))
     {
         breaks.push(range.start);
@@ -26647,6 +27141,9 @@ fn git_review_segments(
         let Some(slice) = text.get(start..end) else {
             continue;
         };
+        let in_selection = selection
+            .as_ref()
+            .is_some_and(|range| start < range.end && end > range.start);
         let in_match = match_ranges
             .iter()
             .any(|range| start < range.end && end > range.start);
@@ -26657,7 +27154,11 @@ fn git_review_segments(
             .whitespace_nowrap()
             .flex_shrink_0()
             .text_color(base_color);
-        if in_match {
+        if in_selection {
+            segment = segment
+                .bg(rgba_opacity_local(Palette::accent(), 0.40))
+                .text_color(Palette::foreground());
+        } else if in_match {
             let alpha = if active { 0.55 } else { 0.30 };
             segment = segment
                 .bg(rgba_opacity_local(Palette::accent(), alpha))
@@ -26681,6 +27182,153 @@ fn git_review_segments(
         );
     }
     segments
+}
+
+/// Plain text of one rendered row, used for selection ranges and clipboard copy. Line rows copy
+/// only the diff content (no line numbers or gutter); file headers copy their display path.
+fn git_review_row_plain_text(snapshot: &GitReviewSnapshot, row: GitReviewRenderRow) -> String {
+    match row {
+        GitReviewRenderRow::FileHeader { file_index } => snapshot
+            .files
+            .get(file_index)
+            .map_or_else(String::new, |file| {
+                let display = file.display_path();
+                let file_name = display
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map_or_else(|| display.display().to_string(), ToOwned::to_owned);
+                let parent = display
+                    .parent()
+                    .map(|path| path.display().to_string())
+                    .filter(|path| !path.is_empty() && path != ".")
+                    .unwrap_or_default();
+                if parent.is_empty() {
+                    file_name
+                } else {
+                    format!("{file_name} {parent}")
+                }
+            }),
+        GitReviewRenderRow::HunkHeader {
+            file_index,
+            hunk_index,
+        } => snapshot
+            .files
+            .get(file_index)
+            .and_then(|file| file.hunks.get(hunk_index))
+            .map_or_default(|hunk| hunk.header.clone()),
+        GitReviewRenderRow::Line {
+            file_index,
+            hunk_index,
+            line_index,
+        } => snapshot
+            .files
+            .get(file_index)
+            .and_then(|file| file.hunks.get(hunk_index))
+            .and_then(|hunk| hunk.lines.get(line_index))
+            .map_or_default(|line| line.text.clone()),
+        GitReviewRenderRow::Notice { notice, .. } => match notice {
+            GitReviewNotice::Binary => nexus_i18n::tr("Binary file changed").to_owned(),
+            GitReviewNotice::NoText => nexus_i18n::tr("No textual hunks for this file").to_owned(),
+        },
+        GitReviewRenderRow::TruncationNotice { shown, total } => nexus_i18n::tr_args(
+            "Showing {shown} of {total} diff lines",
+            &[("shown", &shown.to_string()), ("total", &total.to_string())],
+        ),
+    }
+}
+
+/// Ordered, clamped selection endpoints (start <= end), or `None` when the selection is empty.
+fn git_review_selection_bounds(
+    selection: GitReviewSelection,
+    rows_len: usize,
+) -> Option<(GitReviewSelectionPoint, GitReviewSelectionPoint)> {
+    if rows_len == 0 {
+        return None;
+    }
+    let clamp = |point: GitReviewSelectionPoint| GitReviewSelectionPoint {
+        row: point.row.min(rows_len - 1),
+        byte: point.byte,
+    };
+    let first = clamp(selection.anchor);
+    let second = clamp(selection.focus);
+    let (start, end) = if (first.row, first.byte) <= (second.row, second.byte) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    ((start.row, start.byte) != (end.row, end.byte)).then_some((start, end))
+}
+
+/// Byte range of one row that falls inside the normalized selection endpoints.
+fn git_review_selection_row_range(
+    start: GitReviewSelectionPoint,
+    end: GitReviewSelectionPoint,
+    row: usize,
+    text_len: usize,
+) -> Option<std::ops::Range<usize>> {
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let from = if row == start.row {
+        start.byte.min(text_len)
+    } else {
+        0
+    };
+    let to = if row == end.row {
+        end.byte.min(text_len)
+    } else {
+        text_len
+    };
+    (from < to).then_some(from..to)
+}
+
+/// Shift a selection range expressed in full row text into a sub-string [start, end).
+fn git_review_sub_range(
+    selection: std::ops::Range<usize>,
+    start: usize,
+    end: usize,
+) -> Option<std::ops::Range<usize>> {
+    if end <= start {
+        return None;
+    }
+    let from = selection.start.max(start);
+    let to = selection.end.min(end);
+    (from < to).then_some((from - start)..(to - start))
+}
+
+/// Clipboard text for a selection: selected slices of every covered row joined with newlines.
+fn git_review_selected_text(
+    snapshot: &GitReviewSnapshot,
+    rows: &[GitReviewRenderRow],
+    selection: Option<GitReviewSelection>,
+) -> Option<String> {
+    let (start, end) = git_review_selection_bounds(selection?, rows.len())?;
+    let mut text_out = String::new();
+    for row_index in start.row..=end.row {
+        let Some(row) = rows.get(row_index).copied() else {
+            break;
+        };
+        let text = git_review_row_plain_text(snapshot, row);
+        let text_len = text.len();
+        let Some(range) = git_review_selection_row_range(start, end, row_index, text_len) else {
+            continue;
+        };
+        let mut from = range.start;
+        while from < text_len && !text.is_char_boundary(from) {
+            from += 1;
+        }
+        let mut to = range.end;
+        while to > from && !text.is_char_boundary(to) {
+            to -= 1;
+        }
+        if row_index > start.row {
+            text_out.push('\n');
+        }
+        if let Some(slice) = text.get(from..to) {
+            text_out.push_str(slice);
+        }
+    }
+    (!text_out.is_empty()).then_some(text_out)
 }
 
 fn git_review_render_rows(snapshot: &GitReviewSnapshot) -> (Arc<[GitReviewRenderRow]>, usize) {
@@ -26841,6 +27489,7 @@ fn render_git_review_unified_row(
     query_ascii: bool,
     active_match: bool,
     matched: bool,
+    selection: Option<std::ops::Range<usize>>,
     font_family: SharedString,
 ) -> AnyElement {
     let row_height = px(GIT_DIFF_ROW_HEIGHT);
@@ -26881,6 +27530,20 @@ fn render_git_review_unified_row(
                 .filter(|path| !path.is_empty() && path != ".")
                 .unwrap_or_default();
             let status_color = git_file_status_color(file.status);
+            // Selection offsets follow the visible order (file name, space, parent path); split
+            // them between the two segments so highlighting matches the rendered text.
+            let visual_path = if parent.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{file_name} {parent}")
+            };
+            let name_selection = selection
+                .as_ref()
+                .and_then(|range| git_review_sub_range(range.clone(), 0, file_name.len()));
+            let parent_start = file_name.len() + 1;
+            let parent_selection = selection.as_ref().and_then(|range| {
+                git_review_sub_range(range.clone(), parent_start, visual_path.len())
+            });
             base.bg(if active_match {
                 Palette::accent_soft()
             } else {
@@ -26911,6 +27574,7 @@ fn render_git_review_unified_row(
                         active_match,
                         Palette::foreground(),
                         &[],
+                        name_selection,
                     )),
             )
             .when(!parent.is_empty(), |this| {
@@ -26928,6 +27592,7 @@ fn render_git_review_unified_row(
                             active_match,
                             Palette::faint(),
                             &[],
+                            parent_selection,
                         )),
                 )
             })
@@ -26967,6 +27632,7 @@ fn render_git_review_unified_row(
                     active_match,
                     Palette::accent(),
                     &[],
+                    selection,
                 ))
                 .into_any_element()
         }
@@ -27057,6 +27723,7 @@ fn render_git_review_unified_row(
                             active_match,
                             foreground,
                             &line.changed_spans,
+                            selection,
                         )),
                 )
                 .into_any_element()
@@ -27073,19 +27740,39 @@ fn render_git_review_unified_row(
                 .px_3()
                 .text_size(px(9.0))
                 .text_color(Palette::muted())
-                .child(text)
+                .children(git_review_segments(
+                    text,
+                    query_lower,
+                    query_ascii,
+                    matched,
+                    active_match,
+                    Palette::muted(),
+                    &[],
+                    selection,
+                ))
                 .into_any_element()
         }
-        GitReviewRenderRow::TruncationNotice { shown, total } => base
-            .bg(Palette::surface_muted())
-            .px_3()
-            .text_size(px(9.0))
-            .text_color(Palette::warning())
-            .child(nexus_i18n::tr_args(
+        GitReviewRenderRow::TruncationNotice { shown, total } => {
+            let message = nexus_i18n::tr_args(
                 "Showing {shown} of {total} diff lines",
                 &[("shown", &shown.to_string()), ("total", &total.to_string())],
-            ))
-            .into_any_element(),
+            );
+            base.bg(Palette::surface_muted())
+                .px_3()
+                .text_size(px(9.0))
+                .text_color(Palette::warning())
+                .children(git_review_segments(
+                    &message,
+                    query_lower,
+                    query_ascii,
+                    matched,
+                    active_match,
+                    Palette::warning(),
+                    &[],
+                    selection,
+                ))
+                .into_any_element()
+        }
     }
 }
 
@@ -35214,6 +35901,75 @@ mod tests {
         assert!(command_reintroduces_draft("brew upgrade", "brew upgrade"));
         // A row that does not extend the draft cannot be a suffix-only ghost.
         assert!(command_reintroduces_draft("brew", "cargo test"));
+    }
+
+    #[test]
+    fn git_review_selection_copies_rows_joined_with_newlines() {
+        let file = GitFileDiff {
+            old_path: Some(PathBuf::from("src/lib.rs")),
+            new_path: PathBuf::from("src/lib.rs"),
+            status: GitFileStatus::Modified,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+            hunks: vec![DiffHunk {
+                header: "@@ -1 +1 @@".to_owned(),
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 1,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Addition,
+                    old_line: None,
+                    new_line: Some(1),
+                    text: "héllo world".to_owned(),
+                    changed_spans: Vec::new(),
+                }],
+            }],
+        };
+        let snapshot = GitReviewSnapshot {
+            repository_root: PathBuf::from("/tmp/repo"),
+            mode: GitDiffMode::AllLocal,
+            files: vec![file],
+            summary: nexus_git_review::DiffSummary::default(),
+            soft_limited: false,
+            warning: None,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let (rows, _) = super::git_review_render_rows(&snapshot);
+        let point = |row, byte| super::GitReviewSelectionPoint { row, byte };
+        let selection = |anchor, focus| {
+            Some(super::GitReviewSelection {
+                anchor,
+                focus,
+                dragging: false,
+            })
+        };
+        assert_eq!(
+            super::git_review_row_plain_text(&snapshot, rows[0]),
+            "lib.rs src"
+        );
+        assert_eq!(
+            super::git_review_selected_text(&snapshot, &rows, selection(point(2, 0), point(2, 3))),
+            Some("hé".to_owned())
+        );
+        // Reversed drag copies the same range; a mid-UTF-8 end snaps to the previous boundary.
+        assert_eq!(
+            super::git_review_selected_text(&snapshot, &rows, selection(point(2, 2), point(2, 0))),
+            Some("h".to_owned())
+        );
+        // Multi-row selection joins the hunk header and the line with a newline.
+        assert_eq!(
+            super::git_review_selected_text(&snapshot, &rows, selection(point(1, 0), point(2, 5))),
+            Some("@@ -1 +1 @@\nhéll".to_owned())
+        );
+        // An empty selection copies nothing.
+        assert_eq!(
+            super::git_review_selected_text(&snapshot, &rows, selection(point(2, 4), point(2, 4))),
+            None
+        );
+        assert_eq!(super::git_review_sub_range(3..9, 2, 6), Some(1..4));
+        assert_eq!(super::git_review_sub_range(7..9, 2, 6), None);
     }
 
     #[test]

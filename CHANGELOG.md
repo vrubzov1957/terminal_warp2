@@ -1,3 +1,25 @@
+# Iteration 179 — Git Review live edits, text selection/copy, file links, tab status across panes
+
+- **Git Review updates after in-place edits.** The Git worker now hashes the dirty paths, their
+  size/mtime and the index mtime into `GitContext.worktree_fingerprint`; a change triggers the
+  existing silent review refresh. Editing a typo in an already modified file refreshes the diff
+  without a new dependency or extra `git` process.
+- **Git Review text can be selected and copied.** Drag selects text across the diff rows with a
+  highlight; Cmd/Ctrl+C copies, Cmd/Ctrl+A selects all, and right-click opens a menu with `Copy`
+  and `Select all`. Selection is cleared when rows change or the review closes.
+- **File headers are links.** Plain click or Cmd/Ctrl+click on the file name opens the file; plain
+  click or Cmd/Ctrl+click on the parent path opens its folder in the system file manager;
+  Alt/Option+click opens the folder from either part. Dragging from a header still selects text,
+  and the pointer turns into a hand over links.
+- **Tab status follows any pane in the tab.** The tab spinner/dot no longer disappears when focus
+  moves to an idle pane of the same split; 2–3 running panes show overlapping dimmer dots and the
+  title gutter widens for them.
+- **Git Review names the focused tab.** While the review is open in the focused pane, the tab
+  primary name is `Git`; the dim path stays the pane working directory.
+- **Code syntax highlighting in Git Review is deferred.** The workspace has no ready
+  multi-language highlighter or grammar dependency (only the shell command lexer for the
+  composer); adding one is a separate dependency decision.
+
 # Iteration 178 — coding-agent integration, agent status in tabs, horizontal dot gap, macOS header drag
 
 - **Coding agents can report live state and a session title.** A new Rex-compatible `OSC 7501`

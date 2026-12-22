@@ -1664,6 +1664,52 @@ impl Tab {
     fn panes(&self) -> Vec<(PaneId, Entity<PaneView>)> {
         self.group.panes()
     }
+
+    /// Tab-wide command activity, running-pane count and agent state.
+    ///
+    /// The tab pill must not lose its spinner or dot when focus moves to a sibling pane that is
+    /// idle while another pane still runs a program. Running wins over unread completion states;
+    /// the focused pane's agent state is preferred, then any other pane's live agent state.
+    fn activity_summary(&self, cx: &gpui::App) -> (TabActivity, usize, Option<AgentState>) {
+        let focused_state = self
+            .active_pane()
+            .read(cx)
+            .agent_status()
+            .map(|status| status.state)
+            .filter(|state| *state != AgentState::Idle);
+        let mut running_panes = 0usize;
+        let mut failed = false;
+        let mut succeeded = false;
+        let mut agent_state = focused_state;
+        for (_, pane) in self.panes() {
+            let pane = pane.read(cx);
+            if pane.has_running_job() {
+                running_panes = running_panes.saturating_add(1);
+            } else {
+                match pane.tab_activity() {
+                    TabActivity::FailedRecently => failed = true,
+                    TabActivity::SucceededRecently => succeeded = true,
+                    TabActivity::Running | TabActivity::Idle => {}
+                }
+            }
+            if agent_state.is_none() {
+                agent_state = pane
+                    .agent_status()
+                    .map(|status| status.state)
+                    .filter(|state| *state != AgentState::Idle);
+            }
+        }
+        let activity = if running_panes > 0 {
+            TabActivity::Running
+        } else if failed {
+            TabActivity::FailedRecently
+        } else if succeeded {
+            TabActivity::SucceededRecently
+        } else {
+            TabActivity::Idle
+        };
+        (activity, running_panes, agent_state)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -14366,7 +14412,7 @@ impl WorkspaceView {
                         // The label always names the tab after its focused pane: a split moves
                         // focus between panes without changing the tab, so a cached title would
                         // keep naming the pane that happened to be active when the tab opened.
-                        let title_parts = focused_pane_tab_title(
+                        let title_parts = focused_pane_tab_title_with_review(
                             running_command,
                             remote,
                             remote_label,
@@ -14375,18 +14421,34 @@ impl WorkspaceView {
                             self.config.appearance.tab_show_shell,
                             pane.tab_cwd_label(),
                             pane.agent_tab_title(),
+                            pane.git_review_tab_title(),
                         );
-                        let tab_activity = pane.tab_activity();
-                        let tab_agent_state = pane.agent_status().map(|status| status.state);
+                        let (tab_activity, tab_running_panes, tab_agent_state) =
+                            tab.activity_summary(cx);
                         let leading_status = tab_activity != TabActivity::Idle
                             || tab_agent_state.is_some_and(|state| state != AgentState::Idle);
                         let leading_gap = if leading_status {
                             let base = TAB_STATUS_TITLE_GAP * zoom;
-                            if tab_agent_state.is_some_and(|state| state != AgentState::Idle) {
-                                base + 4.0 * zoom
+                            let agent_extra =
+                                if tab_agent_state.is_some_and(|state| state != AgentState::Idle) {
+                                    4.0 * zoom
+                                } else {
+                                    0.0
+                                };
+                            // Stacked running dots overlap to the right, so the title gutter
+                            // grows by the extra dot width and the name never sits under them.
+                            let dots_extra = if self.config.appearance.tab_running_spinner {
+                                0.0
                             } else {
-                                base
-                            }
+                                let extra_dots = u16::try_from(
+                                    tab_running_panes
+                                        .saturating_sub(1)
+                                        .min(TAB_MAX_STATUS_DOTS - 1),
+                                )
+                                .unwrap_or(u16::MAX);
+                                f32::from(extra_dots) * TAB_STATUS_DOT_STEP * zoom
+                            };
+                            base + agent_extra + dots_extra
                         } else {
                             0.0
                         };
@@ -14647,6 +14709,7 @@ impl WorkspaceView {
                                             tab_agent_state,
                                             spinner_visible,
                                             zoom,
+                                            tab_running_panes,
                                         ),
                                         gpui::ParentElement::child,
                                     ),
@@ -14742,7 +14805,7 @@ impl WorkspaceView {
                         {
                             let pane = tab.active_pane().read(cx);
                             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-                            let title_parts = focused_pane_tab_title(
+                            let title_parts = focused_pane_tab_title_with_review(
                                 pane.active_command_name(),
                                 remote,
                                 remote_label,
@@ -14751,6 +14814,7 @@ impl WorkspaceView {
                                 self.config.appearance.tab_show_shell,
                                 pane.tab_cwd_label(),
                                 pane.agent_tab_title(),
+                                pane.git_review_tab_title(),
                             );
                             let icon_kind = if remote {
                                 TabKindIcon::Ssh
@@ -14766,6 +14830,7 @@ impl WorkspaceView {
                                 );
                             let icon_color =
                                 tab_icon_color(tab.color, remote, connection_active);
+                            let (drag_activity, _, _) = tab.activity_summary(cx);
                             tab_slots.push(
                                 div()
                                     .absolute()
@@ -14777,7 +14842,7 @@ impl WorkspaceView {
                                         icon_kind,
                                         icon_color,
                                         tab.group.leaf_count(),
-                                        pane.tab_activity(),
+                                        drag_activity,
                                         tab.pinned,
                                         pane.has_draft(cx),
                                         tab_width,
@@ -14989,7 +15054,7 @@ impl WorkspaceView {
                 let running_command = pane.active_command_name();
                 let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                 // Same contract as the horizontal strip: the rail row names the focused pane.
-                let title_parts = focused_pane_tab_title(
+                let title_parts = focused_pane_tab_title_with_review(
                     running_command,
                     remote,
                     remote_label,
@@ -14998,6 +15063,7 @@ impl WorkspaceView {
                     self.config.appearance.tab_show_shell,
                     pane.tab_cwd_label(),
                     pane.agent_tab_title(),
+                    pane.git_review_tab_title(),
                 );
                 let title = tab_title_layout(
                     &mut self.tab_title_layouts,
@@ -15037,6 +15103,7 @@ impl WorkspaceView {
                             ))
                 });
                 let icon_color = tab_icon_color(tab.color, remote, connection_active);
+                let (activity, running_panes, agent_state) = tab.activity_summary(cx);
                 (
                     index,
                     tab.id,
@@ -15044,8 +15111,9 @@ impl WorkspaceView {
                     tab.pinned,
                     icon_kind,
                     leaf_count,
-                    pane.tab_activity(),
-                    pane.agent_status().map(|status| status.state),
+                    activity,
+                    running_panes,
+                    agent_state,
                     icon_color,
                     connection_busy,
                     pane.has_draft(cx),
@@ -15248,6 +15316,7 @@ impl WorkspaceView {
             icon_kind,
             leaf_count,
             activity,
+            running_panes,
             agent_state,
             icon_color,
             connection_busy,
@@ -15349,7 +15418,13 @@ impl WorkspaceView {
                         }),
                 )
                 .when_some(
-                    tab_status_indicator(activity, agent_state, spinner_visible, zoom),
+                    tab_status_indicator(
+                        activity,
+                        agent_state,
+                        spinner_visible,
+                        zoom,
+                        running_panes,
+                    ),
                     gpui::ParentElement::child,
                 )
                 .when(pinned, |this| this.child("⌖"))
@@ -15470,7 +15545,7 @@ impl WorkspaceView {
         {
             let pane = tab.active_pane().read(cx);
             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-            let title_parts = focused_pane_tab_title(
+            let title_parts = focused_pane_tab_title_with_review(
                 pane.active_command_name(),
                 remote,
                 remote_label,
@@ -15479,6 +15554,7 @@ impl WorkspaceView {
                 self.config.appearance.tab_show_shell,
                 pane.tab_cwd_label(),
                 pane.agent_tab_title(),
+                pane.git_review_tab_title(),
             );
             let icon_kind = if remote {
                 TabKindIcon::Ssh
@@ -15493,6 +15569,7 @@ impl WorkspaceView {
                     SessionStatus::Starting | SessionStatus::Ready
                 );
             let icon_color = tab_icon_color(tab.color, remote, connection_active);
+            let (drag_activity, _, _) = tab.activity_summary(cx);
             list = list.child(
                 div()
                     .absolute()
@@ -15504,7 +15581,7 @@ impl WorkspaceView {
                         icon_kind,
                         icon_color,
                         tab.group.leaf_count(),
-                        pane.tab_activity(),
+                        drag_activity,
                         tab.pinned,
                         pane.has_draft(cx),
                         px(content_width),
@@ -25022,6 +25099,7 @@ fn rgba_opacity(mut color: gpui::Rgba, factor: f32) -> gpui::Rgba {
 /// else the folder name; remote tabs keep the host label. The path is always the focused pane's
 /// working directory with the home folder folded to `~`. When `render_tab_title_parts` cannot
 /// fit the path, it clips the path from the right and keeps the primary name intact.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn focused_pane_tab_title(
     running_command: Option<String>,
@@ -25033,19 +25111,51 @@ fn focused_pane_tab_title(
     path: String,
     agent_title: Option<&str>,
 ) -> TabTitleParts {
-    let primary =
-        if let Some(agent_title) = agent_title.map(str::trim).filter(|title| !title.is_empty()) {
-            agent_title.to_owned()
-        } else if remote {
-            running_command
-                .filter(|command| command != "ssh")
-                .or(remote_label)
-                .unwrap_or_else(|| "SSH session".to_owned())
-        } else {
-            running_command
-                .or_else(|| show_shell.then_some(shell_name).flatten())
-                .unwrap_or(directory_name)
-        };
+    focused_pane_tab_title_with_review(
+        running_command,
+        remote,
+        remote_label,
+        directory_name,
+        shell_name,
+        show_shell,
+        path,
+        agent_title,
+        None,
+    )
+}
+
+/// Same resolver with the open Git Review pane name. When the focused pane shows the review,
+/// `review_title` (`Git`) wins over the agent title, running command and folder name; the path
+/// stays the pane's working directory.
+#[allow(clippy::too_many_arguments)]
+fn focused_pane_tab_title_with_review(
+    running_command: Option<String>,
+    remote: bool,
+    remote_label: Option<String>,
+    directory_name: String,
+    shell_name: Option<String>,
+    show_shell: bool,
+    path: String,
+    agent_title: Option<&str>,
+    review_title: Option<&str>,
+) -> TabTitleParts {
+    let primary = if let Some(review_title) = review_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        review_title.to_owned()
+    } else if let Some(agent_title) = agent_title.map(str::trim).filter(|title| !title.is_empty()) {
+        agent_title.to_owned()
+    } else if remote {
+        running_command
+            .filter(|command| command != "ssh")
+            .or(remote_label)
+            .unwrap_or_else(|| "SSH session".to_owned())
+    } else {
+        running_command
+            .or_else(|| show_shell.then_some(shell_name).flatten())
+            .unwrap_or(directory_name)
+    };
     TabTitleParts { primary, path }
 }
 
@@ -25239,30 +25349,85 @@ fn tab_agent_color(state: AgentState) -> Option<gpui::Rgba> {
     }
 }
 
+/// Maximum running-pane dots drawn in one tab indicator; more panes reuse the last dot.
+const TAB_MAX_STATUS_DOTS: usize = 3;
+/// Horizontal advance between overlapping running dots (top-left offset of the next dot).
+const TAB_STATUS_DOT_STEP: f32 = 4.0;
+
+/// Number of overlapping dots drawn for a tab status marker.
+fn tab_status_dot_count(show_activity: bool, activity: TabActivity, running_panes: usize) -> usize {
+    if show_activity && activity == TabActivity::Running {
+        running_panes.clamp(1, TAB_MAX_STATUS_DOTS)
+    } else {
+        1
+    }
+}
+
 /// Leading status marker for a tab. A solid dot shows command activity (running / unread
 /// success / unread failure). A hollow ring around it shows the coding-agent state, so both
-/// signals stay visible at once without sharing or replacing each other's meaning.
+/// signals stay visible at once without sharing or replacing each other's meaning. When several
+/// panes of the tab run programs, the running dots overlap to the right and each later dot is
+/// slightly dimmer.
 fn tab_status_indicator(
     activity: TabActivity,
     agent_state: Option<AgentState>,
     spinner_visible: bool,
     zoom: f32,
+    running_panes: usize,
 ) -> Option<AnyElement> {
     let show_activity = !spinner_visible && activity != TabActivity::Idle;
     let agent_color = agent_state.and_then(tab_agent_color);
-    match (show_activity, agent_color) {
-        (false, None) => None,
-        (true, None) => Some(
+    if !show_activity && agent_color.is_none() {
+        return None;
+    }
+    let dots = tab_status_dot_count(show_activity, activity, running_panes);
+    let activity_color = tab_activity_color(activity);
+    if agent_color.is_none() {
+        if dots == 1 {
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.0 * zoom))
+                    .rounded_full()
+                    .bg(activity_color)
+                    .into_any_element(),
+            );
+        }
+        let dots_f = f32::from(u16::try_from(dots).unwrap_or(u16::MAX));
+        let width = 6.0 + (dots_f - 1.0) * TAB_STATUS_DOT_STEP;
+        let mut dots_view = div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(width * zoom))
+            .h(px(6.0 * zoom));
+        for index in 0..dots {
+            let index_f = f32::from(u16::try_from(index).unwrap_or(u16::MAX));
+            let opacity = 1.0 - index_f * 0.18;
+            dots_view = dots_view.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(index_f * TAB_STATUS_DOT_STEP * zoom))
+                    .size(px(6.0 * zoom))
+                    .rounded_full()
+                    .bg(rgba_opacity(activity_color, opacity)),
+            );
+        }
+        return Some(dots_view.into_any_element());
+    }
+    let agent_color = agent_color?;
+    let dots_f = f32::from(u16::try_from(dots).unwrap_or(u16::MAX));
+    let width = 10.0 + (dots_f - 1.0) * TAB_STATUS_DOT_STEP;
+    let mut indicator = div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(width * zoom))
+        .h(px(10.0 * zoom))
+        .child(
             div()
-                .flex_shrink_0()
-                .size(px(6.0 * zoom))
-                .rounded_full()
-                .bg(tab_activity_color(activity))
-                .into_any_element(),
-        ),
-        (show_activity, Some(agent_color)) => Some(
-            div()
-                .flex_shrink_0()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -25271,16 +25436,23 @@ fn tab_status_indicator(
                 .border_1()
                 .border_color(agent_color)
                 .when(show_activity, |this| {
-                    this.child(
-                        div()
-                            .size(px(4.5 * zoom))
-                            .rounded_full()
-                            .bg(tab_activity_color(activity)),
-                    )
-                })
-                .into_any_element(),
-        ),
+                    this.child(div().size(px(4.5 * zoom)).rounded_full().bg(activity_color))
+                }),
+        );
+    for index in 1..dots {
+        let index_f = f32::from(u16::try_from(index).unwrap_or(u16::MAX));
+        let opacity = 1.0 - index_f * 0.18;
+        indicator = indicator.child(
+            div()
+                .absolute()
+                .left(px((6.0 + index_f * TAB_STATUS_DOT_STEP) * zoom))
+                .top(px(2.0 * zoom))
+                .size(px(6.0 * zoom))
+                .rounded_full()
+                .bg(rgba_opacity(activity_color, opacity)),
+        );
     }
+    Some(indicator.into_any_element())
 }
 
 /// Extra gap between a visible leading status marker and the horizontal tab title. The
@@ -28018,13 +28190,14 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         AgentState, FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis,
-        SshTabPresence, TabColor, ai_provider_selection_label, close_tab_selection,
-        closing_divider_factor, command_palette_matches, custom_action_matches,
-        default_floating_rect, displayed_ssh_host_platform, ellipsize_middle,
-        ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
-        floating_moved_rect, floating_resized_rect, focused_pane_tab_title, format_bytes,
-        hosts_grid_card_width, hosts_grid_columns, human_bytes, inferred_ssh_host_platform,
-        layout_batch_key, lerp_floating_rect, maximize_transition_rects, openssh_version,
+        SshTabPresence, TAB_MAX_STATUS_DOTS, TabActivity, TabColor, ai_provider_selection_label,
+        close_tab_selection, closing_divider_factor, command_palette_matches,
+        custom_action_matches, default_floating_rect, displayed_ssh_host_platform,
+        ellipsize_middle, ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
+        floating_moved_rect, floating_resized_rect, focused_pane_tab_title,
+        focused_pane_tab_title_with_review, format_bytes, hosts_grid_card_width,
+        hosts_grid_columns, human_bytes, inferred_ssh_host_platform, layout_batch_key,
+        lerp_floating_rect, maximize_transition_rects, openssh_version,
         palette_reveal_scroll_delta, pane_header_fit, parse_ssh_tags,
         persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_host_session_ids,
         remote_path_display, render_tab_title_parts, resolve_user_home, resolved_ssh_host_platform,
@@ -28032,7 +28205,7 @@ mod tests {
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
         tab_agent_color, tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width,
-        tail_tab_title,
+        tab_status_dot_count, tail_tab_title,
     };
     #[cfg(feature = "mascot")]
     use super::{MASCOT_EFFECTIVE_MAX_FPS, mascot_frame_delay, mascot_state_needs_animation};
@@ -28813,6 +28986,52 @@ mod tests {
             Some("   "),
         );
         assert_eq!(blank.primary, "cargo");
+    }
+
+    #[test]
+    fn git_review_focused_pane_names_the_tab_git_and_keeps_the_path() {
+        let parts = focused_pane_tab_title_with_review(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+            Some("Fix login flow"),
+            Some("Git"),
+        );
+        assert_eq!(parts.primary, "Git");
+        assert_eq!(parts.path, "~/Dev/terminal_warp2");
+        // Without an open review the existing owner rules still apply.
+        let normal = focused_pane_tab_title_with_review(
+            Some("cargo".to_owned()),
+            false,
+            None,
+            "terminal_warp2".to_owned(),
+            Some("zsh".to_owned()),
+            true,
+            "~/Dev/terminal_warp2".to_owned(),
+            None,
+            None,
+        );
+        assert_eq!(normal.primary, "cargo");
+    }
+
+    #[test]
+    fn running_tab_dots_stack_for_multiple_running_panes_only_while_running_shows() {
+        assert_eq!(tab_status_dot_count(true, TabActivity::Running, 1), 1);
+        assert_eq!(tab_status_dot_count(true, TabActivity::Running, 2), 2);
+        assert_eq!(
+            tab_status_dot_count(true, TabActivity::Running, 9),
+            TAB_MAX_STATUS_DOTS
+        );
+        // Spinner replaces dots: no stack is drawn behind it. Unread success keeps one dot.
+        assert_eq!(tab_status_dot_count(false, TabActivity::Running, 3), 1);
+        assert_eq!(
+            tab_status_dot_count(true, TabActivity::SucceededRecently, 3),
+            1
+        );
     }
 
     #[test]
