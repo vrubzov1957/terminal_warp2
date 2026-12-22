@@ -225,6 +225,12 @@ fn diff_panes(
                     cwd: pane.cwd.clone(),
                 });
             }
+            if previous.git_review_root != pane.git_review_root {
+                commands.push(LayoutCommand::SetPaneGitReview {
+                    pane_key: pane.pane_key.clone(),
+                    repository_root: pane.git_review_root.clone(),
+                });
+            }
         }
     }
 
@@ -334,6 +340,7 @@ mod tests {
             title: key.to_owned(),
             kind: LayoutPaneKind::Shell,
             cwd: None,
+            git_review_root: None,
         }
     }
 
@@ -420,6 +427,30 @@ mod tests {
         assert!(commands.iter().any(|command| matches!(
             command,
             LayoutCommand::SplitPane { pane: LayoutPane { pane_key, .. }, .. } if pane_key == "third"
+        )));
+        let mut applied = base;
+        for command in commands {
+            applied.apply(command).unwrap();
+        }
+        assert_eq!(applied.sessions, current.sessions);
+    }
+
+    #[test]
+    fn diff_updates_git_review_root_with_set_pane_git_review() {
+        let base = layout_with_two_panes();
+        let mut current = base.clone();
+        current
+            .apply(LayoutCommand::SetPaneGitReview {
+                pane_key: "right".to_owned(),
+                repository_root: Some("/tmp/review-repo".to_owned()),
+            })
+            .unwrap();
+        let commands = diff_layouts(&base, &current);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            LayoutCommand::SetPaneGitReview { pane_key, repository_root }
+                if pane_key == "right"
+                    && repository_root.as_deref() == Some("/tmp/review-repo")
         )));
         let mut applied = base;
         for command in commands {

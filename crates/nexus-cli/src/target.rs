@@ -359,6 +359,7 @@ mod tests {
             cwd: None,
             title: Some(label.to_owned()),
             agent_status: None,
+            running_command: None,
             shell_family: ShellFamily::default(),
             shell_runtime: ShellRuntime::Other,
             dimensions: TerminalDimensions::default(),

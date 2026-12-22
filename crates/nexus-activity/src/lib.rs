@@ -285,6 +285,10 @@ pub struct PersistedPaneState {
     pub tab_lineage_id: TabLineageId,
     pub draft: String,
     pub snapshot: ProjectionSnapshot,
+    /// Repository root while this pane showed Git Review. Additive: older archives restore as
+    /// ordinary shells, and newer archives keep the overlay type even when the daemon is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_review_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +321,20 @@ pub struct PersistedTabState {
     /// before floating panes simply restores a tiled tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating: Option<nexus_domain::LayoutFloatingPane>,
+}
+
+impl PersistedTabState {
+    /// Git Review repository root of the focused pane, used for dormant tab titles and restore.
+    #[must_use]
+    pub fn focused_git_review_root(&self) -> Option<&PathBuf> {
+        if self.panes.is_empty() {
+            return None;
+        }
+        self.panes
+            .get(self.focused_pane)
+            .or_else(|| self.panes.first())
+            .and_then(|pane| pane.git_review_root.as_ref())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

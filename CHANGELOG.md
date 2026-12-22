@@ -1,3 +1,20 @@
+# Iteration 180 — Restored tab status, persisted Git Review pane, tab-scoped prompt history
+
+- **Inactive restored tabs show live status with a running daemon.** The daemon `PaneInfo` now
+  carries the newest running command, and the GUI polls `ListPanes` off the UI thread while any
+  restored tab is dormant. Running program names, dots/spinner, agent state, running-pane counts
+  and cwd reach inactive tabs without opening them.
+- **Git Review survives restarts and cold shells.** The open review and repository root are
+  persisted in the daemon layout (`LayoutPane.git_review_root`, `SetPaneGitReview`) and in the
+  session archive, restored on activation, layout adoption and project restore, and shown as the
+  `Git` tab title on dormant tabs. Closing the review clears the marker.
+- **Tab-specific Up/Down history works with splits and the daemon model.** All panes of a tab
+  share one `tab_lineage_id`; dormant archive saves keep the daemon pane key, pane list, split
+  tree and lineage instead of replacing them; local Up/Down reads the tab's own history (lineage
+  hot cache, pane blocks, persistent history by lineage) and no longer falls back to the global
+  shell-history file. Direct SSH and remote-daemon panes keep host/template history. Ctrl+R
+  remains the global history search.
+
 # Iteration 179 — Git Review live edits, text selection/copy, file links, tab status across panes
 
 - **Git Review updates after in-place edits.** The Git worker now hashes the dirty paths, their

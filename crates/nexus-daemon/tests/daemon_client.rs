@@ -440,6 +440,7 @@ fn layout_pane(key: &str) -> LayoutPane {
         title: key.to_owned(),
         kind: LayoutPaneKind::Shell,
         cwd: None,
+        git_review_root: None,
     }
 }
 

@@ -48,11 +48,11 @@ use nexus_ai::{
 };
 use nexus_context::ActiveContextSnapshot;
 use nexus_domain::{
-    AgentStatus, AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange, ClipboardRequest,
-    CommandSource, HistoryEntryId, IntegrationTrust, InteractionMode, MouseTracking, Osc52Policy,
-    PaneKind, ProjectionSnapshot, RemoteInteractionMode, RequestId, RunningCommandPresentation,
-    SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun, TabLineageId, TerminalColor,
-    TerminalDimensions, TerminalModes, TextStyle, config::CursorStyle,
+    AgentState, AgentStatus, AppConfig, BlockId, BlockRecord, BlockStatus, ByteRange,
+    ClipboardRequest, CommandSource, HistoryEntryId, IntegrationTrust, InteractionMode,
+    MouseTracking, Osc52Policy, PaneKind, ProjectionSnapshot, RemoteInteractionMode, RequestId,
+    RunningCommandPresentation, SessionId, SessionStatus, ShellFamily, StyledLine, StyledRun,
+    TabLineageId, TerminalColor, TerminalDimensions, TerminalModes, TextStyle, config::CursorStyle,
 };
 use nexus_ergonomics::next_command::{
     MAX_CONTEXTUAL_HISTORY_EXAMPLES, MAX_RANKED_CONTEXTUAL_CANDIDATES, MAX_RECENT_BLOCK_CONTEXT,
@@ -5247,6 +5247,13 @@ pub struct PaneView {
     /// Set while a remote pane is retrying its dropped tunnel, or after all retries failed.
     remote_reconnect: Option<RemoteReconnectNotice>,
     snapshot: ProjectionSnapshot,
+    /// Running command reported by the daemon for a dormant placeholder pane. It lets the tab
+    /// strip show the program name and spinner before the tab is activated.
+    dormant_live_command: Option<String>,
+    /// Number of running panes in a dormant split tab, reported by the daemon status poll.
+    dormant_running_panes: Option<usize>,
+    /// Non-focused agent state seen while the tab was dormant.
+    dormant_any_agent: Option<AgentState>,
     session_id: SessionId,
     tab_lineage_id: TabLineageId,
     /// Presentation identity published to the daemon so `nexus ls`/`whoami` can group panes by
@@ -5381,6 +5388,9 @@ pub struct PaneView {
     last_git_refresh_at: Option<Instant>,
     git_request_pending: bool,
     git_review_open: bool,
+    /// Repository root of the open (or archived) Git Review surface, persisted so the review
+    /// restores after a GUI or daemon restart.
+    git_review_repository: Option<PathBuf>,
     git_review_loading: bool,
     /// A silent post-open snapshot refresh is in flight; further Git poll ticks skip until it
     /// lands so a fast-changing repository cannot queue duplicate review requests.
@@ -5486,6 +5496,7 @@ pub struct PaneView {
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
     prompt_history_navigation: PromptHistoryNavigation,
+    /// Persistent history entries recorded for this tab's lineage, newest first.
     external_prompt_history: Vec<String>,
     programmatic_history_change: bool,
     fallback_suggestion_hidden_generation: Option<u64>,
@@ -5785,6 +5796,7 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
         cwd: PathBuf,
+        tab_lineage_id: TabLineageId,
     ) -> Self {
         let command = ShellProfile::local_workspace(
             &config.shell,
@@ -5794,7 +5806,17 @@ impl PaneView {
         )
         .ok();
         Self::new_with_command(
-            window, cx, config, services, command, None, None, None, None, None, true,
+            window,
+            cx,
+            config,
+            services,
+            command,
+            None,
+            Some(tab_lineage_id),
+            None,
+            None,
+            None,
+            true,
         )
     }
 
@@ -5807,6 +5829,7 @@ impl PaneView {
         services: Arc<AppServices>,
         backend: SessionBackend,
         cwd: PathBuf,
+        tab_lineage_id: TabLineageId,
     ) -> Self {
         Self::new_with_command_and_backend(
             window,
@@ -5815,7 +5838,7 @@ impl PaneView {
             services,
             None,
             None,
-            None,
+            Some(tab_lineage_id),
             None,
             None,
             None,
@@ -5860,6 +5883,7 @@ impl PaneView {
         config: AppConfig,
         services: Arc<AppServices>,
         command: SessionCommand,
+        tab_lineage_id: TabLineageId,
     ) -> Self {
         Self::new_with_command(
             window,
@@ -5868,7 +5892,7 @@ impl PaneView {
             services,
             Some(command),
             None,
-            None,
+            Some(tab_lineage_id),
             None,
             None,
             None,
@@ -5909,6 +5933,7 @@ impl PaneView {
         services: Arc<AppServices>,
         command: SessionCommand,
         context: WorkspacePaneContext,
+        tab_lineage_id: TabLineageId,
     ) -> Self {
         Self::new_with_command(
             window,
@@ -5917,7 +5942,7 @@ impl PaneView {
             services,
             Some(command),
             Some(context),
-            None,
+            Some(tab_lineage_id),
             None,
             None,
             None,
@@ -6020,8 +6045,10 @@ impl PaneView {
         draft: String,
         tab_lineage_id: TabLineageId,
         restored_context: RestoredSessionContext,
+        pane_key: Option<String>,
+        git_review_root: Option<PathBuf>,
     ) -> Self {
-        Self::new_with_command(
+        let mut view = Self::new_with_command(
             window,
             cx,
             config,
@@ -6031,9 +6058,14 @@ impl PaneView {
             Some(tab_lineage_id),
             Some(restored_context),
             Some((snapshot, draft)),
-            None,
+            pane_key,
             false,
-        )
+        );
+        // Dormant tabs only need the persisted type marker for their tab title; no review
+        // request runs until the tab is actually activated.
+        view.git_review_open = git_review_root.is_some();
+        view.git_review_repository = git_review_root;
+        view
     }
 
     #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
@@ -6184,6 +6216,9 @@ impl PaneView {
         );
         let mut view = Self {
             snapshot: initial_snapshot,
+            dormant_live_command: None,
+            dormant_running_panes: None,
+            dormant_any_agent: None,
             session_id: initial_session,
             tab_lineage_id: tab_lineage_id.unwrap_or_default(),
             workspace_meta: PaneMeta::default(),
@@ -6273,6 +6308,7 @@ impl PaneView {
             last_git_refresh_at: None,
             git_request_pending: false,
             git_review_open: false,
+            git_review_repository: None,
             git_review_loading: false,
             git_review_refresh_pending: false,
             git_review_head_signature: None,
@@ -6650,7 +6686,7 @@ impl PaneView {
             }
         });
         view.tasks.push(git_watch);
-        view.prefetch_shell_history(window, cx);
+        view.prefetch_prompt_history(window, cx);
         view
     }
 
@@ -8136,7 +8172,9 @@ impl PaneView {
             .iter()
             .rev()
             .find(|block| block.is_running())
-            .and_then(|block| command_display_name(&block.command))
+            .map(|block| block.command.as_str())
+            .or(self.dormant_live_command.as_deref())
+            .and_then(command_display_name)
     }
 
     /// The complete command line of the running block, arguments included.
@@ -8151,8 +8189,11 @@ impl PaneView {
             .iter()
             .rev()
             .find(|block| block.is_running())
-            .map(|block| block.command.trim().to_owned())
+            .map(|block| block.command.as_str())
+            .or(self.dormant_live_command.as_deref())
+            .map(str::trim)
             .filter(|command| !command.is_empty())
+            .map(ToOwned::to_owned)
     }
 
     #[must_use]
@@ -8482,6 +8523,51 @@ impl PaneView {
     #[must_use]
     pub fn has_running_job(&self) -> bool {
         self.snapshot.blocks.iter().any(BlockRecord::is_running)
+            || self.dormant_live_command.is_some()
+    }
+
+    /// Apply the daemon's live summary to a dormant placeholder without attaching to the pane.
+    /// Returns `true` when a visible field changed.
+    pub fn apply_daemon_live_status(
+        &mut self,
+        running_command: Option<String>,
+        agent_status: Option<AgentStatus>,
+        cwd: Option<PathBuf>,
+        running_panes: usize,
+        any_agent: Option<AgentState>,
+    ) -> bool {
+        let command = running_command
+            .map(|command| command.trim().to_owned())
+            .filter(|command| !command.is_empty());
+        let mut changed = self.dormant_live_command != command;
+        self.dormant_live_command = command;
+        if self.dormant_running_panes != Some(running_panes) {
+            self.dormant_running_panes = Some(running_panes);
+            changed = true;
+        }
+        if self.dormant_any_agent != any_agent {
+            self.dormant_any_agent = any_agent;
+            changed = true;
+        }
+        if self.snapshot.agent_status != agent_status {
+            self.snapshot.agent_status = agent_status;
+            changed = true;
+        }
+        if let Some(cwd) = cwd
+            && !cwd.as_os_str().is_empty()
+            && self.snapshot.cwd.as_deref() != Some(cwd.as_path())
+        {
+            self.snapshot.cwd = Some(cwd);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Running pane count and extra agent state reported for a dormant split tab.
+    #[must_use]
+    pub fn dormant_live_summary(&self) -> Option<(usize, Option<AgentState>)> {
+        self.dormant_running_panes
+            .map(|running_panes| (running_panes, self.dormant_any_agent))
     }
 
     /// Whether this pane is in private (incognito) mode. The header renders a `P` badge for it.
@@ -9174,6 +9260,7 @@ impl PaneView {
             return;
         }
         self.git_review_open = true;
+        self.git_review_repository = Some(root.clone());
         self.git_review_error = None;
         self.git_review_selection = None;
         self.git_review_menu = None;
@@ -9182,6 +9269,25 @@ impl PaneView {
         self.reset_git_review_search(window, cx);
         self.git_review_focus.focus(window, cx);
         self.request_git_review(root, self.git_review_mode, window, cx);
+    }
+
+    /// Restore the Git Review surface from persisted layout/archive state inside a pane that
+    /// was just created or reattached. The review is re-requested from the repository root.
+    pub fn restore_git_review(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_git_review_at(root, window, cx);
+    }
+
+    /// Persisted repository root of the open Git Review surface, if any.
+    #[must_use]
+    pub fn git_review_root(&self) -> Option<PathBuf> {
+        self.git_review_open
+            .then(|| self.git_review_repository.clone())
+            .flatten()
     }
 
     #[must_use]
@@ -10490,7 +10596,7 @@ impl PaneView {
         self.tasks.push(task);
     }
 
-    fn prefetch_shell_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prefetch_prompt_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session_template_id) = self.history_session_template_id()
             && self.is_remote_session()
         {
@@ -10565,13 +10671,22 @@ impl PaneView {
             return;
         }
 
-        let Ok(receiver) = self.services.shell_history.search(ShellHistoryRequest {
-            generation: 0,
+        // Local tabs prefetch their own recorded history by tab lineage, never the global
+        // shell-history file shared with other tabs.
+        let receiver = self.services.history.search(HistorySearchRequest {
+            request_generation: 0,
             query: String::new(),
+            cwd: None,
+            git_root: None,
+            project_workspace_id: None,
+            session_template_id: None,
+            session_id: None,
+            tab_lineage_id: Some(self.tab_lineage_id),
+            remote_context: None,
+            failures_only: false,
+            user_commands_only: true,
             limit: 500,
-        }) else {
-            return;
-        };
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(result)) = receiver.recv_async().await {
                 let _ = this.update_in(cx, |this, _, cx| {
@@ -10582,6 +10697,7 @@ impl PaneView {
                         .map(|entry| history_draft_command(&entry.command))
                         .filter(|command| !command.is_empty())
                         .filter(|command| seen.insert(command.clone()))
+                        .take(500)
                         .collect();
                     cx.notify();
                 });
@@ -10787,6 +10903,7 @@ impl PaneView {
             return;
         };
         self.git_review_open = true;
+        self.git_review_repository = Some(root.clone());
         self.git_review_error = None;
         self.git_review_selection = None;
         self.git_review_menu = None;
@@ -11056,6 +11173,7 @@ impl PaneView {
 
     fn close_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.git_review_open = false;
+        self.git_review_repository = None;
         self.git_review_error = None;
         self.git_review_loading = false;
         self.git_review_refresh_pending = false;
@@ -14868,8 +14986,13 @@ impl PaneView {
                 let input = self.composer.read(cx);
                 (input.value().to_string(), input_cursor_byte(input))
             };
+            // Direct SSH and remote-daemon panes keep host/template history. Local Up/Down is
+            // scoped to this tab's lineage: all split panes of the tab share it, and the hot
+            // cache + prefetched history cover sibling panes, daemon reattach and cold restarts.
+            // Global shell history and other local tabs stay in the explicit Ctrl+R search.
+            let remote = self.is_remote_session();
             let hot_host_history = match self.history_session_template_id() {
-                Some(session_template_id) if self.is_remote_session() => self
+                Some(session_template_id) if remote => self
                     .services
                     .history
                     .hot_candidates_for_session_template("", 500, &session_template_id, Some(true))
@@ -14878,21 +15001,39 @@ impl PaneView {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
-            let values = prompt_history_matches(
-                self.snapshot
-                    .blocks
-                    .iter()
-                    .rev()
-                    .filter(|block| !block.flags.private_submission)
-                    .map(|block| history_draft_command(&block.command))
-                    .chain(hot_host_history)
-                    .chain(self.external_prompt_history.iter().cloned()),
-                &current,
-            );
-            // Local Up/Down remains pane-oriented. SSH Up/Down additionally consumes the
-            // bounded hot cache for this exact `ssh:<host-id>` template, so commands from
-            // sibling tabs become visible immediately without leaking local/other-host history.
-            // The prefetched persistent/remote-shell list covers reopen and cold-start cases.
+            let hot_tab_history = if remote {
+                Vec::new()
+            } else {
+                self.services
+                    .history
+                    .hot_candidates_for_tab_lineage("", 500, self.tab_lineage_id)
+                    .into_iter()
+                    .map(|entry| history_draft_command(&entry.command))
+                    .collect::<Vec<_>>()
+            };
+            let block_history = self
+                .snapshot
+                .blocks
+                .iter()
+                .rev()
+                .filter(|block| !block.flags.private_submission)
+                .map(|block| history_draft_command(&block.command));
+            let values = if remote {
+                prompt_history_matches(
+                    block_history
+                        .chain(hot_host_history)
+                        .chain(self.external_prompt_history.iter().cloned()),
+                    &current,
+                )
+            } else {
+                prompt_history_matches(
+                    hot_tab_history
+                        .into_iter()
+                        .chain(block_history)
+                        .chain(self.external_prompt_history.iter().cloned()),
+                    &current,
+                )
+            };
             if values.is_empty() {
                 return;
             }

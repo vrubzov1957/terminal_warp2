@@ -409,6 +409,7 @@ fn layout_pane(pane_key: &str, title: &str, cwd: &Path) -> LayoutPane {
         title: title.to_owned(),
         kind: LayoutPaneKind::Shell,
         cwd: Some(cwd.display().to_string()),
+        git_review_root: None,
     }
 }
 

@@ -181,6 +181,10 @@ pub struct PaneInfo {
     pub title: Option<String>,
     #[serde(default)]
     pub agent_status: Option<AgentStatus>,
+    /// Full command line of the pane's newest running block. Lets a restarted GUI show the
+    /// running program name and tab activity for dormant tabs without attaching to the pane.
+    #[serde(default)]
+    pub running_command: Option<String>,
     pub shell_family: ShellFamily,
     pub shell_runtime: ShellRuntime,
     pub dimensions: TerminalDimensions,

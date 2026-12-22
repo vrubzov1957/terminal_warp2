@@ -620,6 +620,36 @@ impl HistoryService {
             })
     }
 
+    /// Returns bounded in-memory candidates for one tab lineage.
+    ///
+    /// Every pane of a tab shares one `tab_lineage_id`, so Up/Down in a split pane can show
+    /// commands entered in sibling panes immediately, without reading global shell history.
+    #[must_use]
+    pub fn hot_candidates_for_tab_lineage(
+        &self,
+        prefix: &str,
+        limit: usize,
+        tab_lineage_id: TabLineageId,
+    ) -> Vec<HistoryEntry> {
+        self.inner
+            .cache
+            .read()
+            .search_filtered(&HistorySearchRequest {
+                request_generation: 0,
+                query: prefix.to_owned(),
+                cwd: None,
+                git_root: None,
+                project_workspace_id: None,
+                session_template_id: None,
+                session_id: None,
+                tab_lineage_id: Some(tab_lineage_id),
+                remote_context: None,
+                failures_only: false,
+                user_commands_only: true,
+                limit: limit.min(500),
+            })
+    }
+
     #[must_use]
     pub fn command_is_safe_for_context(&self, command: &str) -> bool {
         !command.trim().is_empty()
@@ -2828,6 +2858,61 @@ mod tests {
         });
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].command, "apt update");
+    }
+
+    #[test]
+    fn tab_lineage_scopes_sqlite_and_hot_cache_history() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        let tab_a = TabLineageId::new();
+        let tab_b = TabLineageId::new();
+        let mut first = draft("cargo test");
+        first.tab_lineage_id = tab_a;
+        let mut second = draft("cargo test");
+        second.tab_lineage_id = tab_a;
+        let mut other = draft("git status");
+        other.tab_lineage_id = tab_b;
+        for entry in [&first, &second, &other] {
+            record_entry(
+                Some(&mut connection),
+                &HistoryConfig::default(),
+                entry,
+                &cache,
+            )
+            .expect("record");
+        }
+        let entries = search_sqlite(
+            &connection,
+            &HistorySearchRequest {
+                tab_lineage_id: Some(tab_a),
+                user_commands_only: true,
+                ..HistorySearchRequest::default()
+            },
+        )
+        .expect("tab search");
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.command == "cargo test"));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.tab_lineage_id == Some(tab_a))
+        );
+        let cached = cache.read().search_filtered(&HistorySearchRequest {
+            tab_lineage_id: Some(tab_a),
+            user_commands_only: true,
+            limit: 500,
+            ..HistorySearchRequest::default()
+        });
+        assert_eq!(cached.len(), 2);
+        assert!(
+            cached
+                .iter()
+                .all(|entry| entry.tab_lineage_id == Some(tab_a))
+        );
+        assert!(cached.iter().all(|entry| entry.command == "cargo test"));
     }
 
     #[test]

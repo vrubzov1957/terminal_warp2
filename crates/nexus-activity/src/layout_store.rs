@@ -253,6 +253,10 @@ fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
                 }
                 PersistedPaneKind::Ssh { .. } => None,
             },
+            git_review_root: pane
+                .git_review_root
+                .as_ref()
+                .map(|root| root.display().to_string()),
         })
         .collect();
     if panes.is_empty() && !tab.pane_key.is_empty() {
@@ -261,6 +265,7 @@ fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
             title: tab.title.clone(),
             kind: LayoutPaneKind::Shell,
             cwd: None,
+            git_review_root: None,
         });
     }
     let split = tab
@@ -393,6 +398,10 @@ pub fn persisted_from_layout(
                 .as_deref()
                 .or_else(|| tab.panes.first().map(|pane| pane.pane_key.as_str()));
             let focused_archive = focused_key.and_then(|key| archive_panes.get(key).copied());
+            let tab_lineage_id = tab.tab_lineage_id.unwrap_or_else(|| {
+                focused_archive
+                    .map_or_else(nexus_domain::TabLineageId::new, |pane| pane.tab_lineage_id)
+            });
             let mut pane_index = std::collections::HashMap::new();
             let panes = tab
                 .panes
@@ -414,12 +423,17 @@ pub fn persisted_from_layout(
                         } else {
                             pane.title.clone()
                         },
-                        tab_lineage_id: archived
-                            .map_or_else(nexus_domain::TabLineageId::new, |pane| {
-                                pane.tab_lineage_id
-                            }),
+                        // One tab lineage is shared by every split leaf so Up/Down history in a
+                        // sibling pane covers the whole tab, including old archives whose split
+                        // leaves accidentally received separate lineages.
+                        tab_lineage_id,
                         draft: archived.map_or_else(String::new, |pane| pane.draft.clone()),
                         snapshot,
+                        git_review_root: pane
+                            .git_review_root
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .or_else(|| archived.and_then(|pane| pane.git_review_root.clone())),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -431,10 +445,6 @@ pub fn persisted_from_layout(
                 .as_ref()
                 .and_then(|split| persisted_split_from_layout(split, &pane_index));
             let primary = panes.get(focused_pane);
-            let tab_lineage_id = tab.tab_lineage_id.unwrap_or_else(|| {
-                focused_archive
-                    .map_or_else(nexus_domain::TabLineageId::new, |pane| pane.tab_lineage_id)
-            });
             session_tabs.entry(session.id).or_default().push(tab.id);
             tabs.push(PersistedTabState {
                 tab_id: tab.id,
@@ -624,6 +634,7 @@ mod tests {
                     title: "shell".to_owned(),
                     kind: LayoutPaneKind::Shell,
                     cwd: Some("/tmp".to_owned()),
+                    git_review_root: None,
                 },
                 focus: true,
             })
@@ -705,6 +716,7 @@ mod tests {
                 tab_lineage_id: tab.tab_lineage_id,
                 draft: String::new(),
                 snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+                git_review_root: None,
             });
         }
         state.tabs.push(tab);
@@ -756,6 +768,7 @@ mod tests {
             tab_lineage_id: nexus_domain::TabLineageId::new(),
             draft: String::new(),
             snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            git_review_root: None,
         };
         archived_pane.snapshot.cwd = Some(PathBuf::from("/tmp/current"));
         archived_pane.snapshot.cwd_is_remote = false;
@@ -795,5 +808,76 @@ mod tests {
             &restored.pane_kind,
             crate::PersistedPaneKind::Local { cwd } if cwd == Path::new("/tmp/current")
         ));
+    }
+
+    #[test]
+    fn persisted_layout_unifies_tab_lineage_and_keeps_git_review_root() {
+        let mut layout = seed_layout();
+        let session_id = layout.sessions[0].id;
+        let tab = &mut layout.sessions[0].tabs[0];
+        let lineage = nexus_domain::TabLineageId::new();
+        tab.tab_lineage_id = Some(lineage);
+        tab.panes[0].git_review_root = Some("/tmp/review-repo".to_owned());
+        let archived_a = nexus_domain::TabLineageId::new();
+        let mut archive = PersistedWorkspaceState::default();
+        archive
+            .sessions
+            .push(crate::PersistedSessionState::legacy(vec![tab.id]));
+        archive.sessions[0].id = session_id.to_string();
+        let panes = tab
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| crate::PersistedPaneState {
+                pane_kind: PersistedPaneKind::Local {
+                    cwd: PathBuf::from("/tmp"),
+                },
+                pane_key: pane.pane_key.clone(),
+                title: pane.title.clone(),
+                tab_lineage_id: {
+                    let _ = index;
+                    archived_a
+                },
+                draft: String::new(),
+                snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+                git_review_root: None,
+            })
+            .collect();
+        archive.tabs.push(crate::PersistedTabState {
+            tab_id: tab.id,
+            tab_lineage_id: lineage,
+            pane_key: tab.panes[0].pane_key.clone(),
+            title: tab.title.clone(),
+            pinned: false,
+            color: tab.color.clone(),
+            pane_kind: PersistedPaneKind::Local {
+                cwd: PathBuf::from("/tmp"),
+            },
+            draft: String::new(),
+            snapshot: nexus_domain::ProjectionSnapshot::empty(nexus_domain::PaneId::new()),
+            panes,
+            split: None,
+            focused_pane: 0,
+            session_id: Some(session_id.to_string()),
+            floating: None,
+        });
+        let merged = persisted_from_layout(&layout, &archive);
+        assert!(
+            merged.tabs[0]
+                .panes
+                .iter()
+                .all(|pane| pane.tab_lineage_id == lineage)
+        );
+        assert_eq!(
+            merged.tabs[0].panes[0].git_review_root.as_deref(),
+            Some(Path::new("/tmp/review-repo"))
+        );
+        let round_trip = layout_from_persisted(&merged);
+        assert_eq!(
+            round_trip.sessions[0].tabs[0].panes[0]
+                .git_review_root
+                .as_deref(),
+            Some("/tmp/review-repo")
+        );
     }
 }

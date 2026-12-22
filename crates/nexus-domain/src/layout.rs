@@ -115,6 +115,11 @@ pub struct LayoutPane {
     pub kind: LayoutPaneKind,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Repository root while this pane shows the built-in Git Review surface. The pane stays a
+    /// normal local shell; this marker lets a restarted GUI/daemon restore the visible review
+    /// from persisted layout even after the shell process is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_review_root: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +295,12 @@ pub enum LayoutCommand {
         pane_key: String,
         #[serde(default)]
         cwd: Option<String>,
+    },
+    /// Persist whether the pane is the Git Review surface, and for which repository root.
+    SetPaneGitReview {
+        pane_key: String,
+        #[serde(default)]
+        repository_root: Option<String>,
     },
 }
 
@@ -841,6 +852,23 @@ impl WorkspaceLayout {
                     pane_key: Some(pane_key),
                 })
             }
+            LayoutCommand::SetPaneGitReview {
+                pane_key,
+                repository_root,
+            } => {
+                let (session_id, tab_id, index) = self
+                    .locate_pane(&pane_key)
+                    .ok_or(LayoutError::UnknownPane(pane_key.clone()))?;
+                let tab = self.tab_mut(session_id, tab_id)?;
+                if let Some(pane) = tab.panes.get_mut(index) {
+                    pane.git_review_root = repository_root;
+                }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    pane_key: Some(pane_key),
+                })
+            }
         }
     }
 
@@ -1330,6 +1358,7 @@ mod tests {
             title: key.to_owned(),
             kind: LayoutPaneKind::Shell,
             cwd: None,
+            git_review_root: None,
         }
     }
 
@@ -1390,6 +1419,39 @@ mod tests {
         let decoded: WorkspaceLayout = serde_json::from_str(&json).unwrap();
         decoded.validate().unwrap();
         assert_eq!(decoded, layout);
+    }
+
+    #[test]
+    fn git_review_marker_round_trips_and_clears() {
+        let (mut layout, left, _) = seed_split();
+        layout
+            .apply(LayoutCommand::SetPaneGitReview {
+                pane_key: left.clone(),
+                repository_root: Some("/tmp/review-repo".to_owned()),
+            })
+            .unwrap();
+        let root = layout.sessions[0].tabs[0]
+            .panes
+            .iter()
+            .find(|pane| pane.pane_key == left)
+            .and_then(|pane| pane.git_review_root.clone());
+        assert_eq!(root.as_deref(), Some("/tmp/review-repo"));
+        let json = serde_json::to_string(&layout).unwrap();
+        let decoded: WorkspaceLayout = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, layout);
+        layout
+            .apply(LayoutCommand::SetPaneGitReview {
+                pane_key: left.clone(),
+                repository_root: None,
+            })
+            .unwrap();
+        assert!(
+            layout.sessions[0].tabs[0]
+                .panes
+                .iter()
+                .find(|pane| pane.pane_key == left)
+                .is_some_and(|pane| pane.git_review_root.is_none())
+        );
     }
 
     #[test]

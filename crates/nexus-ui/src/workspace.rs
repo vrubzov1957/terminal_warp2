@@ -1677,6 +1677,20 @@ impl Tab {
             .agent_status()
             .map(|status| status.state)
             .filter(|state| *state != AgentState::Idle);
+        if self.dormant.is_some() {
+            // A dormant placeholder is not attached, so its live running count and any other
+            // agent state come from the daemon status poll instead of snapshot blocks.
+            let pane = self.active_pane().read(cx);
+            let (running_panes, any_agent) = pane.dormant_live_summary().unwrap_or((0, None));
+            let agent_state =
+                focused_state.or_else(|| any_agent.filter(|state| *state != AgentState::Idle));
+            let activity = if running_panes > 0 {
+                TabActivity::Running
+            } else {
+                TabActivity::Idle
+            };
+            return (activity, running_panes, agent_state);
+        }
         let mut running_panes = 0usize;
         let mut failed = false;
         let mut succeeded = false;
@@ -1905,6 +1919,7 @@ pub struct WorkspaceView {
     pending_reopen: Option<ClosedTab>,
     pending_persisted_activation: Option<PendingPersistedActivation>,
     topology_clock_running: bool,
+    daemon_status_clock_running: bool,
     last_topology_signature: u64,
     /// Daemon layout mirror. `layout_base` is the last revision this window observed; local
     /// topology changes are diffed against it and sent as one atomic command batch.
@@ -3141,6 +3156,8 @@ impl WorkspaceView {
                     state.draft.clone(),
                     state.tab_lineage_id,
                     restored_context,
+                    (!state.pane_key.is_empty()).then(|| state.pane_key.clone()),
+                    state.focused_git_review_root().cloned(),
                 )
             });
             let ssh_host_id = match &state.pane_kind {
@@ -3184,6 +3201,7 @@ impl WorkspaceView {
                         config.clone(),
                         Arc::clone(&services),
                         directory,
+                        TabLineageId::new(),
                     )
                 }),
                 None => {
@@ -3430,6 +3448,7 @@ impl WorkspaceView {
             pending_reopen: None,
             pending_persisted_activation: None,
             topology_clock_running: false,
+            daemon_status_clock_running: false,
             last_topology_signature: 0,
             layout_events,
             layout_base: layout_result.as_ref().map(|result| result.layout.clone()),
@@ -3703,6 +3722,7 @@ impl WorkspaceView {
         #[cfg(feature = "mascot")]
         view.ensure_mascot_clock(window, cx);
         view.ensure_topology_clock(window, cx);
+        view.ensure_daemon_status_clock(window, cx);
 
         // A directory request *adds* its tab to the restored set. Explorer opening a folder (or a
         // shortcut doing the same) must never cost the user the sessions they had open; the tab is
@@ -4087,6 +4107,124 @@ impl WorkspaceView {
     #[cfg(not(feature = "mascot"))]
     #[allow(clippy::unused_self)]
     fn ensure_mascot_clock(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn has_dormant_tabs(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.dormant.is_some())
+    }
+
+    /// Poll the local daemon for live pane activity while any restored tab is dormant.
+    ///
+    /// Dormant tabs are not attached, so without this poll their tab strip would show idle
+    /// state and the folder name until the user visited them. The request runs on a background
+    /// executor; only the resulting summary touches the UI thread.
+    fn ensure_daemon_status_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.daemon_status_clock_running || !self.layout_sync_enabled {
+            return;
+        }
+        let Some(client) = self.services.daemon_client() else {
+            return;
+        };
+        self.daemon_status_clock_running = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let need = this
+                    .update_in(cx, |this, _, _| this.has_dormant_tabs())
+                    .unwrap_or(false);
+                if !need {
+                    continue;
+                }
+                let query = client.clone();
+                let panes = cx
+                    .background_executor()
+                    .spawn(async move { query.list_panes().ok() })
+                    .await;
+                let Some(panes) = panes else {
+                    continue;
+                };
+                let keep = this
+                    .update_in(cx, |this, _, cx| {
+                        this.apply_daemon_pane_status(&panes, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    /// Copy the daemon's live running command, agent state and running pane count into dormant
+    /// placeholder panes so inactive tabs render the same status as attached panes.
+    fn apply_daemon_pane_status(&mut self, panes: &[nexus_ipc::PaneInfo], cx: &mut Context<Self>) {
+        let by_key: HashMap<&str, &nexus_ipc::PaneInfo> = panes
+            .iter()
+            .map(|pane| (pane.pane_key.as_str(), pane))
+            .collect();
+        let mut any_changed = false;
+        for tab in &self.tabs {
+            let Some(state) = &tab.dormant else {
+                continue;
+            };
+            let keys: Vec<&str> = if state.panes.is_empty() {
+                vec![state.pane_key.as_str()]
+            } else {
+                state
+                    .panes
+                    .iter()
+                    .map(|pane| pane.pane_key.as_str())
+                    .collect()
+            };
+            let focused_key = if state.panes.is_empty() {
+                state.pane_key.as_str()
+            } else {
+                state
+                    .panes
+                    .get(state.focused_pane)
+                    .map_or(state.pane_key.as_str(), |pane| pane.pane_key.as_str())
+            };
+            let running_panes = keys
+                .iter()
+                .filter(|key| {
+                    by_key
+                        .get(**key)
+                        .is_some_and(|pane| pane.running_command.is_some())
+                })
+                .count();
+            let focused = by_key.get(focused_key).copied();
+            let running_command = focused.and_then(|pane| pane.running_command.clone());
+            let agent_status = focused.and_then(|pane| pane.agent_status.clone());
+            let cwd = focused.and_then(|pane| pane.cwd.clone());
+            let any_agent = keys.iter().find_map(|key| {
+                by_key
+                    .get(*key)
+                    .and_then(|pane| pane.agent_status.as_ref())
+                    .map(|status| status.state)
+                    .filter(|state| *state != AgentState::Idle)
+            });
+            let changed = tab.active_pane().update(cx, |pane, cx| {
+                let changed = pane.apply_daemon_live_status(
+                    running_command,
+                    agent_status,
+                    cwd,
+                    running_panes,
+                    any_agent,
+                );
+                if changed {
+                    cx.notify();
+                }
+                changed
+            });
+            any_changed |= changed;
+        }
+        if any_changed {
+            cx.notify();
+        }
+    }
 
     fn ensure_topology_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.topology_clock_running {
@@ -4522,6 +4660,7 @@ impl WorkspaceView {
 
         let mut ids: HashMap<String, PaneId> = HashMap::new();
         let mut entities: HashMap<String, Entity<PaneView>> = HashMap::new();
+        let lineage = tab_layout.tab_lineage_id.unwrap_or_default();
         for (index, pane_layout) in tab_layout.panes.iter().enumerate() {
             ids.insert(pane_layout.pane_key.clone(), PaneId((index + 1) as u64));
             if let Some(entity) = existing.get(&pane_layout.pane_key) {
@@ -4540,7 +4679,6 @@ impl WorkspaceView {
                 previous_cwd: Some(cwd.clone()),
                 command_count: 0,
             };
-            let lineage = tab_layout.tab_lineage_id.unwrap_or_default();
             let entity = cx.new(|cx| {
                 PaneView::new_restored_local(
                     window,
@@ -4553,6 +4691,15 @@ impl WorkspaceView {
                     Some(pane_layout.pane_key.clone()),
                 )
             });
+            if let Some(root) = pane_layout
+                .git_review_root
+                .as_deref()
+                .filter(|root| !root.trim().is_empty())
+            {
+                entity.update(cx, |pane, cx| {
+                    pane.restore_git_review(PathBuf::from(root), window, cx);
+                });
+            }
             entities.insert(pane_layout.pane_key.clone(), entity);
         }
 
@@ -4638,6 +4785,8 @@ impl WorkspaceView {
                 state.draft.clone(),
                 state.tab_lineage_id,
                 context,
+                (!state.pane_key.is_empty()).then(|| state.pane_key.clone()),
+                state.focused_git_review_root().cloned(),
             )
         });
         let (ssh_host_id, project_workspace_id) = adopted_tab_identity(tab_layout);
@@ -4725,6 +4874,9 @@ impl WorkspaceView {
                         title,
                         kind: layout_pane_kind(pane),
                         cwd: Some(pane.current_cwd().display().to_string()),
+                        git_review_root: pane
+                            .git_review_root()
+                            .map(|root| root.display().to_string()),
                     });
                     keys.insert(pane_id, key);
                 }
@@ -4836,10 +4988,13 @@ impl WorkspaceView {
             }
             if let Some(dormant) = &tab.dormant {
                 dormant.snapshot.generation.hash(&mut hasher);
+                dormant.focused_git_review_root().hash(&mut hasher);
                 true.hash(&mut hasher);
             } else {
                 for (_, pane) in tab.panes() {
-                    pane.read(cx).persistence_generation().hash(&mut hasher);
+                    let pane = pane.read(cx);
+                    pane.persistence_generation().hash(&mut hasher);
+                    pane.git_review_root().hash(&mut hasher);
                 }
                 false.hash(&mut hasher);
             }
@@ -4993,20 +5148,25 @@ impl WorkspaceView {
                     let mut state = dormant.clone();
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
-                    tab.active_pane()
-                        .read(cx)
-                        .pane_key()
-                        .clone_into(&mut state.pane_key);
                     tab.color.storage_name().clone_into(&mut state.color);
                     let pane = tab.active_pane().read(cx);
+                    // Keep the daemon pane key and the split/lineage/type records intact so the
+                    // next restart can match the archive to the daemon layout and restore every
+                    // pane's history, draft and Git Review marker.
+                    if state.pane_key.is_empty() {
+                        pane.pane_key().clone_into(&mut state.pane_key);
+                    }
                     state.snapshot = pane.persisted_snapshot(
                         MAX_PERSISTED_BLOCKS_PER_TAB,
                         output_budget,
                         MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
                     );
-                    state.panes.clear();
-                    state.split = None;
-                    state.focused_pane = 0;
+                    if let Some(focused) = state.panes.get_mut(state.focused_pane) {
+                        focused.tab_lineage_id = pane.tab_lineage_id();
+                        focused.draft = pane.draft_text(cx);
+                        focused.snapshot.clone_from(&state.snapshot);
+                        focused.git_review_root = pane.git_review_root();
+                    }
                     return state;
                 }
                 let leaves = tab.panes();
@@ -5045,6 +5205,7 @@ impl WorkspaceView {
                                 pane_budget,
                                 MAX_PERSISTED_OUTPUT_LINES_PER_BLOCK,
                             ),
+                            git_review_root: pane.git_review_root(),
                         }
                     })
                     .collect();
@@ -5202,7 +5363,7 @@ impl WorkspaceView {
                                 self.config.clone(),
                                 Arc::clone(&self.services),
                                 pane_cwd,
-                                pane_state.tab_lineage_id,
+                                state.tab_lineage_id,
                                 restored_context,
                                 (!pane_state.pane_key.is_empty())
                                     .then(|| pane_state.pane_key.clone()),
@@ -5215,6 +5376,9 @@ impl WorkspaceView {
                                 window,
                                 cx,
                             );
+                            if let Some(root) = pane_state.git_review_root.clone() {
+                                pane.restore_git_review(root, window, cx);
+                            }
                         });
                         entities.push((PaneId((pane_index + 1) as u64), pane));
                     }
@@ -5259,6 +5423,9 @@ impl WorkspaceView {
                             window,
                             cx,
                         );
+                        if let Some(root) = state.focused_git_review_root().cloned() {
+                            pane.restore_git_review(root, window, cx);
+                        }
                     });
                     if let Some(tab) = self.tabs.get_mut(index) {
                         tab.group = SplitTree::new(pane);
@@ -5336,6 +5503,7 @@ impl WorkspaceView {
                 self.config.clone(),
                 Arc::clone(&self.services),
                 cwd,
+                TabLineageId::new(),
             )
         });
         let index = index.min(self.tabs.len());
@@ -6429,6 +6597,9 @@ impl WorkspaceView {
                     window,
                     cx,
                 );
+                if let Some(root) = pending.state.focused_git_review_root().cloned() {
+                    pane.restore_git_review(root, window, cx);
+                }
             });
             pane
         } else if let Some(closed) = restored.as_ref() {
@@ -6568,7 +6739,7 @@ impl WorkspaceView {
                     self.config.clone(),
                     Arc::clone(&self.services),
                     command.clone(),
-                    pane_state.tab_lineage_id,
+                    pending.state.tab_lineage_id,
                     restored_context,
                     (!pane_state.pane_key.is_empty()).then(|| pane_state.pane_key.clone()),
                 )
@@ -6609,7 +6780,7 @@ impl WorkspaceView {
                     self.config.clone(),
                     Arc::clone(&self.services),
                     plan.clone(),
-                    pane_state.tab_lineage_id,
+                    pending.state.tab_lineage_id,
                     restored_context,
                     (!pane_state.pane_key.is_empty()).then(|| pane_state.pane_key.clone()),
                 )
@@ -6621,6 +6792,9 @@ impl WorkspaceView {
                     window,
                     cx,
                 );
+                if let Some(root) = pane_state.git_review_root.clone() {
+                    pane.restore_git_review(root, window, cx);
+                }
             });
             entities.push((PaneId((pane_index + 1) as u64), pane));
         }
@@ -6756,6 +6930,7 @@ impl WorkspaceView {
                     self.config.clone(),
                     Arc::clone(&self.services),
                     command,
+                    TabLineageId::new(),
                 )
             })
         };
@@ -7104,7 +7279,15 @@ impl WorkspaceView {
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
         let pane = cx.new(|cx| {
-            PaneView::new_remote_at_cwd(window, cx, config, services, backend, PathBuf::new())
+            PaneView::new_remote_at_cwd(
+                window,
+                cx,
+                config,
+                services,
+                backend,
+                PathBuf::new(),
+                TabLineageId::new(),
+            )
         });
         let index = self.active_tab.saturating_add(1).min(self.tabs.len());
         self.tabs.insert(
@@ -9917,29 +10100,47 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<PaneView> {
-        let (command, context, cwd, backend) = {
+        let (command, context, cwd, backend, tab_lineage_id) = {
             let pane = source.read(cx);
             (
                 pane.session_command().cloned(),
                 pane.workspace_context().cloned(),
                 pane.current_cwd(),
                 pane.backend().clone(),
+                pane.tab_lineage_id(),
             )
         };
         if let (Some(command), Some(context)) = (command, context) {
             let config = self.config.clone();
             let services = Arc::clone(&self.services);
             return cx.new(|cx| {
-                PaneView::new_workspace_from_command(window, cx, config, services, command, context)
+                PaneView::new_workspace_from_command(
+                    window,
+                    cx,
+                    config,
+                    services,
+                    command,
+                    context,
+                    tab_lineage_id,
+                )
             });
         }
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
         if backend.is_remote() {
-            return cx
-                .new(|cx| PaneView::new_remote_at_cwd(window, cx, config, services, backend, cwd));
+            return cx.new(|cx| {
+                PaneView::new_remote_at_cwd(
+                    window,
+                    cx,
+                    config,
+                    services,
+                    backend,
+                    cwd,
+                    tab_lineage_id,
+                )
+            });
         }
-        cx.new(|cx| PaneView::new_local_at_cwd(window, cx, config, services, cwd))
+        cx.new(|cx| PaneView::new_local_at_cwd(window, cx, config, services, cwd, tab_lineage_id))
     }
 
     /// Reconnect one failed/offline SSH leaf in place, keeping its tree position and id.
@@ -10017,6 +10218,12 @@ impl WorkspaceView {
                 return;
             }
         };
+        let lineage = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.group.pane(pane_id))
+            .map_or_else(TabLineageId::new, |pane| pane.read(cx).tab_lineage_id());
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -10030,8 +10237,9 @@ impl WorkspaceView {
                         this.ssh_connection_status
                             .insert(connection_key.clone(), ConnectionStatus::Connected);
                         this.ssh_connection_detail.remove(&connection_key);
-                        let pane =
-                            cx.new(|cx| PaneView::new_ssh(window, cx, config, services, command));
+                        let pane = cx.new(|cx| {
+                            PaneView::new_ssh(window, cx, config, services, command, lineage)
+                        });
                         if !this.replace_pane_entity(tab_id, pane_id, pane, window, cx) {
                             this.settings_notice = Some(
                                 "The pane closed before the new connection was ready.".to_owned(),
@@ -10131,6 +10339,12 @@ impl WorkspaceView {
                 return;
             }
         };
+        let lineage = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.group.pane(target))
+            .map_or_else(TabLineageId::new, |pane| pane.read(cx).tab_lineage_id());
         let config = self.config.clone();
         let services = Arc::clone(&self.services);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -10149,8 +10363,9 @@ impl WorkspaceView {
                         // forever even after the new channel is live.
                         this.ssh_status.insert(host_id, ConnectionStatus::Connected);
                         this.ssh_status_detail.remove(&host_id);
-                        let pane =
-                            cx.new(|cx| PaneView::new_ssh(window, cx, config, services, command));
+                        let pane = cx.new(|cx| {
+                            PaneView::new_ssh(window, cx, config, services, command, lineage)
+                        });
                         this.insert_split_pane(tab_id, target, axis, pane, window, cx);
                     }
                     Ok(Err(error)) => {
@@ -28349,12 +28564,14 @@ mod tests {
                     title: "left".to_owned(),
                     kind: LayoutPaneKind::Shell,
                     cwd: Some("/tmp".to_owned()),
+                    git_review_root: None,
                 },
                 LayoutPane {
                     pane_key: "right".to_owned(),
                     title: "right".to_owned(),
                     kind: LayoutPaneKind::Shell,
                     cwd: Some("/tmp".to_owned()),
+                    git_review_root: None,
                 },
             ],
             split: Some(LayoutSplit::Axis {
@@ -29302,6 +29519,7 @@ mod tests {
                     tab_lineage_id: TabLineageId::new(),
                     draft: String::new(),
                     snapshot: ProjectionSnapshot::empty(DomainPaneId::new()),
+                    git_review_root: None,
                 })
                 .collect(),
             split: None,

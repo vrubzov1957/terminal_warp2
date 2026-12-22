@@ -160,6 +160,13 @@ impl PaneHost {
     fn pane_info(&self) -> PaneInfo {
         let meta = self.meta.read().clone();
         let snapshot = self.latest_snapshot.read().clone();
+        let running_command = snapshot
+            .blocks
+            .iter()
+            .rev()
+            .find(|block| block.is_running())
+            .map(|block| block.command.trim().to_owned())
+            .filter(|command| !command.is_empty());
         let dimensions = *self.dimensions.read();
         PaneInfo {
             pane_key: self.key.clone(),
@@ -170,6 +177,7 @@ impl PaneHost {
             cwd: snapshot.cwd.clone(),
             title: snapshot.title.clone(),
             agent_status: snapshot.agent_status.clone(),
+            running_command,
             shell_family: self.shell_family,
             shell_runtime: self.shell_runtime,
             dimensions,
