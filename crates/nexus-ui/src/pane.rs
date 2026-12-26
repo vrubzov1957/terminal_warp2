@@ -5424,6 +5424,10 @@ pub struct PaneView {
     /// Window-space bounds of the diff body, recorded by a prepaint canvas and used to translate
     /// pointer positions into row/column selection points.
     git_review_body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Window-space bounds of the Git Review overlay root, recorded by a prepaint canvas. The
+    /// context menu is a child of the overlay, so this is the authority for converting the
+    /// window-space mouse-down anchor to menu-local space and clamping the menu inside the pane.
+    git_review_overlay_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     workspace_search_review: Option<WorkspaceSearchReviewState>,
     last_catalog_generation: u64,
     last_git_completed_block: Option<BlockId>,
@@ -6331,6 +6335,7 @@ impl PaneView {
             git_review_pending_click: None,
             git_review_hover_link: false,
             git_review_body_bounds: Rc::new(Cell::new(None)),
+            git_review_overlay_bounds: Rc::new(Cell::new(None)),
             workspace_search_review: None,
             last_catalog_generation: 0,
             last_git_completed_block: None,
@@ -11194,6 +11199,7 @@ impl PaneView {
         self.git_review_pending_click = None;
         self.git_review_hover_link = false;
         self.git_review_body_bounds.set(None);
+        self.git_review_overlay_bounds.set(None);
         self.focus_prompt(window, cx);
         cx.notify();
     }
@@ -23323,46 +23329,32 @@ impl PaneView {
     fn render_git_review_context_menu(
         &self,
         anchor: Point<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bounds = self.content_bounds.get().unwrap_or_else(|| gpui::Bounds {
-            origin: Point {
-                x: px(0.0),
-                y: px(0.0),
-            },
-            size: gpui::size(px(360.0), px(480.0)),
+        // The menu is a child of the Git Review overlay, not of the timeline. The timeline's
+        // `content_bounds` is not painted while the review is open (and is absent on a restored
+        // review pane), so using it placed the menu away from the click. The overlay records its
+        // own bounds every frame; the viewport is only a fallback for the frame before first paint.
+        let bounds = self.git_review_overlay_bounds.get().unwrap_or_else(|| {
+            let viewport = window.viewport_size();
+            gpui::Bounds {
+                origin: Point {
+                    x: px(0.0),
+                    y: px(0.0),
+                },
+                size: gpui::size(viewport.width, viewport.height),
+            }
         });
         let menu_width = px(190.0);
         let margin = px(6.0);
         let menu_height = px(2.0 * 34.0 + 8.0);
-        let local = anchor - bounds.origin;
-        let right_x = local.x + margin;
-        let requested_x = if right_x + menu_width <= bounds.size.width - margin {
-            right_x
-        } else {
-            local.x - menu_width - margin
-        };
-        let below_y = local.y + margin;
-        let requested_y = if below_y + menu_height <= bounds.size.height - margin {
-            below_y
-        } else {
-            local.y - menu_height - margin
-        };
-        let menu_x = clamp_pixels(
-            requested_x,
-            margin,
-            pixels_max(margin, bounds.size.width - menu_width - margin),
-        );
-        let menu_y = clamp_pixels(
-            requested_y,
-            margin,
-            pixels_max(margin, bounds.size.height - menu_height - margin),
-        );
+        let origin = context_menu_origin(anchor, bounds, menu_width, menu_height, margin);
         div()
             .id("git-review-context-menu")
             .absolute()
-            .left(menu_x)
-            .top(menu_y)
+            .left(origin.x)
+            .top(origin.y)
             .w(menu_width)
             .rounded_lg()
             .border_1()
@@ -23404,7 +23396,7 @@ impl PaneView {
             .into_any_element()
     }
 
-    fn render_git_review(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_git_review(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loading = self.git_review_loading;
         let error = self.git_review_error.clone();
         let snapshot = self.git_review_snapshot.clone();
@@ -23714,6 +23706,15 @@ impl PaneView {
             .flex()
             .flex_col()
             .bg(Palette::background())
+            .child({
+                let bounds_sink = Rc::clone(&self.git_review_overlay_bounds);
+                canvas(
+                    move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .child(
                 div()
                     .flex()
@@ -23796,7 +23797,7 @@ impl PaneView {
                 )
             })
             .when_some(self.git_review_menu, |this, anchor| {
-                this.child(self.render_git_review_context_menu(anchor, cx))
+                this.child(self.render_git_review_context_menu(anchor, window, cx))
             })
     }
 }
@@ -27960,6 +27961,39 @@ fn clamp_pixels(value: Pixels, minimum: Pixels, maximum: Pixels) -> Pixels {
     } else {
         value
     }
+}
+
+/// Local top-left for a context menu anchored at a window-space pointer position.
+///
+/// `container` is the menu parent's window-space bounds (the overlay root). The menu opens just
+/// right/below the click, flips left/above when that would overflow, and is clamped inside the
+/// container with `margin` on every side. A menu larger than the container starts at `margin`.
+fn context_menu_origin(
+    anchor: Point<Pixels>,
+    container: Bounds<Pixels>,
+    menu_width: Pixels,
+    menu_height: Pixels,
+    margin: Pixels,
+) -> Point<Pixels> {
+    let local = anchor - container.origin;
+    let right_x = local.x + margin;
+    let requested_x = if right_x + menu_width <= container.size.width - margin {
+        right_x
+    } else {
+        local.x - menu_width - margin
+    };
+    let below_y = local.y + margin;
+    let requested_y = if below_y + menu_height <= container.size.height - margin {
+        below_y
+    } else {
+        local.y - menu_height - margin
+    };
+    let max_x = pixels_max(margin, container.size.width - menu_width - margin);
+    let max_y = pixels_max(margin, container.size.height - menu_height - margin);
+    point(
+        clamp_pixels(requested_x, margin, max_x),
+        clamp_pixels(requested_y, margin, max_y),
+    )
 }
 
 fn pixels_max(left: Pixels, right: Pixels) -> Pixels {
@@ -36111,6 +36145,59 @@ mod tests {
         );
         assert_eq!(super::git_review_sub_range(3..9, 2, 6), Some(1..4));
         assert_eq!(super::git_review_sub_range(7..9, 2, 6), None);
+    }
+
+    /// Iteration 181: the Git Review context menu is placed next to the window-space click
+    /// converted into the overlay's local space (so a split/restored pane is handled too), flips
+    /// left/above at an edge, and is clamped inside the overlay so it stays on screen.
+    #[test]
+    fn context_menu_origin_tracks_the_click_and_clamps_inside_the_overlay() {
+        let overlay = Bounds {
+            origin: point(px(400.0), px(120.0)),
+            size: size(px(600.0), px(400.0)),
+        };
+        let width = px(190.0);
+        let height = px(76.0);
+        let margin = px(6.0);
+        // Well inside the pane: just right/below the click, in overlay-local pixels.
+        assert_eq!(
+            super::context_menu_origin(point(px(520.0), px(240.0)), overlay, width, height, margin),
+            point(px(126.0), px(126.0))
+        );
+        // Near the right and bottom edges: flips left and above instead of overflowing.
+        assert_eq!(
+            super::context_menu_origin(point(px(975.0), px(495.0)), overlay, width, height, margin),
+            point(px(379.0), px(293.0))
+        );
+        // A click at the top-left corner stays at the margin.
+        assert_eq!(
+            super::context_menu_origin(point(px(400.0), px(120.0)), overlay, width, height, margin),
+            point(px(6.0), px(6.0))
+        );
+        // A different overlay origin (split pane) is still converted to local space.
+        let right_pane = Bounds {
+            origin: point(px(1000.0), px(300.0)),
+            size: size(px(600.0), px(400.0)),
+        };
+        assert_eq!(
+            super::context_menu_origin(
+                point(px(1380.0), px(480.0)),
+                right_pane,
+                width,
+                height,
+                margin
+            ),
+            point(px(386.0), px(186.0))
+        );
+        // Even a viewport smaller than the menu clamps to the margin rather than a negative edge.
+        let tiny = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(120.0), px(50.0)),
+        };
+        assert_eq!(
+            super::context_menu_origin(point(px(80.0), px(30.0)), tiny, width, height, margin),
+            point(px(6.0), px(6.0))
+        );
     }
 
     #[test]

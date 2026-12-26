@@ -1,3 +1,13 @@
+# Iteration 181 — Git Review context menu opens at the mouse press position
+
+- **Product version 0.1.181.** `[workspace.package].version` in `Cargo.toml` and the workspace
+  entries in `Cargo.lock` advance from `0.1.159` to `0.1.181`, per the user request.
+- **Git Review right-click menu position.** The Copy / Select all menu now anchors to the Git Review
+  overlay's own bounds instead of the timeline's stale `content_bounds`: it opens next to the
+  window-space mouse-down point, converts to overlay-local pixels for split/restored panes, flips
+  left/above at an edge, and clamps inside the pane with a margin so it never extends past the
+  screen edge. Shared pure helper `context_menu_origin` with unit tests; ADR-0108.
+
 # Iteration 180 — Restored tab status, persisted Git Review pane, tab-scoped prompt history
 
 - **Inactive restored tabs show live status with a running daemon.** The daemon `PaneInfo` now
