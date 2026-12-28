@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Evaluate the shipped compact action router against reviewed command-tip regressions."""
+
 from __future__ import annotations
 
 import json

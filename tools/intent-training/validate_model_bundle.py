@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Validate committed pre-Cactus model hashes, exact dense-matrix size and total size budget."""
+
 from __future__ import annotations
 
 import hashlib
@@ -58,8 +59,12 @@ def main() -> None:
     if bundle.get("total_artifact_bytes", total) != total:
         raise SystemExit("model-bundle total_artifact_bytes mismatch")
     if total > TOTAL_MODEL_BUDGET:
-        raise SystemExit(f"pre-Cactus model bundle exceeds {TOTAL_MODEL_BUDGET} byte budget: {total}")
-    print(f"pre-Cactus artifact bundle: {total} bytes / {total / (1024 * 1024):.3f} MiB (budget 4 MiB)")
+        raise SystemExit(
+            f"pre-Cactus model bundle exceeds {TOTAL_MODEL_BUDGET} byte budget: {total}"
+        )
+    print(
+        f"pre-Cactus artifact bundle: {total} bytes / {total / (1024 * 1024):.3f} MiB (budget 4 MiB)"
+    )
 
 
 if __name__ == "__main__":

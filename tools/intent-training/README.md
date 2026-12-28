@@ -18,9 +18,11 @@ Release-модели под `assets/intent/` **должны быть заком�
 
 В Git/result archive **не должны попадать**:
 
-- `.intent-data/` — cloned public sources, caches и generated weak corpus;
+- `.intent-data/` — полностью игнорируемый developer-кэш: cloned public sources,
+  `provenance.json`, `last-training-report.json` и generated weak corpus;
 - `tools/intent-training/.venv/` — isolated Python environment;
-- `.intent-build-*` — transactional staging после аварийно прерванного train;
+- `assets/intent/.intent-next-*` / `.intent-prev-*` — страховка на случай аварийного прерывания
+  atomic promotion (обычно удаляются сразу);
 - derived external JSONL. Даже если external weak model принят, в release продвигаются только
   model/meta/provenance artifacts; curated Nexus JSONL остаётся отдельной audited базой.
 
@@ -86,7 +88,8 @@ just intent-ml-setup-benchmark
 just intent-ml-train
 ```
 
-Pipeline выполняет в isolated `.intent-build-*` staging:
+Pipeline выполняет в изолированном staging во временной директории системы
+(`tempfile.TemporaryDirectory(prefix="nexus-intent-build-")`, не в корне репозитория):
 
 1. build Family Router dataset;
 2. build Action Router dataset;
@@ -132,8 +135,8 @@ TipGate abstention. Поэтому iteration 80 вводит:
 - transactional training и quality-gated promotion.
 
 Если external candidate не проходит quality gates, обычный `just intent-ml-train-external` пишет
-понятный `candidate rejected ... release artifacts were not modified`, сохраняет
-`.intent-data/last-training-report.json` и не оставляет испорченные `.bin` в source tree.
+понятный `candidate rejected ... release artifacts were not modified`, сохраняет отчёт в опциональном
+кэше `.intent-data/last-training-report.json` и не оставляет испорченные `.bin` в source tree.
 
 Для CI/release, где отклонение должно возвращать non-zero:
 
@@ -163,6 +166,36 @@ just intent-ml-train-locked
 
 Этот путь делает `sync_datasets.py --locked`, затем запускает transactional training из cached
 exact commits.
+
+## Жизненный цикл `.intent-data/` (кэш и пайплайны)
+
+`.intent-data/` — **не часть репозитория и не зависимость сборки/рантайма**. Это полностью
+игнорируемый Git-кэш (~550 МБ) для опционального external-эксперимента:
+
+- `sources/tldr`, `sources/fig`, `sources/nl2bash` — клоны публичных датасетов (`sync_datasets.py`);
+- `provenance.json` — точные commit'ы использованных источников (пишет `sync_datasets.py`);
+- `generated/external-actions.jsonl`, `generated/external-capabilities.json` — слабый производный
+  корпус, отобранный только по существующей reviewed-онтологии (`build_external_corpus.py`);
+- `last-training-report.json` — статус последней тренировки (`train_pipeline.py`).
+
+Кэш можно удалить в любой момент (`rm -rf .intent-data`): `cargo check/test`, `scripts/check.sh`,
+сборка релиза и установленный Nexus Terminal от него не зависят — модель подгружается из
+закоммиченных `assets/intent/`. При необходимости кэш воссоздаётся отдельным пайплайном.
+
+| Команда | Создаёт / использует `.intent-data`? | Что делает |
+|---|---|---|
+| `just intent-ml-setup` | Нет | Создаёт только `tools/intent-training/.venv` (Python 3.11) |
+| `just intent-ml-train` | **Нет** | Офлайн-тренировка из bundled curated corpora; staging в system tmp |
+| `just intent-ml-eval` | Нет | Проверяет закоммиченные `assets/intent/` |
+| `just intent-ml-train-external` | **Да, создаёт** | `sync_datasets.py` → клоны + `provenance.json` → weak corpus → transactional train |
+| `just intent-ml-train-external-strict` | **Да, создаёт** | То же, но rejection возвращает non-zero (CI/release) |
+| `just intent-ml-train-locked` | **Да, создаёт** | `sync_datasets.py --locked` (точные коммиты из `assets/intent/training/source-provenance.json`) → `--use-cached-external` |
+
+Временный staging `train_pipeline.py` создаёт в системной временной директории
+(`nexus-intent-build-*`), а не в корне репозитория; после завершения он удаляется автоматически.
+Только принятый результат атомарно продвигается в `assets/intent/` (через временные
+`.intent-next-*` / `.intent-prev-*`, которые тоже не остаются в дереве). Для проверки целостности
+закоммиченных файлов используется `just manifest-verify`, а после правок — `just manifest-refresh`.
 
 ## Как читать метрики
 

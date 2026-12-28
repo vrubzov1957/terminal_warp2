@@ -92,6 +92,9 @@ clean-recent:
 clean-full:
     cargo clean
 
+# The optional external-data cache `.intent-data/` is fully ignored and recreated on demand by
+# `just intent-ml-train-external` / `intent-ml-train-locked`; see tools/intent-training/README.md
+# ("Жизненный цикл `.intent-data/`") for the full command map and staging details.
 # Isolated developer environment for training/benchmark tooling. `uv` creates exactly one venv
 # under tools/intent-training/.venv; Nexus runtime never depends on Python or this environment.
 intent-ml-setup:
@@ -180,6 +183,14 @@ icons-check:
 # Generate bright OKLCH gradient candidates next to the shipping icon (does not replace it).
 icons-variants:
     uv run --project tools/icons python tools/icons/generate_icon_variants.py
+
+# Verify all tracked files against MANIFEST.sha256 (the manifest excludes itself).
+manifest-verify:
+    shasum -a 256 -c MANIFEST.sha256
+
+# Regenerate MANIFEST.sha256 from the tracked tree after changing committed files.
+manifest-refresh:
+    python3 scripts/refresh-manifest.py
 
 stress mode="lines":
     ./scripts/stress.sh {{mode}}

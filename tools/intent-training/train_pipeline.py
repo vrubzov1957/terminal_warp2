@@ -5,6 +5,7 @@ All model/data generation happens in an isolated staging tree. The real `assets/
 bundle is promoted only after every evaluator and model-bundle validator passes. This prevents a
 failed external weak-data experiment from poisoning the Rust build/tests with half-trained models.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -41,7 +42,9 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_training_report(*, status: str, mode: str, failed_script: str | None = None) -> None:
+def write_training_report(
+    *, status: str, mode: str, failed_script: str | None = None
+) -> None:
     TRAINING_REPORT.parent.mkdir(parents=True, exist_ok=True)
     TRAINING_REPORT.write_text(
         json.dumps(
@@ -130,8 +133,12 @@ def annotate_training_source(stage_root: Path, *, using_external: bool) -> None:
         if using_external and name == "router-v1.json":
             # The staged training JSONL contains weak external rows and is intentionally not
             # promoted into Git/result archives. Provenance + model hash are the release record.
-            payload["training_source"] = "staged external weak corpus (not redistributed)"
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            payload["training_source"] = (
+                "staged external weak corpus (not redistributed)"
+            )
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
 
 
 def promote(stage_root: Path, *, using_external: bool) -> None:
@@ -187,20 +194,27 @@ def train(args: argparse.Namespace) -> None:
         try:
             run_real("sync_datasets.py")
         except subprocess.CalledProcessError as error:
-            write_training_report(status="sync_failed", mode=mode, failed_script="sync_datasets.py")
+            write_training_report(
+                status="sync_failed", mode=mode, failed_script="sync_datasets.py"
+            )
             raise SystemExit(
                 f"[nexus-intent-ml] external dataset sync failed (exit={error.returncode}); "
                 "release models were not touched"
             ) from None
 
-    with tempfile.TemporaryDirectory(prefix=".intent-build-", dir=ROOT) as temporary:
+    # Stage in the system temp dir, never in the repository root: a crash must not leave
+    # multi-hundred-MB staging folders in the working tree. promote() copies only the
+    # distributable result into assets/intent/ on the same filesystem.
+    with tempfile.TemporaryDirectory(prefix="nexus-intent-build-") as temporary:
         stage_root = Path(temporary)
         prepare_stage(stage_root)
         current_script: str | None = None
         try:
             if using_external:
                 if not (ROOT / ".intent-data").exists():
-                    raise RuntimeError("external training requested but .intent-data cache does not exist")
+                    raise RuntimeError(
+                        "external training requested but .intent-data cache does not exist"
+                    )
                 current_script = "build_external_corpus.py"
                 run(stage_root, current_script)
 
@@ -219,7 +233,9 @@ def train(args: argparse.Namespace) -> None:
             ):
                 run(stage_root, current_script)
 
-            provenance_release = stage_root / "assets/intent/training/source-provenance.json"
+            provenance_release = (
+                stage_root / "assets/intent/training/source-provenance.json"
+            )
             if using_external:
                 if not PROVENANCE_CACHE.exists():
                     raise RuntimeError(
@@ -252,18 +268,32 @@ def train(args: argparse.Namespace) -> None:
             run(stage_root, current_script)
             promote(stage_root, using_external=using_external)
             write_training_report(status="accepted", mode=mode)
-            print("[nexus-intent-ml] candidate accepted and promoted atomically", flush=True)
-        except subprocess.CalledProcessError as error:
-            write_training_report(status="rejected_without_promotion", mode=mode, failed_script=current_script)
-            message = (
-                f"training candidate rejected by {current_script}; accepted release artifacts were not modified"
+            print(
+                "[nexus-intent-ml] candidate accepted and promoted atomically",
+                flush=True,
             )
+        except subprocess.CalledProcessError as error:
+            write_training_report(
+                status="rejected_without_promotion",
+                mode=mode,
+                failed_script=current_script,
+            )
+            message = f"training candidate rejected by {current_script}; accepted release artifacts were not modified"
             if using_external and not args.strict_external:
-                print(f"[nexus-intent-ml] {message}; external weak data was not promoted", flush=True)
+                print(
+                    f"[nexus-intent-ml] {message}; external weak data was not promoted",
+                    flush=True,
+                )
                 return
-            raise SystemExit(f"[nexus-intent-ml] {message} (exit={error.returncode})") from None
+            raise SystemExit(
+                f"[nexus-intent-ml] {message} (exit={error.returncode})"
+            ) from None
         except Exception as error:  # noqa: BLE001 - release tooling must fail closed.
-            write_training_report(status="failed_without_promotion", mode=mode, failed_script=current_script)
+            write_training_report(
+                status="failed_without_promotion",
+                mode=mode,
+                failed_script=current_script,
+            )
             raise SystemExit(
                 f"[nexus-intent-ml] training failed during {current_script or 'stage setup'}; "
                 f"accepted release artifacts were not modified: {error}"

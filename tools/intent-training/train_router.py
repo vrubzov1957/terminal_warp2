@@ -4,6 +4,7 @@
 The runtime model is a hashed Unicode char/token n-gram linear softmax classifier. It does not
 choose a final command; it only narrows the semantic family neighborhood before Needle.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -66,10 +67,16 @@ def features(text: str, dim: int = DIM) -> dict[int, float]:
 
 
 def read_jsonl(path: Path) -> list[dict[str, str]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
-def scores(weights: list[list[float]], biases: list[float], feats: dict[int, float]) -> list[float]:
+def scores(
+    weights: list[list[float]], biases: list[float], feats: dict[int, float]
+) -> list[float]:
     output = biases.copy()
     for family, row in enumerate(weights):
         output[family] += sum(row[idx] * value for idx, value in feats.items())
@@ -86,7 +93,10 @@ def softmax(values: list[float]) -> list[float]:
 def train(rows: list[dict[str, str]], epochs: int, learning_rate: float, l2: float):
     families = sorted({row["family"] for row in rows})
     family_ix = {family: index for index, family in enumerate(families)}
-    prepared = [(features(row["text"]), family_ix[row["family"]], float(row.get("weight", 1.0))) for row in rows]
+    prepared = [
+        (features(row["text"]), family_ix[row["family"]], float(row.get("weight", 1.0)))
+        for row in rows
+    ]
     weights = [[0.0] * DIM for _ in families]
     biases = [0.0] * len(families)
     rng = random.Random(76)
@@ -106,7 +116,9 @@ def train(rows: list[dict[str, str]], epochs: int, learning_rate: float, l2: flo
             correct += int(predicted == truth)
             loss -= sample_weight * math.log(max(probabilities[truth], 1e-9))
             for family, probability in enumerate(probabilities):
-                error = sample_weight * ((1.0 if family == truth else 0.0) - probability)
+                error = sample_weight * (
+                    (1.0 if family == truth else 0.0) - probability
+                )
                 biases[family] += lr * error
                 row = weights[family]
                 for idx, value in feats.items():
@@ -133,7 +145,11 @@ def evaluate(families, weights, biases, path: Path) -> dict[str, float]:
         ranking = sorted(range(len(values)), key=lambda i: values[i], reverse=True)
         correct += int(ranking[0] == truth)
         top3 += int(truth in ranking[:3])
-    return {"accuracy": correct / len(rows), "top3": top3 / len(rows), "rows": len(rows)}
+    return {
+        "accuracy": correct / len(rows),
+        "top3": top3 / len(rows),
+        "rows": len(rows),
+    }
 
 
 def write_model(path: Path, families: list[str], weights, biases) -> None:
@@ -179,7 +195,9 @@ def main() -> None:
         "l2": args.l2,
         "metrics": metrics,
     }
-    DEFAULT_META.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    DEFAULT_META.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     if metrics["all"]["top3"] < 0.97:
         raise SystemExit("router top-3 eval recall below 0.97 gate")
 

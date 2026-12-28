@@ -5,6 +5,7 @@ This combines the committed TipGate and ActionRouter operating points. It intent
 visible automatic precision over coverage: an automatic miss is acceptable; an automatic wrong
 command is a release failure. Native Needle/entity/render tests remain separate Rust/target-Mac QA.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -25,12 +26,20 @@ def load_module(name: str, path: Path):
     return module
 
 
-action_eval = load_module("action_eval", ROOT / "tools/intent-training/evaluate_action_router.py")
-gate_eval = load_module("gate_eval", ROOT / "tools/intent-training/evaluate_tip_gate.py")
+action_eval = load_module(
+    "action_eval", ROOT / "tools/intent-training/evaluate_action_router.py"
+)
+gate_eval = load_module(
+    "gate_eval", ROOT / "tools/intent-training/evaluate_tip_gate.py"
+)
 
-CATALOG = tomllib.loads((ROOT / "assets/intent/command-recipes.toml").read_text(encoding="utf-8"))
+CATALOG = tomllib.loads(
+    (ROOT / "assets/intent/command-recipes.toml").read_text(encoding="utf-8")
+)
 RECIPES = {recipe["id"]: recipe for recipe in CATALOG["recipe"]}
-ACTION_DIM, ACTION_LABELS, ACTION_WEIGHTS, ACTION_BIASES = action_eval.load_model(action_eval.MODEL)
+ACTION_DIM, ACTION_LABELS, ACTION_WEIGHTS, ACTION_BIASES = action_eval.load_model(
+    action_eval.MODEL
+)
 GATE_DIM, GATE_LABELS, GATE_WEIGHTS, GATE_BIASES = gate_eval.load_model()
 GATE_META = json.loads(gate_eval.META.read_text(encoding="utf-8"))
 GATE_THRESHOLDS = GATE_META["thresholds"]
@@ -89,9 +98,39 @@ EXPLICIT_CASES = {
 }
 
 FILE_SUFFIXES = {
-    "log", "txt", "md", "markdown", "json", "toml", "yaml", "yml", "xml", "csv",
-    "png", "jpg", "jpeg", "webp", "gif", "svg", "mov", "mp4", "mkv", "avi", "webm",
-    "mp3", "wav", "flac", "zip", "tar", "gz", "html", "htm", "docx", "pdf", "rs", "py",
+    "log",
+    "txt",
+    "md",
+    "markdown",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "xml",
+    "csv",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "svg",
+    "mov",
+    "mp4",
+    "mkv",
+    "avi",
+    "webm",
+    "mp3",
+    "wav",
+    "flac",
+    "zip",
+    "tar",
+    "gz",
+    "html",
+    "htm",
+    "docx",
+    "pdf",
+    "rs",
+    "py",
 }
 
 
@@ -132,7 +171,9 @@ def anchor_compatible(action: str, text: str) -> bool:
 
 
 def action_ranking(text: str):
-    return action_eval.rank(text, ACTION_DIM, ACTION_LABELS, ACTION_WEIGHTS, ACTION_BIASES)
+    return action_eval.rank(
+        text, ACTION_DIM, ACTION_LABELS, ACTION_WEIGHTS, ACTION_BIASES
+    )
 
 
 def gate_ranking(text: str):
@@ -159,7 +200,11 @@ def automatic_action(text: str) -> str | None:
         return None
     margin = probability - ranked[1][1]
     min_probability, min_margin = ACTION_THRESHOLDS[RECIPES[action]["risk"]]
-    if probability < min_probability or margin < min_margin or not anchor_compatible(action, text):
+    if (
+        probability < min_probability
+        or margin < min_margin
+        or not anchor_compatible(action, text)
+    ):
         return None
     return action
 
@@ -218,7 +263,9 @@ def main() -> None:
 
     reviewed = [
         json.loads(line)
-        for line in (ROOT / "assets/intent/eval/action-router-reviewed.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (ROOT / "assets/intent/eval/action-router-reviewed.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip()
     ]
     visible = []
@@ -229,9 +276,13 @@ def main() -> None:
     visible_precision = sum(visible) / len(visible) if visible else 1.0
     visible_coverage = len(visible) / len(reviewed) if reviewed else 0.0
     if visible_precision < 0.99:
-        failures.append(f"reviewed automatic visible precision below 0.99: {visible_precision:.4f}")
+        failures.append(
+            f"reviewed automatic visible precision below 0.99: {visible_precision:.4f}"
+        )
     if visible_coverage < 0.05:
-        failures.append(f"reviewed automatic coverage collapsed below 5%: {visible_coverage:.4f}")
+        failures.append(
+            f"reviewed automatic coverage collapsed below 5%: {visible_coverage:.4f}"
+        )
 
     print(
         f"tip policy: auto_cases={len(AUTO_EXPECTED)} must_auto={len(MUST_AUTO)} "

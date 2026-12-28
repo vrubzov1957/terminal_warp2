@@ -5,6 +5,7 @@ The importer is intentionally conservative: external examples can enrich languag
 when their command structure maps to an existing, human-reviewed Nexus action. Unmapped commands
 are ignored and can be audited separately; external data never creates a runtime recipe.
 """
+
 from __future__ import annotations
 
 import json
@@ -19,8 +20,12 @@ CACHE = ROOT / ".intent-data" / "sources"
 GENERATED = ROOT / ".intent-data" / "generated"
 OUTPUT = GENERATED / "external-actions.jsonl"
 CAPABILITIES = GENERATED / "external-capabilities.json"
-MAPPING = tomllib.loads(Path(__file__).with_name("source-action-map.toml").read_text(encoding="utf-8"))["mapping"]
-CATALOG = tomllib.loads((ROOT / "assets/intent/command-recipes.toml").read_text(encoding="utf-8"))
+MAPPING = tomllib.loads(
+    Path(__file__).with_name("source-action-map.toml").read_text(encoding="utf-8")
+)["mapping"]
+CATALOG = tomllib.loads(
+    (ROOT / "assets/intent/command-recipes.toml").read_text(encoding="utf-8")
+)
 FAMILY = {recipe["id"]: recipe["family"] for recipe in CATALOG["recipe"]}
 
 MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE = 24
@@ -40,10 +45,17 @@ def balanced_weak_rows(rows: list[dict]) -> list[dict]:
         key = (normalized, row["action"], row["language"], row["source"])
         unique.setdefault(key, row)
 
-    grouped: dict[tuple[str, str], dict[str, deque[dict]]] = defaultdict(lambda: defaultdict(deque))
+    grouped: dict[tuple[str, str], dict[str, deque[dict]]] = defaultdict(
+        lambda: defaultdict(deque)
+    )
     for row in sorted(
         unique.values(),
-        key=lambda item: (item["action"], item["source"], item["language"], item["text"]),
+        key=lambda item: (
+            item["action"],
+            item["source"],
+            item["language"],
+            item["text"],
+        ),
     ):
         grouped[(row["action"], row["source"])][row["language"]].append(row)
 
@@ -103,7 +115,14 @@ def map_command(command: str) -> str | None:
             "restart": "service.restart",
         }.get(normalized[1])
     if binary == "journalctl":
-        return "service.logs" if any(token in {"-u", "--unit"} or token.startswith("--unit=") for token in normalized[1:]) else "logs.system"
+        return (
+            "service.logs"
+            if any(
+                token in {"-u", "--unit"} or token.startswith("--unit=")
+                for token in normalized[1:]
+            )
+            else "logs.system"
+        )
     if binary == "ip" and len(normalized) >= 2:
         if normalized[1] in {"route", "r"}:
             return "net.routes"
@@ -114,18 +133,33 @@ def map_command(command: str) -> str | None:
     if binary == "route":
         return "net.routes"
     if binary == "netstat":
-        return "net.routes" if any(token in {"-r", "--route"} for token in normalized[1:]) else "net.list_tcp"
+        return (
+            "net.routes"
+            if any(token in {"-r", "--route"} for token in normalized[1:])
+            else "net.list_tcp"
+        )
     if binary == "ss":
-        return "net.find_port" if any("sport" in token or "dport" in token for token in normalized[1:]) else "net.list_tcp"
+        return (
+            "net.find_port"
+            if any("sport" in token or "dport" in token for token in normalized[1:])
+            else "net.list_tcp"
+        )
     if binary == "curl":
         if any(token in {"-i", "--head", "-I"} for token in tokens[1:]):
             return "web.headers"
-        if any(token in {"-o", "-O", "--output", "--remote-name"} for token in tokens[1:]):
+        if any(
+            token in {"-o", "-O", "--output", "--remote-name"} for token in tokens[1:]
+        ):
             return "web.download"
         return None
     if binary == "lsof" and any("-i" in token for token in tokens[1:]):
         # `lsof -i` is a list operation; port inspection requires a concrete/placeholder selector.
-        return "net.find_port" if re.search(r"-i(?:tcp|udp)?:?[^\s]*(:|port)", command, re.IGNORECASE) or re.search(r":(?:\d+|\{?\{?port)", command, re.IGNORECASE) else "net.list_tcp"
+        return (
+            "net.find_port"
+            if re.search(r"-i(?:tcp|udp)?:?[^\s]*(:|port)", command, re.IGNORECASE)
+            or re.search(r":(?:\d+|\{?\{?port)", command, re.IGNORECASE)
+            else "net.list_tcp"
+        )
     if binary == "ffmpeg":
         lowered = command.lower()
         if "-vn" in tokens or re.search(r"\.(mp3|wav|flac)(?:\s|$|`)", lowered):
@@ -136,14 +170,24 @@ def map_command(command: str) -> str | None:
     if binary in {"magick", "convert"}:
         if len(normalized) > 1 and normalized[1] == "identify":
             return "image.identify"
-        if any(token in {"-resize", "-scale", "-thumbnail"} for token in normalized[1:]):
+        if any(
+            token in {"-resize", "-scale", "-thumbnail"} for token in normalized[1:]
+        ):
             return "image.resize"
         return "image.convert"
     if binary == "identify":
         return "image.identify"
-    if binary in {"python", "python3"} and len(normalized) >= 3 and normalized[1:3] == ["-m", "venv"]:
+    if (
+        binary in {"python", "python3"}
+        and len(normalized) >= 3
+        and normalized[1:3] == ["-m", "venv"]
+    ):
         return "python.venv"
-    if binary in {"python", "python3"} and len(normalized) >= 3 and normalized[1:3] == ["-m", "json.tool"]:
+    if (
+        binary in {"python", "python3"}
+        and len(normalized) >= 3
+        and normalized[1:3] == ["-m", "json.tool"]
+    ):
         return "json.pretty"
     if binary == "jq":
         filters = [token for token in normalized[1:] if not token.startswith("-")]
@@ -172,14 +216,16 @@ def tldr_rows(root: Path) -> list[dict]:
                 command = line.strip("`").strip()
                 action = map_command(command)
                 if action:
-                    rows.append({
-                        "text": description,
-                        "action": action,
-                        "family": FAMILY[action],
-                        "language": language,
-                        "source": "tldr",
-                        "quality": "weak_human",
-                    })
+                    rows.append(
+                        {
+                            "text": description,
+                            "action": action,
+                            "family": FAMILY[action],
+                            "language": language,
+                            "source": "tldr",
+                            "quality": "weak_human",
+                        }
+                    )
                 description = None
     return rows
 
@@ -190,17 +236,22 @@ def nl2bash_rows(root: Path) -> list[dict]:
     if not nl.exists() or not cm.exists():
         return []
     rows = []
-    for text, command in zip(nl.read_text(encoding="utf-8", errors="ignore").splitlines(), cm.read_text(encoding="utf-8", errors="ignore").splitlines()):
+    for text, command in zip(
+        nl.read_text(encoding="utf-8", errors="ignore").splitlines(),
+        cm.read_text(encoding="utf-8", errors="ignore").splitlines(),
+    ):
         action = map_command(command)
         if action and text.strip():
-            rows.append({
-                "text": text.strip(),
-                "action": action,
-                "family": FAMILY[action],
-                "language": "en",
-                "source": "nl2bash",
-                "quality": "weak_mapped",
-            })
+            rows.append(
+                {
+                    "text": text.strip(),
+                    "action": action,
+                    "family": FAMILY[action],
+                    "language": "en",
+                    "source": "nl2bash",
+                    "quality": "weak_mapped",
+                }
+            )
     return rows
 
 
@@ -208,7 +259,13 @@ def fig_capabilities(root: Path) -> dict:
     # Fig is used as command-knowledge inventory rather than direct semantic training. File names
     # are stable command identifiers even when TypeScript object shapes evolve.
     src = root / "src"
-    commands = sorted({path.stem for path in src.glob("*.ts") if not path.stem.startswith("_")}) if src.exists() else []
+    commands = (
+        sorted(
+            {path.stem for path in src.glob("*.ts") if not path.stem.startswith("_")}
+        )
+        if src.exists()
+        else []
+    )
     return {"source": "fig", "command_count": len(commands), "commands": commands}
 
 
@@ -219,8 +276,15 @@ def main() -> None:
         key=lambda row: (row["action"], row["source"], row["language"], row["text"]),
     )
     GENERATED.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in output), encoding="utf-8")
-    CAPABILITIES.write_text(json.dumps(fig_capabilities(CACHE / "fig"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    OUTPUT.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in output),
+        encoding="utf-8",
+    )
+    CAPABILITIES.write_text(
+        json.dumps(fig_capabilities(CACHE / "fig"), ensure_ascii=False, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
     print(f"external weak action rows: {len(output)}")
     print(f"per source: {dict(Counter(row['source'] for row in output))}")
     print(f"per-action/source cap: {MAX_EXTERNAL_ROWS_PER_ACTION_SOURCE}")

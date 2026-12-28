@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read-only eval for the shipped advisory semantic-family router artifact."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -42,7 +43,9 @@ def load_model(path: Path):
 def rank(text, families, weights, biases):
     logits = module.scores(weights, biases, module.features(text))
     probabilities = module.softmax(logits)
-    ranking = sorted(range(len(families)), key=lambda index: probabilities[index], reverse=True)
+    ranking = sorted(
+        range(len(families)), key=lambda index: probabilities[index], reverse=True
+    )
     return ranking, probabilities
 
 

@@ -38,8 +38,11 @@ _agent
 tmp/
 .agent-memory/
 
-# Local intent-model training cache (tools/intent-training): cloned public datasets and staging.
-# The committed release artifacts live under assets/intent/; these multi-hundred-MB caches do not.
-/.intent-data/sources/
-/.intent-build-*/
+# Optional external intent-training cache (tools/intent-training): cloned public datasets,
+# exact-source provenance and generated weak corpus. Recreated on demand by
+# `just intent-ml-train-external` / `just intent-ml-train-locked`; never required for build,
+# tests or the Nexus runtime (committed release models live under assets/intent/).
+/.intent-data/
+/assets/intent/.intent-next-*/
+/assets/intent/.intent-prev-*/
 /tools/intent-training/.venv/

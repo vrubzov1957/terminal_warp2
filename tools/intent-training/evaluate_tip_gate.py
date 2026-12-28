@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Evaluate the committed TipGate artifact and automatic display operating point."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -48,7 +49,9 @@ def load_model():
 def rank(text, dimension, labels, weights, biases):
     if dimension != trainer.DIM:
         raise SystemExit(f"unexpected tip-gate dimension: {dimension}")
-    probabilities = trainer.softmax(trainer.raw_scores(weights, biases, trainer.features(text)))
+    probabilities = trainer.softmax(
+        trainer.raw_scores(weights, biases, trainer.features(text))
+    )
     return sorted(zip(labels, probabilities), key=lambda item: item[1], reverse=True)
 
 
@@ -56,10 +59,15 @@ def main():
     dimension, labels, weights, biases = load_model()
     meta = json.loads(META.read_text(encoding="utf-8"))
     thresholds = meta["thresholds"]
-    rows = [json.loads(line) for line in EVAL.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [
+        json.loads(line)
+        for line in EVAL.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     training_texts = {
         " ".join(json.loads(line)["text"].strip().lower().split())
-        for line in TRAIN.read_text(encoding="utf-8").splitlines() if line.strip()
+        for line in TRAIN.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     }
     eval_texts = {" ".join(row["text"].strip().lower().split()) for row in rows}
     leakage = training_texts & eval_texts

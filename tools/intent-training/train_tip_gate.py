@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Train the tiny three-way automatic-tip gate with Python stdlib only."""
+
 from __future__ import annotations
 
 import argparse
@@ -26,11 +27,48 @@ DIM = 4096
 LABELS = ["auto_tip", "explicit_only", "no_tip"]
 
 TECHNICAL_TOKENS = {
-    "docker", "podman", "git", "ssh", "scp", "ping", "dns", "dig", "traceroute", "tracert",
-    "kubectl", "kubernetes", "k8s", "systemd", "journalctl", "launchctl", "nginx", "postgres",
-    "postgresql", "mysql", "redis", "cargo", "npm", "pnpm", "yarn", "python", "python3", "pip",
-    "ffmpeg", "ffprobe", "magick", "imagemagick", "pandoc", "curl", "wget", "lsof", "netstat",
-    "json", "http", "https", "tcp", "udp",
+    "docker",
+    "podman",
+    "git",
+    "ssh",
+    "scp",
+    "ping",
+    "dns",
+    "dig",
+    "traceroute",
+    "tracert",
+    "kubectl",
+    "kubernetes",
+    "k8s",
+    "systemd",
+    "journalctl",
+    "launchctl",
+    "nginx",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "redis",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "python",
+    "python3",
+    "pip",
+    "ffmpeg",
+    "ffprobe",
+    "magick",
+    "imagemagick",
+    "pandoc",
+    "curl",
+    "wget",
+    "lsof",
+    "netstat",
+    "json",
+    "http",
+    "https",
+    "tcp",
+    "udp",
 }
 FILE_SUFFIXES = action_trainer.FILE_SUFFIXES
 
@@ -57,14 +95,22 @@ def gate_feature_text(text: str) -> str:
             has_integer = True
             continue
         dotted = lower.split(".")
-        if len(dotted) >= 2 and all(part and len(part) <= 3 and part.isdigit() for part in dotted):
+        if len(dotted) >= 2 and all(
+            part and len(part) <= 3 and part.isdigit() for part in dotted
+        ):
             has_host = True
             continue
         suffix = lower.rsplit(".", 1)[-1] if "." in lower else ""
-        if lower.startswith(("./", "../", "~/", "/")) or "/" in lower or suffix in FILE_SUFFIXES:
+        if (
+            lower.startswith(("./", "../", "~/", "/"))
+            or "/" in lower
+            or suffix in FILE_SUFFIXES
+        ):
             has_path = True
             continue
-        if ("." in lower or "-" in lower or any(ch.isdigit() for ch in lower)) and lower.isascii():
+        if (
+            "." in lower or "-" in lower or any(ch.isdigit() for ch in lower)
+        ) and lower.isascii():
             has_host = True
     markers: list[str] = []
     if has_integer:
@@ -100,7 +146,11 @@ def features(text: str) -> dict[int, float]:
 
 
 def read(path: Path) -> list[dict[str, str]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def raw_scores(weights, biases, feats):
@@ -140,7 +190,9 @@ def train(rows, epochs: int, learning_rate: float, l2: float):
                 for index, weight in feats.items():
                     row[index] += lr * (error * weight - l2 * row[index])
         if epoch in {0, epochs - 1} or (epoch + 1) % 5 == 0:
-            print(f"epoch {epoch + 1:02d}: accuracy={correct / len(prepared):.4f} loss={loss / len(prepared):.4f}")
+            print(
+                f"epoch {epoch + 1:02d}: accuracy={correct / len(prepared):.4f} loss={loss / len(prepared):.4f}"
+            )
     return weights, biases
 
 
@@ -169,7 +221,10 @@ def evaluate(rows, weights, biases):
         "accuracy": correct / len(rows),
         "auto_precision": auto_correct / auto_pred if auto_pred else 1.0,
         "auto_recall": auto_correct / auto_true if auto_true else 0.0,
-        "per_class_accuracy": {label: good / total if total else 0.0 for label, (good, total) in per_class.items()},
+        "per_class_accuracy": {
+            label: good / total if total else 0.0
+            for label, (good, total) in per_class.items()
+        },
     }
 
 
@@ -178,7 +233,20 @@ def choose_thresholds(rows, weights, biases):
     # grid and choose the highest-coverage operating point with zero false automatic tips on the
     # reviewed holdout. If none achieves zero, maximize precision first.
     best = None
-    for min_probability in (0.50, 0.60, 0.70, 0.80, 0.85, 0.90, 0.93, 0.95, 0.96, 0.97, 0.98, 0.99):
+    for min_probability in (
+        0.50,
+        0.60,
+        0.70,
+        0.80,
+        0.85,
+        0.90,
+        0.93,
+        0.95,
+        0.96,
+        0.97,
+        0.98,
+        0.99,
+    ):
         for min_margin in (0.05, 0.10, 0.20, 0.30, 0.40, 0.60, 0.80, 0.90):
             shown = correct = 0
             false_auto = 0
@@ -186,7 +254,11 @@ def choose_thresholds(rows, weights, biases):
                 ranked = rank(row["text"], weights, biases)
                 label, probability = ranked[0]
                 margin = probability - ranked[1][1]
-                visible = label == "auto_tip" and probability >= min_probability and margin >= min_margin
+                visible = (
+                    label == "auto_tip"
+                    and probability >= min_probability
+                    and margin >= min_margin
+                )
                 if visible:
                     shown += 1
                     if row["class"] == "auto_tip":
@@ -195,7 +267,15 @@ def choose_thresholds(rows, weights, biases):
                         false_auto += 1
             precision = correct / shown if shown else 1.0
             coverage = shown / len(rows)
-            candidate = (false_auto == 0, precision, coverage, -min_probability, -min_margin, min_probability, min_margin)
+            candidate = (
+                false_auto == 0,
+                precision,
+                coverage,
+                -min_probability,
+                -min_margin,
+                min_probability,
+                min_margin,
+            )
             if best is None or candidate > best:
                 best = candidate
     assert best is not None
@@ -233,22 +313,30 @@ def main() -> None:
     metrics = evaluate(eval_rows, weights, biases)
     thresholds = choose_thresholds(eval_rows, weights, biases)
     write_model(weights, biases)
-    META.write_text(json.dumps({
-        "schema_version": 1,
-        "feature_dim": DIM,
-        "labels": LABELS,
-        "algorithm": "technical_context_plus_hashed_unicode_char_3_5gram_token_multinomial_logistic_regression",
-        "role": "pre-Cactus product gate: automatic vs explicit-only vs no-tip",
-        "training_rows": len(train_rows),
-        "training": {
-            "epochs": args.epochs,
-            "learning_rate": args.learning_rate,
-            "l2": args.l2,
-            "shuffle_seed": 79,
-        },
-        "thresholds": thresholds,
-        "metrics": metrics,
-    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    META.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "feature_dim": DIM,
+                "labels": LABELS,
+                "algorithm": "technical_context_plus_hashed_unicode_char_3_5gram_token_multinomial_logistic_regression",
+                "role": "pre-Cactus product gate: automatic vs explicit-only vs no-tip",
+                "training_rows": len(train_rows),
+                "training": {
+                    "epochs": args.epochs,
+                    "learning_rate": args.learning_rate,
+                    "l2": args.l2,
+                    "shuffle_seed": 79,
+                },
+                "thresholds": thresholds,
+                "metrics": metrics,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     print(f"tip-gate reviewed eval: {metrics}")
     print(f"tip-gate thresholds: {thresholds}")
     # Raw three-way accuracy is secondary: AUTO_TIP is a selective prediction surface and the
