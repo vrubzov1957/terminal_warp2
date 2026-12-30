@@ -423,7 +423,7 @@ pub struct ShortcutSpec {
     pub context: &'static str,
     pub default_chord: &'static str,
     action_name: fn() -> &'static str,
-    make: fn(&str, Option<&str>) -> KeyBinding,
+    make: fn(&str, Option<&str>, &App) -> Option<KeyBinding>,
 }
 
 impl ShortcutSpec {
@@ -433,9 +433,16 @@ impl ShortcutSpec {
         (self.action_name)()
     }
 
+    /// Build a GPUI binding for a recorded or Lua chord. GPUI 0.3 resolves dynamic chords
+    /// through `KeyBinding::load`, which needs the running app for the host keyboard mapper.
     #[must_use]
-    pub fn binding_in_context(&self, chord: &str, context: Option<&str>) -> KeyBinding {
-        (self.make)(chord, context)
+    pub fn binding_in_context(
+        &self,
+        chord: &str,
+        context: Option<&str>,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        (self.make)(chord, context, cx)
     }
 }
 
@@ -448,12 +455,20 @@ macro_rules! shortcut {
             context: $context,
             default_chord: $chord,
             action_name: <$action as gpui::Action>::name_for_type,
-            make: |chord: &str, context: Option<&str>| {
-                KeyBinding::new(
+            make: |chord: &str, context: Option<&str>, cx: &App| {
+                let predicate = context
+                    .or(Some($context))
+                    .and_then(|context| gpui::KeyBindingContextPredicate::parse(context).ok())
+                    .map(std::rc::Rc::new);
+                KeyBinding::load(
                     chord,
-                    <$action>::default(),
-                    Some(context.unwrap_or($context)),
+                    Box::new(<$action>::default()),
+                    predicate,
+                    false,
+                    None,
+                    cx,
                 )
+                .ok()
             },
         }
     };
@@ -470,7 +485,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         "New Session",
         "Workspace",
         "NexusWorkspace",
-        platform_chord("cmd-n", "ctrl-n"),
+        // Iteration 182: Cmd+Option+N creates a new space/session; Cmd+N creates a tab (same as `+`).
+        // Non-macOS keeps the same physical chord with Ctrl in place of Cmd.
+        platform_chord("cmd-alt-n", "ctrl-alt-n"),
         NewSession
     ),
     shortcut!(
@@ -478,7 +495,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         "New Tab",
         "Workspace",
         "NexusWorkspace",
-        platform_chord("cmd-alt-n", "ctrl-alt-n"),
+        platform_chord("cmd-n", "ctrl-n"),
         NewTab
     ),
     shortcut!(
@@ -719,9 +736,10 @@ pub fn validate_shortcut(
             "Settings records one chord. Use init.lua for a multi-step sequence.".to_owned(),
         );
     }
-    let keystroke = gpui::Keystroke::parse(&sequence.to_gpui()).map_err(|_| {
-        format!("\u{201c}{chord}\u{201d} is not a key combination GPUI understands.")
-    })?;
+    let keystroke =
+        gpui::Keystroke::parse_with_os(&sequence.to_gpui(), host_os()).map_err(|_| {
+            format!("\u{201c}{chord}\u{201d} is not a key combination GPUI understands.")
+        })?;
     let key = keystroke.key.as_str();
     if matches!(
         key,
@@ -821,10 +839,45 @@ pub fn chord_from_keystroke(keystroke: &gpui::Keystroke) -> Option<String> {
 }
 
 /// Human-readable chord for the settings UI: `⌘⇧D` on macOS, `ctrl-shift-d` elsewhere.
+/// Compact shortcut hint for the new-session control: `⌥⌘N` on macOS, `Ctrl+Alt+N` elsewhere.
+#[must_use]
+pub const fn new_session_shortcut_label() -> &'static str {
+    platform_chord("⌥⌘N", "Ctrl+Alt+N")
+}
+
+/// Compact shortcut hint for the new-tab control: `⌘N` on macOS, `Ctrl+N` elsewhere.
+#[must_use]
+pub const fn new_tab_shortcut_label() -> &'static str {
+    platform_chord("⌘N", "Ctrl+N")
+}
+
 #[must_use]
 pub fn shortcut_display(chord: &str) -> String {
-    gpui::Keystroke::parse(chord)
-        .map_or_else(|_| chord.to_owned(), |keystroke| keystroke.to_string())
+    gpui::Keystroke::parse_with_os(chord, host_os()).map_or_else(
+        |_| chord.to_owned(),
+        |keystroke| keystroke.display(host_os()).to_string(),
+    )
+}
+
+/// Host operating system for GPUI APIs that resolve platform-specific key spellings without an
+/// `App` handle (shortcut validation, settings labels and tests).
+#[must_use]
+pub fn host_os() -> gpui::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else if cfg!(target_os = "linux") {
+        gpui::OperatingSystem::Linux
+    } else if cfg!(target_os = "freebsd") {
+        gpui::OperatingSystem::FreeBsd
+    } else if cfg!(target_os = "ios") {
+        gpui::OperatingSystem::Ios
+    } else if cfg!(target_os = "android") {
+        gpui::OperatingSystem::Android
+    } else {
+        gpui::OperatingSystem::Unknown
+    }
 }
 
 /// Dispatch one of the workspace/prompt actions by a stable harness name.
@@ -892,9 +945,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-r", OpenHistory, Some("NexusOverlay")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-t", OpenQuickOpen, Some("NexusPrompt")),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusPrompt")),
-        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-t", OpenQuickOpen, Some("NexusPrompt")),
         KeyBinding::new("ctrl-space", OpenCompletion, Some("NexusPrompt")),
         KeyBinding::new("up", PreviousCommand, Some("NexusPrompt")),
@@ -1020,10 +1070,17 @@ pub fn init(cx: &mut App) {
         // kept, one modifier up, instead of disappearing.
         KeyBinding::new("cmd-k", OpenSessionSwitcher, Some("NexusWorkspace")),
         KeyBinding::new("cmd-shift-k", ClearVisualHistory, Some("NexusWorkspace")),
-        // Session-first model: Cmd+N creates a session (Rex parity); a new tab inside the current
-        // session moves to Cmd+Shift+N.
-        KeyBinding::new("cmd-n", NewSession, Some("NexusWorkspace")),
-        KeyBinding::new("cmd-alt-n", NewTab, Some("NexusWorkspace")),
+        // Session-first model: Cmd+N creates a tab like the `+` button, Cmd+Option+N creates a
+        // new session/space. Quick Open stays on Cmd+T in the prompt/overlays and in the palette.
+        // On Windows/Linux the platform chord uses Ctrl instead of Cmd.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewTab, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-n", NewTab, Some("NexusWorkspace")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-n", NewSession, Some("NexusWorkspace")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-n", NewSession, Some("NexusWorkspace")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-1", SelectSession1, Some("NexusWorkspace")),
         #[cfg(target_os = "macos")]
@@ -1358,6 +1415,32 @@ mod tests {
                 "{} and {round_trip} must describe the same chord",
                 spec.default_chord
             );
+        }
+    }
+
+    #[test]
+    fn iteration_182_tab_and_session_shortcuts_are_swapped() {
+        assert_eq!(
+            shortcut_spec("new-tab").expect("new-tab").default_chord,
+            platform_chord("cmd-n", "ctrl-n")
+        );
+        assert_eq!(
+            shortcut_spec("new-session")
+                .expect("new-session")
+                .default_chord,
+            platform_chord("cmd-alt-n", "ctrl-alt-n")
+        );
+        // Cmd must become Ctrl off macOS, never the Super/Windows key.
+        let tab_chord = shortcut_spec("new-tab").expect("new-tab").default_chord;
+        let session_chord = shortcut_spec("new-session")
+            .expect("new-session")
+            .default_chord;
+        if cfg!(target_os = "macos") {
+            assert_eq!(tab_chord, "cmd-n");
+            assert_eq!(session_chord, "cmd-alt-n");
+        } else {
+            assert_eq!(tab_chord, "ctrl-n");
+            assert_eq!(session_chord, "ctrl-alt-n");
         }
     }
 

@@ -52,8 +52,8 @@ Licence: MIT (Ghostty, Copyright (c) Mitchell Hashimoto and contributors)
 Runtime model: prebuilt C library staged by `scripts/prepare-libghostty-vt.sh`, not
 committed to this repository; linked by the `vt-ghostty` feature.
 
-GPUI stack (gpui-pre 0.3.9, gpui-base 0.7.3, gpui-component 0.7.3)
-------------------------------------------------------------------
+GPUI stack (gpui 0.3.0, gpui-base 1.2.0, gpui-component 1.2.0)
+---------------------------------------------------------------
 Upstream: https://github.com/zed-industries/zed and https://github.com/longbridge/gpui-component
 Licence: Apache License 2.0
 Copyright: Zed Industries, Inc. and Longbridge

@@ -1,3 +1,46 @@
+# Iteration 182 — Git Review chrome, tab naming, pane history, shortcuts, macOS folder service, GPUI 0.3.0
+
+- **Product version 0.1.182.** `[workspace.package].version` in `Cargo.toml` and the workspace
+  entries in `Cargo.lock` advance from `0.1.181` to `0.1.182`.
+- **Git Review sticky file pill.** While the diff is scrolled, a small floating pill centered at
+  the top of the visible diff names the file that owns the top visible row, with the theme
+  background/text and border and fully rounded corners. The relative path is rendered with the
+  directory prefix muted and the file name in the theme foreground. Clicking the pill opens the
+  file (as a project in Zed when the Zed CLI is installed and quickly detectable, otherwise the
+  system default application); Alt/Option-click reveals the file in the system file manager. The
+  same Zed-first file open applies to the file-header links.
+- **Git Review vertical scrollbar.** The diff body now renders a vertical scrollbar bound to its
+  own scroll handle, kept in sync with wheel and keyboard scrolling. It uses the diff body's
+  overlay bounds as its viewport, so the track stays on the visible right edge even though the
+  horizontally scrolled diff list is wider than the panel.
+- **Pixel-smooth terminal scrolling by default.** `TerminalConfig::default().scroll_mode` is now
+  `ScrollMode::Smooth`; existing configs keep their stored mode.
+- **Tabs can be renamed.** The tab context menu offers Rename Tab; the tab's title turns into an
+  inline editor inside that tab (no dialog or overlay), with a blinking caret, mouse selection
+  and Cmd/Ctrl+A/C/V. An already-renamed tab starts with its saved custom name; an automatic tab
+  starts from an empty field. Enter or clicking elsewhere commits, Escape cancels, and leaving
+  the field empty restores the automatic folder/program name. A custom name is shown regardless
+  of the running program or path, with the cwd path still shown faintly on the right, and it
+  persists through layout/archive round trips.
+- **Untracked files count as additions.** The Git change badge now adds the line count of new
+  untracked files (binary files skipped, large files capped) instead of showing `1 +0 -0`.
+- **Pane-scoped command history.** Up/Down history in split panes is keyed by the stable daemon
+  `pane_key`, so a pane no longer suggests commands typed in a sibling pane of the same tab;
+  `Ctrl+R` stays the global history search.
+- **New-tab and new-session shortcuts.** `Cmd+N` (`Ctrl+N` off macOS) now creates a new tab, the
+  same as the `+` button; `Cmd+Option+N` (`Ctrl+Alt+N`) opens a new session; `Cmd+T` stays Quick
+  Open. Hints and the shortcut settings table follow the same platform mapping.
+- **macOS Finder/Services "New Nexus Tab Here".** `packaging/macos/Info.plist` declares the
+  service and the new `nexus-macos-services` crate registers an AppKit services provider that
+  forwards the selected folder to the running window as a new local tab.
+- **Centered agent-status ring.** The tab status ring and inner dot are laid out with explicit
+  concentric offsets, so the dot no longer appears off-center.
+- **Official GPUI 0.3.0 and Rust 1.100.** The workspace pins `gpui =0.3.0`,
+  `gpui_platform =0.3.0`, `gpui-component =1.2.0` and `gpui-base =1.2.0`; the semantic composer
+  seam is ported to `gpui-base 1.2.0`; `rust-toolchain.toml` and `rust-version` pin Rust 1.100.
+  ADR-0109 records the migration and supersedes ADR-0033; ADR-0110 records the iteration-182
+  product/data decisions.
+
 # Iteration 181 — Git Review context menu opens at the mouse press position
 
 - **Product version 0.1.181.** `[workspace.package].version` in `Cargo.toml` and the workspace

@@ -23,7 +23,9 @@ mod theme;
 #[cfg_attr(not(feature = "side-panel"), allow(dead_code, unused_imports))]
 mod workspace;
 
-pub use actions::{COMMANDS, CommandSpec, OpenSettings, command_for, dispatch_named_action, init};
+pub use actions::{
+    COMMANDS, CommandSpec, OpenSettings, command_for, dispatch_named_action, host_os, init,
+};
 pub use font_support::{
     TerminalFallbackFontFamilies, TerminalGlyphPresentation, font_family_available,
     normalized_font_family_names, resolve_runtime_terminal_font_family,

@@ -29,7 +29,7 @@ const DEFAULT_TRANSITION_LIMIT: usize = 25;
 const MAX_TRANSITION_PREVIOUS: usize = 2;
 const TRANSITION_CACHE_MAX_ENTRIES: usize = 8_192;
 const TRANSITION_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +48,10 @@ pub struct HistoryEntry {
     pub profile_id: Option<ProfileId>,
     pub session_id: Option<SessionId>,
     pub tab_lineage_id: Option<TabLineageId>,
+    /// Stable daemon pane identity (persisted in layout/archive). Up/Down in a split tab is
+    /// scoped by this key so sibling panes of one tab never share each other's commands.
+    #[serde(default)]
+    pub pane_key: Option<String>,
     pub block_id: Option<BlockId>,
     pub source: CommandSource,
     pub cwd: Option<PathBuf>,
@@ -75,6 +79,7 @@ pub struct HistoryRecordDraft {
     pub profile_id: Option<ProfileId>,
     pub session_id: SessionId,
     pub tab_lineage_id: TabLineageId,
+    pub pane_key: Option<String>,
     pub block_id: BlockId,
     pub source: CommandSource,
     pub cwd: Option<PathBuf>,
@@ -106,6 +111,7 @@ pub struct HistorySearchRequest {
     pub session_template_id: Option<String>,
     pub session_id: Option<SessionId>,
     pub tab_lineage_id: Option<TabLineageId>,
+    pub pane_key: Option<String>,
     pub remote_context: Option<bool>,
     pub failures_only: bool,
     pub user_commands_only: bool,
@@ -123,6 +129,7 @@ impl Default for HistorySearchRequest {
             session_template_id: None,
             session_id: None,
             tab_lineage_id: None,
+            pane_key: None,
             remote_context: None,
             failures_only: false,
             user_commands_only: false,
@@ -613,6 +620,7 @@ impl HistoryService {
                 session_template_id: Some(session_template_id.to_owned()),
                 session_id: None,
                 tab_lineage_id: None,
+                pane_key: None,
                 remote_context,
                 failures_only: false,
                 user_commands_only: true,
@@ -643,6 +651,38 @@ impl HistoryService {
                 session_template_id: None,
                 session_id: None,
                 tab_lineage_id: Some(tab_lineage_id),
+                pane_key: None,
+                remote_context: None,
+                failures_only: false,
+                user_commands_only: true,
+                limit: limit.min(500),
+            })
+    }
+
+    /// Returns bounded in-memory candidates for one concrete pane of a tab.
+    ///
+    /// `tab_lineage_id` is shared by every split pane of a tab and therefore mixes histories
+    /// between panes; `pane_key` is the stable per-pane identity and keeps Up/Down local.
+    #[must_use]
+    pub fn hot_candidates_for_pane(
+        &self,
+        prefix: &str,
+        limit: usize,
+        pane_key: &str,
+    ) -> Vec<HistoryEntry> {
+        self.inner
+            .cache
+            .read()
+            .search_filtered(&HistorySearchRequest {
+                request_generation: 0,
+                query: prefix.to_owned(),
+                cwd: None,
+                git_root: None,
+                project_workspace_id: None,
+                session_template_id: None,
+                session_id: None,
+                tab_lineage_id: None,
+                pane_key: Some(pane_key.to_owned()),
                 remote_context: None,
                 failures_only: false,
                 user_commands_only: true,
@@ -1225,6 +1265,7 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              profile_id TEXT,
              session_id TEXT,
              tab_lineage_id TEXT,
+             pane_key TEXT,
              block_id TEXT,
              source TEXT NOT NULL,
              cwd TEXT,
@@ -1293,6 +1334,7 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
          END;",
     )?;
     ensure_column(connection, "history_entry", "tab_lineage_id", "TEXT")?;
+    ensure_column(connection, "history_entry", "pane_key", "TEXT")?;
     ensure_column(connection, "history_entry", "project_workspace_id", "TEXT")?;
     ensure_column(connection, "history_entry", "session_template_id", "TEXT")?;
     ensure_column(
@@ -1325,6 +1367,8 @@ fn migrate(connection: &Connection) -> Result<(), HistoryError> {
              ON history_entry(session_id, last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_tab_lineage_time
              ON history_entry(tab_lineage_id, last_seen_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_history_pane_time
+             ON history_entry(pane_key, last_seen_at_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_history_remote_time
              ON history_entry(remote_context, last_seen_at_ms DESC);",
     )?;
@@ -1377,16 +1421,17 @@ fn record_entry(
             transaction.execute(
                 "UPDATE history_entry
                  SET repeated_count = repeated_count + 1, last_seen_at_ms = ?1,
-                     session_id = ?2, tab_lineage_id = ?3, block_id = ?4, started_at_ms = ?5,
-                     source = ?6, git_root = ?7, git_branch = ?8,
-                     project_workspace_id = ?9, session_template_id = ?10,
-                     workspace_generation = ?11, remote_context = ?12,
+                     session_id = ?2, tab_lineage_id = ?3, pane_key = ?4, block_id = ?5,
+                     started_at_ms = ?6, source = ?7, git_root = ?8, git_branch = ?9,
+                     project_workspace_id = ?10, session_template_id = ?11,
+                     workspace_generation = ?12, remote_context = ?13,
                      duration_ms = NULL, exit_code = NULL, signal = NULL
-                 WHERE entry_uuid = ?13",
+                 WHERE entry_uuid = ?14",
                 params![
                     to_millis(now),
                     draft.session_id.to_string(),
                     draft.tab_lineage_id.to_string(),
+                    draft.pane_key,
                     draft.block_id.to_string(),
                     to_millis(draft.started_at),
                     source_name(draft.source),
@@ -1437,6 +1482,7 @@ fn history_entry_from_draft_with_normalized(
         profile_id: draft.profile_id,
         session_id: Some(draft.session_id),
         tab_lineage_id: Some(draft.tab_lineage_id),
+        pane_key: draft.pane_key.clone(),
         block_id: Some(draft.block_id),
         source: draft.source,
         cwd: draft.cwd.clone(),
@@ -1463,9 +1509,9 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
              entry_uuid, command, normalized, shell_family, profile_id, session_id, tab_lineage_id, block_id,
              source, cwd, git_root, git_branch, project_workspace_id, session_template_id,
              workspace_generation, started_at_ms, duration_ms, exit_code, signal,
-             repeated_count, first_seen_at_ms, last_seen_at_ms, privacy_class, remote_context
+             repeated_count, first_seen_at_ms, last_seen_at_ms, privacy_class, remote_context, pane_key
          ) VALUES(
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
          )",
         params![
             entry.id.to_string(),
@@ -1500,6 +1546,7 @@ fn insert_sqlite(connection: &Connection, entry: &HistoryEntry) -> Result<(), Hi
             to_millis(entry.last_seen_at),
             privacy_value(entry.privacy_class),
             i64::from(entry.remote_context),
+            entry.pane_key,
         ],
     )?;
     Ok(())
@@ -1718,6 +1765,7 @@ fn search_sqlite(
     let session_template_id = request.session_template_id.clone();
     let session_id = request.session_id.map(|value| value.to_string());
     let tab_lineage_id = request.tab_lineage_id.map(|value| value.to_string());
+    let pane_key = request.pane_key.clone();
     let remote_context = request.remote_context.map(i64::from);
     let failures_only = i64::from(request.failures_only);
     let user_commands_only = i64::from(request.user_commands_only);
@@ -1729,7 +1777,7 @@ fn search_sqlite(
                     tab_lineage_id, block_id, source, cwd, git_root, git_branch, project_workspace_id,
                     session_template_id, workspace_generation, started_at_ms, duration_ms,
                     exit_code, signal, repeated_count, first_seen_at_ms, last_seen_at_ms,
-                    privacy_class, remote_context
+                    privacy_class, remote_context, pane_key
              FROM history_entry
              WHERE (?1 IS NULL OR cwd = ?1)
                AND (?2 IS NULL OR git_root = ?2)
@@ -1737,10 +1785,11 @@ fn search_sqlite(
                AND (?4 IS NULL OR session_template_id = ?4)
                AND (?5 IS NULL OR session_id = ?5)
                AND (?6 IS NULL OR tab_lineage_id = ?6)
-               AND (?7 IS NULL OR remote_context = ?7)
-               AND (?8 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
-               AND (?9 = 0 OR source = 'typed')
-             ORDER BY last_seen_at_ms DESC LIMIT ?10",
+               AND (?7 IS NULL OR pane_key = ?7)
+               AND (?8 IS NULL OR remote_context = ?8)
+               AND (?9 = 0 OR (exit_code IS NOT NULL AND exit_code != 0))
+               AND (?10 = 0 OR source = 'typed')
+             ORDER BY last_seen_at_ms DESC LIMIT ?11",
         )?;
         let rows = statement.query_map(
             params![
@@ -1750,6 +1799,7 @@ fn search_sqlite(
                 session_template_id,
                 session_id,
                 tab_lineage_id,
+                pane_key,
                 remote_context,
                 failures_only,
                 user_commands_only,
@@ -1767,7 +1817,8 @@ fn search_sqlite(
                     h.session_id, h.tab_lineage_id, h.block_id, h.source, h.cwd, h.git_root, h.git_branch,
                     h.project_workspace_id, h.session_template_id, h.workspace_generation,
                     h.started_at_ms, h.duration_ms, h.exit_code, h.signal, h.repeated_count,
-                    h.first_seen_at_ms, h.last_seen_at_ms, h.privacy_class, h.remote_context
+                    h.first_seen_at_ms, h.last_seen_at_ms, h.privacy_class, h.remote_context,
+                    h.pane_key
              FROM history_fts f JOIN history_entry h ON h.id = f.rowid
              WHERE history_fts MATCH ?1
                AND (?2 IS NULL OR h.cwd = ?2)
@@ -1776,10 +1827,11 @@ fn search_sqlite(
                AND (?5 IS NULL OR h.session_template_id = ?5)
                AND (?6 IS NULL OR h.session_id = ?6)
                AND (?7 IS NULL OR h.tab_lineage_id = ?7)
-               AND (?8 IS NULL OR h.remote_context = ?8)
-               AND (?9 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
-               AND (?10 = 0 OR h.source = 'typed')
-             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?11",
+               AND (?8 IS NULL OR h.pane_key = ?8)
+               AND (?9 IS NULL OR h.remote_context = ?9)
+               AND (?10 = 0 OR (h.exit_code IS NOT NULL AND h.exit_code != 0))
+               AND (?11 = 0 OR h.source = 'typed')
+             ORDER BY bm25(history_fts), h.last_seen_at_ms DESC LIMIT ?12",
         )?;
         let rows = statement.query_map(
             params![
@@ -1790,6 +1842,7 @@ fn search_sqlite(
                 session_template_id,
                 session_id,
                 tab_lineage_id,
+                pane_key,
                 remote_context,
                 failures_only,
                 user_commands_only,
@@ -1837,6 +1890,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
             .get::<_, Option<i64>>(14)?
             .and_then(|value| u64::try_from(value).ok()),
         remote_context: row.get::<_, i64>(23)? != 0,
+        pane_key: row.get(24)?,
         started_at: from_millis(row.get(15)?),
         duration_ms: row
             .get::<_, Option<i64>>(16)?
@@ -2059,6 +2113,10 @@ impl HotCache {
                     && request
                         .tab_lineage_id
                         .is_none_or(|tab_id| entry.tab_lineage_id == Some(tab_id))
+                    && request
+                        .pane_key
+                        .as_ref()
+                        .is_none_or(|pane_key| entry.pane_key.as_ref() == Some(pane_key))
                     && request
                         .remote_context
                         .is_none_or(|remote| entry.remote_context == remote)
@@ -2583,6 +2641,7 @@ mod tests {
             profile_id: None,
             session_id: SessionId::new(),
             tab_lineage_id: TabLineageId::new(),
+            pane_key: Some("pane".to_owned()),
             block_id: BlockId::new(),
             source: CommandSource::Typed,
             cwd: Some(PathBuf::from("/tmp")),
@@ -2916,6 +2975,62 @@ mod tests {
     }
 
     #[test]
+    fn pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("history.sqlite3");
+        prepare_database(&path).expect("prepare");
+        let mut connection = open_writer(&path).expect("writer");
+        let cache = Arc::new(RwLock::new(HotCache::new(1_000, 1_000_000)));
+        let tab = TabLineageId::new();
+        let mut left = draft("git status");
+        left.tab_lineage_id = tab;
+        left.pane_key = Some("pane-left".to_owned());
+        let mut right = draft("cargo test");
+        right.tab_lineage_id = tab;
+        right.pane_key = Some("pane-right".to_owned());
+        for entry in [&left, &right] {
+            record_entry(
+                Some(&mut connection),
+                &HistoryConfig::default(),
+                entry,
+                &cache,
+            )
+            .expect("record");
+        }
+        let request = HistorySearchRequest {
+            tab_lineage_id: Some(tab),
+            pane_key: Some("pane-left".to_owned()),
+            user_commands_only: true,
+            ..HistorySearchRequest::default()
+        };
+        let entries = search_sqlite(&connection, &request).expect("pane search");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "git status");
+        assert_eq!(entries[0].pane_key.as_deref(), Some("pane-left"));
+        let cached = cache.read().search_filtered(&request);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].command, "git status");
+        let empty_query_cached = cache.read().search_filtered(&HistorySearchRequest {
+            query: String::new(),
+            limit: 500,
+            ..request
+        });
+        assert_eq!(empty_query_cached.len(), 1);
+        assert_eq!(empty_query_cached[0].command, "git status");
+        // A tab-lineage-only selector still sees both panes; only the pane filter separates them.
+        let both = search_sqlite(
+            &connection,
+            &HistorySearchRequest {
+                tab_lineage_id: Some(tab),
+                user_commands_only: true,
+                ..HistorySearchRequest::default()
+            },
+        )
+        .expect("tab search");
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
     fn cache_prefers_current_session() {
         let mut cache = HotCache::new(100, 1_000_000);
         let current = SessionId::new();
@@ -2932,6 +3047,7 @@ mod tests {
                 profile_id: None,
                 session_id: Some(value.session_id),
                 tab_lineage_id: Some(value.tab_lineage_id),
+                pane_key: value.pane_key,
                 block_id: Some(value.block_id),
                 source: CommandSource::Typed,
                 cwd: value.cwd,
@@ -2980,6 +3096,7 @@ mod tests {
             profile_id: None,
             session_id: Some(session),
             tab_lineage_id: Some(TabLineageId::new()),
+            pane_key: Some("pane".to_owned()),
             block_id: Some(first_block),
             source: CommandSource::Typed,
             cwd: Some(PathBuf::from("/repo")),
@@ -3005,6 +3122,7 @@ mod tests {
             profile_id: None,
             session_id: session,
             tab_lineage_id: TabLineageId::new(),
+            pane_key: Some("pane".to_owned()),
             block_id: second_block,
             source: CommandSource::Rerun,
             cwd: Some(PathBuf::from("/repo")),
@@ -3045,6 +3163,7 @@ mod tests {
             profile_id: None,
             session_id,
             tab_lineage_id,
+            pane_key: Some("pane".to_owned()),
             block_id: BlockId::new(),
             source: CommandSource::Typed,
             cwd: Some(PathBuf::from("/repo")),
@@ -3191,6 +3310,7 @@ mod tests {
             profile_id: None,
             session_id: Some(session_id),
             tab_lineage_id: Some(tab_lineage_id),
+            pane_key: Some("pane".to_owned()),
             block_id: Some(BlockId::new()),
             source: CommandSource::Typed,
             cwd: Some(PathBuf::from("/repo")),

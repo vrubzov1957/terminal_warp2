@@ -30,9 +30,9 @@ use gpui::{
     Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FollowMode, FontId,
     FontWeight, GlyphId, HighlightStyle, Hsla, IntoElement, KeyDownEvent, Keystroke, ListAlignment,
     ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString,
-    Subscription, Task, TextRun, TouchPhase, UniformListScrollHandle, Window, bounds, canvas,
-    deferred, div, fill, font, list, point, prelude::*, px, size, uniform_list,
+    Pixels, Point, Render, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    Task, TextRun, TouchPhase, UniformListScrollHandle, Window, bounds, canvas, deferred, div,
+    fill, font, list, point, prelude::*, px, size, uniform_list,
 };
 use gpui_base::input::{InputBaseState, InputModeKind, NexusCaretShape};
 use gpui_component::input::{
@@ -79,8 +79,8 @@ use nexus_intelligence::{
     ShellCatalog as IntelligenceShellCatalog, ShellHistoryEntry, ShellHistoryRequest,
     ShellHistorySource, SyntaxKind, TargetLocation, analyze_shell, exact_uri_target,
     extract_output_targets, open_local_target as open_target_local,
-    open_local_target_with_system_checked, parse_shell_history_bytes, quoter_for,
-    reveal_local_target, token_at_cursor,
+    open_local_target_in_zed_project, open_local_target_with_system_checked,
+    parse_shell_history_bytes, quoter_for, reveal_local_target, token_at_cursor,
 };
 use nexus_ipc::{PaneMeta, PaneSpawnSpec, TerminalLaunchSettings};
 use nexus_local_intent::{
@@ -4926,6 +4926,66 @@ enum GitReviewRenderRow {
         shown: usize,
         total: usize,
     },
+}
+
+impl GitReviewRenderRow {
+    fn file_index(&self) -> Option<usize> {
+        match self {
+            Self::FileHeader { file_index }
+            | Self::HunkHeader { file_index, .. }
+            | Self::Line { file_index, .. }
+            | Self::Notice { file_index, .. } => Some(*file_index),
+            Self::TruncationNotice { .. } => None,
+        }
+    }
+}
+
+/// Index of the file that owns the top visible diff row, for the floating sticky file pill.
+/// `vertical_offset_y` is the list scroll offset (negative when scrolled down). At the very top
+/// (`row 0`, the first file header) no pill is needed because the header itself is visible.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn git_review_sticky_file_index(
+    rows: &[GitReviewRenderRow],
+    vertical_offset_y: f32,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let top_row = ((-vertical_offset_y) / GIT_DIFF_ROW_HEIGHT)
+        .floor()
+        .max(0.0) as usize;
+    let top_row = top_row.min(rows.len() - 1);
+    if top_row == 0 {
+        return None;
+    }
+    rows[..=top_row]
+        .iter()
+        .rev()
+        .find_map(GitReviewRenderRow::file_index)
+}
+
+/// Split a relative display path into `(directory_prefix, file_name)`. The directory prefix keeps
+/// its trailing separator and is empty for a file at the repository root. The sticky file pill
+/// renders the prefix muted and the file name in the theme foreground.
+fn git_review_sticky_path_parts(display: &str) -> (&str, &str) {
+    let split = display
+        .rfind(std::path::is_separator)
+        .map_or(0, |index| index + 1);
+    display.split_at(split)
+}
+
+/// Open a Git Review file through Zed when its CLI is installed (the repository root is the
+/// Zed project, the changed file is the active item), falling back to the system default
+/// application. The Zed check is a cheap CLI path probe; any failure falls back transparently.
+fn open_git_review_file(project_root: &Path, file: &Path) -> Result<(), String> {
+    if open_local_target_in_zed_project(project_root, file).is_ok() {
+        return Ok(());
+    }
+    open_target_local(file, TargetLocation::default())
 }
 
 struct WorkspaceSearchReviewState {
@@ -10614,6 +10674,7 @@ impl PaneView {
                 session_template_id: Some(session_template_id),
                 session_id: None,
                 tab_lineage_id: None,
+                pane_key: None,
                 remote_context: Some(true),
                 failures_only: false,
                 user_commands_only: true,
@@ -10676,8 +10737,9 @@ impl PaneView {
             return;
         }
 
-        // Local tabs prefetch their own recorded history by tab lineage, never the global
-        // shell-history file shared with other tabs.
+        // Local panes prefetch only their own recorded history by stable pane key: split panes
+        // of one tab share a tab lineage but must not see each other's commands, and the global
+        // shell-history file is reserved for explicit search.
         let receiver = self.services.history.search(HistorySearchRequest {
             request_generation: 0,
             query: String::new(),
@@ -10686,7 +10748,8 @@ impl PaneView {
             project_workspace_id: None,
             session_template_id: None,
             session_id: None,
-            tab_lineage_id: Some(self.tab_lineage_id),
+            tab_lineage_id: None,
+            pane_key: Some(self.pane_key.clone()),
             remote_context: None,
             failures_only: false,
             user_commands_only: true,
@@ -11204,6 +11267,27 @@ impl PaneView {
         cx.notify();
     }
 
+    /// File shown in the floating sticky pill at the top of the Git Review diff:
+    /// `(file_index, parent_directory_prefix, file_name)`. The directory prefix keeps its
+    /// trailing separator and is empty for a file at the repository root; the pill renders it
+    /// muted and the file name in the theme foreground.
+    fn git_review_sticky_file_target(&self) -> Option<(usize, String, String)> {
+        let snapshot = self.git_review_snapshot.as_deref()?;
+        let offset = self
+            .git_review_diff_scroll
+            .0
+            .borrow()
+            .base_handle
+            .offset()
+            .y;
+        let file_index =
+            git_review_sticky_file_index(&self.git_review_render_rows, f32::from(offset))?;
+        let file = snapshot.files.get(file_index)?;
+        let display = file.display_path().display().to_string();
+        let (directory, name) = git_review_sticky_path_parts(&display);
+        Some((file_index, directory.to_owned(), name.to_owned()))
+    }
+
     /// Translate a window-space pointer position into a selection point (row + byte offset)
     /// inside the Git Review rows. `None` before the body has been laid out or when no snapshot
     /// is shown.
@@ -11307,7 +11391,7 @@ impl PaneView {
         let full = snapshot.repository_root.join(&relative);
         let path_label = relative.display().to_string();
         self.status_message = Some(match target {
-            GitReviewLinkTarget::File => open_target_local(&full, TargetLocation::default())
+            GitReviewLinkTarget::File => open_git_review_file(&snapshot.repository_root, &full)
                 .map_or_else(
                     |error| error,
                     |()| nexus_i18n::tr_args("Opening {path}", &[("path", &path_label)]),
@@ -11321,6 +11405,38 @@ impl PaneView {
                     |()| nexus_i18n::tr_args("Revealing {path}", &[("path", &path_label)]),
                 )
             }
+        });
+        cx.notify();
+    }
+
+    /// Activate the sticky file pill: plain click opens the file (Zed project when available,
+    /// otherwise the default application), Alt/Option click reveals the file in the system file
+    /// manager. Same rules as the file-header links.
+    fn activate_git_review_sticky_file(
+        &mut self,
+        file_index: usize,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.git_review_snapshot.clone() else {
+            return;
+        };
+        let Some(file) = snapshot.files.get(file_index) else {
+            return;
+        };
+        let relative = file.display_path().to_path_buf();
+        let full = snapshot.repository_root.join(&relative);
+        let path_label = relative.display().to_string();
+        self.status_message = Some(if reveal {
+            reveal_local_target(&full).map_or_else(
+                |error| error,
+                |()| nexus_i18n::tr_args("Revealing {path}", &[("path", &path_label)]),
+            )
+        } else {
+            open_git_review_file(&snapshot.repository_root, &full).map_or_else(
+                |error| error,
+                |()| nexus_i18n::tr_args("Opening {path}", &[("path", &path_label)]),
+            )
         });
         cx.notify();
     }
@@ -11370,7 +11486,7 @@ impl PaneView {
     /// dominant). Both offsets are driven here, so no tick is applied twice.
     fn handle_git_review_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -11562,6 +11678,7 @@ impl PaneView {
                     profile_id: None,
                     session_id: block.session_id,
                     tab_lineage_id: self.tab_lineage_id,
+                    pane_key: Some(self.pane_key.clone()),
                     block_id: block.id,
                     source: block.source,
                     cwd: block.cwd_before.clone(),
@@ -14128,6 +14245,7 @@ impl PaneView {
             session_template_id: self.history_session_template_id(),
             session_id: None,
             tab_lineage_id: None,
+            pane_key: None,
             remote_context: Some(self.snapshot.cwd_is_remote),
             failures_only: false,
             user_commands_only: true,
@@ -14993,9 +15111,9 @@ impl PaneView {
                 (input.value().to_string(), input_cursor_byte(input))
             };
             // Direct SSH and remote-daemon panes keep host/template history. Local Up/Down is
-            // scoped to this tab's lineage: all split panes of the tab share it, and the hot
-            // cache + prefetched history cover sibling panes, daemon reattach and cold restarts.
-            // Global shell history and other local tabs stay in the explicit Ctrl+R search.
+            // scoped to this concrete pane's stable key: split panes of one tab share a lineage
+            // but keep separate histories, and the hot cache + prefetched rows cover daemon
+            // reattach and cold restarts. Global shell history stays in the explicit Ctrl+R search.
             let remote = self.is_remote_session();
             let hot_host_history = match self.history_session_template_id() {
                 Some(session_template_id) if remote => self
@@ -15007,12 +15125,12 @@ impl PaneView {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
-            let hot_tab_history = if remote {
+            let hot_pane_history = if remote {
                 Vec::new()
             } else {
                 self.services
                     .history
-                    .hot_candidates_for_tab_lineage("", 500, self.tab_lineage_id)
+                    .hot_candidates_for_pane("", 500, &self.pane_key)
                     .into_iter()
                     .map(|entry| history_draft_command(&entry.command))
                     .collect::<Vec<_>>()
@@ -15033,7 +15151,7 @@ impl PaneView {
                 )
             } else {
                 prompt_history_matches(
-                    hot_tab_history
+                    hot_pane_history
                         .into_iter()
                         .chain(block_history)
                         .chain(self.external_prompt_history.iter().cloned()),
@@ -15830,7 +15948,7 @@ impl PaneView {
     /// gesture without a timer or a gpui patch. Returns `false` when smooth mode should keep the
     /// native pixel scroll.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn handle_line_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
+    fn handle_line_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         if self.config.terminal.scroll_mode != nexus_domain::config::ScrollMode::Line
             || self.overlay.is_some()
             || self.open_block_menu.is_some()
@@ -16944,7 +17062,7 @@ impl PaneView {
                             cx.stop_propagation();
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         if this.forward_wheel_to_foreground(event, cx) {
                             cx.stop_propagation();
                         }
@@ -18944,7 +19062,7 @@ impl PaneView {
                                 }
                                 let pane = wheel_pane.clone();
                                 window.on_mouse_event(
-                                    move |event: &ScrollWheelEvent,
+                                    move |event: &ScrollEvent,
                                           phase: DispatchPhase,
                                           _window,
                                           cx| {
@@ -19801,7 +19919,7 @@ impl PaneView {
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
                         }))
-                        .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        .on_scroll(cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
                         }))
                         .child(
@@ -20189,7 +20307,7 @@ impl PaneView {
             .shadow_lg()
             .p_1()
             .occlude()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+            .on_scroll(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
             .when_some(output_target, |this, target_menu| {
@@ -20941,11 +21059,7 @@ impl PaneView {
     /// each event on its own is a permanent dead zone for slow swipes and a multi-row jump once a
     /// single event finally crosses the row height. Consuming the gesture even at zero steps keeps
     /// it away from the history list behind the TUI.
-    fn forward_wheel_to_foreground(
-        &mut self,
-        event: &ScrollWheelEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn forward_wheel_to_foreground(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         if !self.foreground_input_active() {
             return false;
         }
@@ -21876,7 +21990,7 @@ impl PaneView {
                                     },
                                 ))
                                 .overflow_y_scrollbar()
-                                .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                                .on_scroll(cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
                                 })),
                         )
@@ -22465,7 +22579,7 @@ impl PaneView {
             .id("mini-app-panel")
             // Scrollable children own wheel movement while the panel is open. Stop the
             // bubbled event here so it cannot also move the terminal block timeline.
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+            .on_scroll(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
             .absolute()
@@ -22628,7 +22742,7 @@ impl PaneView {
             .on_action(cx.listener(Self::delete_history_entry))
             .on_action(cx.listener(Self::toggle_cwd_filter))
             .on_action(cx.listener(Self::toggle_repository_filter))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(24.0));
                 let changed = this.overlay.as_mut().is_some_and(|overlay| {
                     move_picker_selection_by_wheel(&mut overlay.picker, delta.y)
@@ -23040,7 +23154,7 @@ impl PaneView {
             .absolute()
             .inset_0()
             .occlude()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+            .on_scroll(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
             .key_context("NexusWorkspaceSearchReview")
@@ -23401,6 +23515,7 @@ impl PaneView {
         let error = self.git_review_error.clone();
         let snapshot = self.git_review_snapshot.clone();
         let rows = self.git_review_render_rows.clone();
+        let sticky_file_target = self.git_review_sticky_file_target();
         let query = self.git_review_query.trim().to_owned();
         let has_query = !query.is_empty();
         let query_ascii = query.is_ascii();
@@ -23556,12 +23671,10 @@ impl PaneView {
                         .id("git-review-wheel-surface")
                         .absolute()
                         .inset_0()
-                        .on_scroll_wheel(cx.listener(
-                            |this, event: &ScrollWheelEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.handle_git_review_wheel(event, window, cx);
-                            },
-                        ))
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.handle_git_review_wheel(event, window, cx);
+                        }))
                         .when(self.git_review_hover_link, gpui::Styled::cursor_pointer)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -23571,7 +23684,7 @@ impl PaneView {
                                 this.git_review_menu = None;
                                 let alt = event.modifiers.alt;
                                 let modifier =
-                                    alt || event.modifiers.secondary() || event.modifiers.control;
+                                    alt || event.modifiers.secondary(cx) || event.modifiers.control;
                                 let link = this.git_review_link_target_at(event.position);
                                 if modifier && let Some((file_index, target)) = link {
                                     let target = if alt {
@@ -23670,6 +23783,87 @@ impl PaneView {
                             }),
                         ),
                 )
+                .child(
+                    // The diff list is at least `content_width` wide (it is scrolled horizontally
+                    // inside the clipped body), so the scroll handle's own viewport bounds can end
+                    // far past the visible right edge and a handle-positioned scrollbar would be
+                    // clipped away. Use this overlay element's layout bounds (100% of the body)
+                    // as the viewport instead, exactly like the horizontal scrollbar below.
+                    Scrollbar::vertical(&self.git_review_diff_scroll)
+                        .id("git-review-vertical-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                )
+                .when_some(
+                    sticky_file_target,
+                    |this, (file_index, directory, file_name)| {
+                        this.child(
+                            div()
+                                .id("git-review-sticky-pill")
+                                .absolute()
+                                .top(px(6.0 * zoom))
+                                .left(px(0.0))
+                                .right(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("git-review-sticky-pill-button")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .bg(Palette::background())
+                                        .text_color(Palette::foreground())
+                                        .text_size(px(10.5 * zoom))
+                                        .line_height(px(14.0 * zoom))
+                                        .max_w(px(420.0 * zoom))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.git_review_focus.focus(window, cx);
+                                                    this.git_review_menu = None;
+                                                    this.git_review_pending_click = None;
+                                                    this.activate_git_review_sticky_file(
+                                                        file_index,
+                                                        event.modifiers.alt,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .when(!directory.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_color(Palette::muted())
+                                                    .child(directory),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_color(Palette::foreground())
+                                                .child(file_name),
+                                        ),
+                                ),
+                        )
+                    },
+                )
                 .horizontal_scrollbar(&self.git_review_horizontal_scroll)
                 .into_any_element()
         };
@@ -23683,7 +23877,7 @@ impl PaneView {
             .absolute()
             .inset_0()
             .track_focus(&self.git_review_focus)
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+            .on_scroll(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
             .key_context("NexusGitReview")
@@ -23692,7 +23886,8 @@ impl PaneView {
                 if key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
                     this.close_git_review(window, cx);
-                } else if event.keystroke.modifiers.secondary() || event.keystroke.modifiers.control
+                } else if event.keystroke.modifiers.secondary(cx)
+                    || event.keystroke.modifiers.control
                 {
                     if key.eq_ignore_ascii_case("c") {
                         cx.stop_propagation();
@@ -24547,7 +24742,7 @@ fn render_timeline_virtual_block_header(
                             cx.stop_propagation();
                         }),
                     )
-                    .on_scroll_wheel(window.listener_for(&state.pane, |_, _, _, cx| {
+                    .on_scroll(window.listener_for(&state.pane, |_, _, _, cx| {
                         cx.stop_propagation();
                     }))
                     .child(
@@ -35569,6 +35764,51 @@ mod tests {
             super::git_review_file_stats_labels(&file),
             ("+0".to_owned(), "-5".to_owned())
         );
+    }
+
+    #[test]
+    fn git_review_sticky_pill_tracks_the_top_visible_file() {
+        use super::{GitReviewRenderRow, git_review_sticky_file_index};
+        let rows = [
+            GitReviewRenderRow::FileHeader { file_index: 0 },
+            GitReviewRenderRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 0,
+            },
+            GitReviewRenderRow::FileHeader { file_index: 1 },
+            GitReviewRenderRow::Line {
+                file_index: 1,
+                hunk_index: 0,
+                line_index: 0,
+            },
+            GitReviewRenderRow::TruncationNotice {
+                shown: 2,
+                total: 10,
+            },
+        ];
+        // Top of the list shows the file header itself, so no floating pill is needed.
+        assert_eq!(git_review_sticky_file_index(&rows, 0.0), None);
+        assert_eq!(git_review_sticky_file_index(&[], 0.0), None);
+        assert_eq!(git_review_sticky_file_index(&rows, -19.0), Some(0));
+        assert_eq!(git_review_sticky_file_index(&rows, -38.0), Some(1));
+        assert_eq!(git_review_sticky_file_index(&rows, -76.0), Some(1));
+        assert_eq!(git_review_sticky_file_index(&rows, 5.0), None);
+    }
+
+    #[test]
+    fn git_review_sticky_pill_splits_directory_from_file_name() {
+        use super::git_review_sticky_path_parts;
+        assert_eq!(
+            git_review_sticky_path_parts("crates/nexus-ui/src/pane.rs"),
+            ("crates/nexus-ui/src/", "pane.rs")
+        );
+        assert_eq!(git_review_sticky_path_parts("README.md"), ("", "README.md"));
+        assert_eq!(
+            git_review_sticky_path_parts("docs/working/"),
+            ("docs/working/", "")
+        );
+        assert_eq!(git_review_sticky_path_parts(""), ("", ""));
     }
 
     #[test]

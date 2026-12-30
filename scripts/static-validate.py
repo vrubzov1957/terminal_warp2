@@ -152,8 +152,9 @@ def local_package_lock_dependencies() -> None:
                 if isinstance(value, dict) and value.get("optional") is True:
                     continue
                 # A `dep.workspace = true` entry inherits the rename declared by the workspace
-                # manifest (`gpui = { package = "gpui-pre", ... }`), and Cargo.lock records the real
-                # package name, so the rename has to be resolved here too.
+                # manifest (for example `gpui-platform = { package = "gpui_platform", ... }`), and
+                # Cargo.lock records the real package name, so the rename has to be resolved here
+                # too.
                 package = (
                     value.get("package") if isinstance(value, dict) else None
                 ) or workspace_renames.get(name, name)
@@ -625,8 +626,8 @@ def iteration_155_contracts() -> None:
         '"open-session-switcher"',
         '"new-session"',
         'KeyBinding::new("cmd-k", OpenSessionSwitcher',
-        'KeyBinding::new("cmd-n", NewSession',
-        'KeyBinding::new("cmd-alt-n", NewTab',
+        'KeyBinding::new("cmd-alt-n", NewSession',
+        'KeyBinding::new("cmd-n", NewTab',
     ):
         if marker not in actions:
             fail(f"iteration-155 contract: session command marker lost ({marker!r})")

@@ -280,6 +280,7 @@ fn layout_tab_from_persisted(tab: &PersistedTabState) -> LayoutTab {
     LayoutTab {
         id: tab.tab_id,
         title: tab.title.clone(),
+        custom_title: tab.custom_title.clone(),
         pinned: tab.pinned,
         color: tab.color.clone(),
         tab_lineage_id: Some(tab.tab_lineage_id),
@@ -451,6 +452,7 @@ pub fn persisted_from_layout(
                 tab_lineage_id,
                 pane_key: primary.map_or_else(String::new, |pane| pane.pane_key.clone()),
                 title: tab.title.clone(),
+                custom_title: tab.custom_title.clone(),
                 pinned: tab.pinned,
                 color: tab.color.clone(),
                 pane_kind: primary.map_or_else(
@@ -686,6 +688,7 @@ mod tests {
             tab_lineage_id: nexus_domain::TabLineageId::new(),
             pane_key: String::new(),
             title: "shell".to_owned(),
+            custom_title: None,
             pinned: false,
             color: "standard".to_owned(),
             pane_kind: PersistedPaneKind::Local {
@@ -784,6 +787,7 @@ mod tests {
             tab_lineage_id: nexus_domain::TabLineageId::new(),
             pane_key: pane.pane_key.clone(),
             title: "shell".to_owned(),
+            custom_title: None,
             pinned: false,
             color: "standard".to_owned(),
             pane_kind: crate::PersistedPaneKind::Local {
@@ -817,6 +821,7 @@ mod tests {
         let tab = &mut layout.sessions[0].tabs[0];
         let lineage = nexus_domain::TabLineageId::new();
         tab.tab_lineage_id = Some(lineage);
+        tab.custom_title = Some("Build".to_owned());
         tab.panes[0].git_review_root = Some("/tmp/review-repo".to_owned());
         let archived_a = nexus_domain::TabLineageId::new();
         let mut archive = PersistedWorkspaceState::default();
@@ -848,6 +853,7 @@ mod tests {
             tab_lineage_id: lineage,
             pane_key: tab.panes[0].pane_key.clone(),
             title: tab.title.clone(),
+            custom_title: None,
             pinned: false,
             color: tab.color.clone(),
             pane_kind: PersistedPaneKind::Local {
@@ -873,6 +879,10 @@ mod tests {
             Some(Path::new("/tmp/review-repo"))
         );
         let round_trip = layout_from_persisted(&merged);
+        assert_eq!(
+            round_trip.sessions[0].tabs[0].custom_title.as_deref(),
+            Some("Build")
+        );
         assert_eq!(
             round_trip.sessions[0].tabs[0].panes[0]
                 .git_review_root

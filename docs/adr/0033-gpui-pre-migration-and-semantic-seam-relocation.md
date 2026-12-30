@@ -1,6 +1,6 @@
 # ADR 0033 — Move the UI to the `gpui-pre` 0.3.9 line and put the semantic seam under the components
 
-**Status:** Accepted for iteration 142
+**Status:** Superseded by ADR-0109 (official GPUI 0.3.0 migration)
 **Date:** 2026-11-12
 **Supersedes:** the `gpui 0.2.2` / `gpui-component 0.5.1` pins and the patch layout they implied
 

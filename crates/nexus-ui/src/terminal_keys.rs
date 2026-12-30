@@ -189,7 +189,10 @@ mod tests {
     use super::*;
 
     fn bytes(keys: &str, mode: TermMode) -> Option<Vec<u8>> {
-        keystroke_to_bytes(&Keystroke::parse(keys).unwrap(), mode)
+        keystroke_to_bytes(
+            &Keystroke::parse_with_os(keys, crate::host_os()).unwrap(),
+            mode,
+        )
     }
 
     #[test]

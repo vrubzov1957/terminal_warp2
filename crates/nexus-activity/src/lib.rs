@@ -300,6 +300,9 @@ pub struct PersistedTabState {
     #[serde(default)]
     pub pane_key: String,
     pub title: String,
+    /// User-assigned tab name; additive and optional so older archives restore unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     pub pinned: bool,
     pub color: String,
     pub pane_kind: PersistedPaneKind,
@@ -960,6 +963,7 @@ mod topology_tests {
             pane_key: String::new(),
             tab_lineage_id: nexus_domain::TabLineageId::new(),
             title: "zsh".to_owned(),
+            custom_title: None,
             pinned: false,
             color: "standard".to_owned(),
             pane_kind: PersistedPaneKind::Local {

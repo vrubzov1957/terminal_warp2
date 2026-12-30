@@ -13,6 +13,25 @@
   <key>CFBundleShortVersionString</key><string>__NEXUS_VERSION__</string>
   <key>CFBundleVersion</key><string>__NEXUS_BUILD__</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key><string>New Nexus Tab Here</string>
+      </dict>
+      <key>NSMessage</key><string>openTab</string>
+      <key>NSRequiredContext</key>
+      <dict>
+        <key>NSTextContent</key><string>FilePath</string>
+      </dict>
+      <key>NSSendTypes</key>
+      <array>
+        <string>NSFilenamesPboardType</string>
+        <string>public.plain-text</string>
+      </array>
+    </dict>
+  </array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>

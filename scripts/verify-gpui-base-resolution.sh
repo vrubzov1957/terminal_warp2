@@ -8,7 +8,7 @@ if [[ -z "$REAL_CARGO" ]]; then
   echo "[nexus-semantic-input] cargo: command not found" >&2
   exit 127
 fi
-EXPECTED="$ROOT/target/nexus-third-party/gpui-base-0.7.3"
+EXPECTED="$ROOT/target/nexus-third-party/gpui-base-1.2.0"
 
 # Materialize first so the checked-in relative path exists even on a pristine checkout.
 "$ROOT/scripts/prepare-gpui-base-semantic-patch.sh" >/dev/null

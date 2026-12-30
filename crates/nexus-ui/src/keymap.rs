@@ -199,9 +199,13 @@ fn install(cx: &mut App, runtime: &KeymapRuntime) {
         let Some(spec) = shortcut_spec(&resolved.action) else {
             continue;
         };
-        bindings.push(
-            spec.binding_in_context(&resolved.sequence.to_gpui(), resolved.context.as_deref()),
-        );
+        if let Some(binding) = spec.binding_in_context(
+            &resolved.sequence.to_gpui(),
+            resolved.context.as_deref(),
+            cx,
+        ) {
+            bindings.push(binding);
+        }
     }
     cx.bind_keys(bindings);
     // The clearing pass drops every `OpenSettings` binding; add the punctuation chords back last
@@ -238,11 +242,9 @@ fn resolve_runtime(overrides: &BTreeMap<String, String>, lua: LuaLayer) -> Keyma
 fn validate_gpui_bindings(resolution: &mut Resolution, diagnostics: &mut Vec<Diagnostic>) {
     resolution.bindings.retain(|binding| {
         let chord = binding.sequence.to_gpui();
-        let chord_ok = binding
-            .sequence
-            .0
-            .iter()
-            .all(|chord| gpui::Keystroke::parse(&chord.to_gpui()).is_ok());
+        let chord_ok = binding.sequence.0.iter().all(|chord| {
+            gpui::Keystroke::parse_with_os(&chord.to_gpui(), crate::host_os()).is_ok()
+        });
         if !chord_ok {
             diagnostics.push(Diagnostic::error(
                 binding.source.clone(),

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms: macOS and Windows">
-  <img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99">
+  <img src="https://img.shields.io/badge/rust-1.100-000.svg?logo=rust" alt="Rust 1.100">
 </p>
 
 <p align="center">
@@ -89,7 +89,7 @@ Windows builds are also exercised on a real bench machine through
 
 ```bash
 xcode-select --install          # once
-./scripts/bootstrap-macos.sh    # pins Rust 1.99.1, prepares the gpui-base patch
+./scripts/bootstrap-macos.sh    # pins Rust 1.100.0, prepares the gpui-base patch
 just run                        # or ./scripts/run-dev.sh
 just dev                        # temporary .app bundle with Dock integration
 just package-macos              # distributable .app/.zip

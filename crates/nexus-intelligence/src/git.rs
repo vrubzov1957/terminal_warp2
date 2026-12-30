@@ -386,6 +386,20 @@ fn query_context(
     if let Ok(numstat) = run_git(cwd, ["diff", "--numstat", "HEAD", "--"], timeout) {
         (context.added_lines, context.deleted_lines) = parse_numstat(&numstat);
     }
+    // `git diff --numstat HEAD` never includes untracked files, so a newly added file showed
+    // `+0` even when it had hundreds of lines. Count untracked working-tree files the same way
+    // the Git Review panel synthesizes them: text files only, capped per file.
+    if status.lines().any(|line| line.starts_with("? "))
+        && let Ok(untracked) = run_git(
+            cwd,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            timeout,
+        )
+    {
+        context.added_lines = context
+            .added_lines
+            .saturating_add(untracked_added_lines(&root, &untracked));
+    }
     context.repository_root = Some(root.clone());
     context.worktree_fingerprint = worktree_fingerprint(&root, &status, git_dir.as_deref());
     if let Some(git_dir) = git_dir {
@@ -554,6 +568,35 @@ fn parse_porcelain_v2(output: &str, include_ahead_behind: bool) -> GitContext {
         }
     }
     context
+}
+
+const UNTRACKED_LINE_SCAN_MAX_BYTES: u64 = 512 * 1024;
+const UNTRACKED_LINE_SCAN_MAX_FILES: usize = 512;
+
+/// Added-line total for untracked files listed by `git ls-files --others --exclude-standard -z`.
+fn untracked_added_lines(root: &Path, list: &str) -> u32 {
+    list.split('\0')
+        .filter(|relative| !relative.is_empty())
+        .take(UNTRACKED_LINE_SCAN_MAX_FILES)
+        .fold(0_u32, |total, relative| {
+            total.saturating_add(untracked_file_lines(&root.join(relative)).unwrap_or(0))
+        })
+}
+
+fn untracked_file_lines(path: &Path) -> Option<u32> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > UNTRACKED_LINE_SCAN_MAX_BYTES
+    {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.iter().take(8_192).any(|byte| *byte == 0) {
+        return None;
+    }
+    let lines = String::from_utf8_lossy(&bytes).lines().count();
+    u32::try_from(lines).ok()
 }
 
 fn parse_numstat(output: &str) -> (u32, u32) {
@@ -760,6 +803,18 @@ mod tests {
             parse_numstat("10\t2\tsrc/lib.rs\n-\t-\tassets/logo.png\n3\t7\tREADME.md\n");
         assert_eq!(added, 13);
         assert_eq!(deleted, 9);
+    }
+
+    #[test]
+    fn untracked_files_contribute_their_line_count() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("notes.txt"), "one\ntwo\nthree\n").expect("write notes");
+        fs::create_dir_all(temp.path().join("nested")).expect("create nested");
+        fs::write(temp.path().join("nested/code.rs"), "fn a() {}\nfn b() {}").expect("write code");
+        fs::write(temp.path().join("binary.dat"), b"a\0b\0").expect("write binary");
+        let list = "notes.txt\0binary.dat\0nested/code.rs\0missing.txt\0";
+        assert_eq!(untracked_added_lines(temp.path(), list), 5);
+        assert_eq!(untracked_added_lines(temp.path(), ""), 0);
     }
 
     #[test]

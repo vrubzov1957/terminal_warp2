@@ -253,7 +253,7 @@ pub struct TerminalConfig {
     #[serde(skip_serializing)]
     pub keep_command_bar_for_short_commands: Option<bool>,
     pub term: String,
-    /// Wheel behaviour: whole rows by default, pixel-smooth as an opt-in.
+    /// Wheel behaviour: pixel-smooth by default, whole rows as an opt-in.
     pub scroll_mode: ScrollMode,
     /// VT engine for new panes.
     pub vt_engine: VtEngineKind,
@@ -278,7 +278,7 @@ impl Default for TerminalConfig {
             running_command_presentation: RunningCommandPresentation::PersistentComposer,
             keep_command_bar_for_short_commands: None,
             term: "xterm-256color".to_owned(),
-            scroll_mode: ScrollMode::Line,
+            scroll_mode: ScrollMode::Smooth,
             vt_engine: default_vt_engine(),
             vt_engine_explicit: false,
         }
@@ -342,15 +342,15 @@ pub enum CursorStyle {
     Underline,
 }
 
-/// Terminal wheel behaviour. Rex defaults to whole-row scrolling and exposes a pixel-smooth
-/// opt-in; the same contract is used here.
+/// Terminal wheel behaviour. Pixel-smooth scrolling is the default; whole-row scrolling
+/// remains an explicit opt-in for users who prefer row snapping.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollMode {
-    /// Whole visual rows, with momentum settled onto the nearest row. The default.
-    #[default]
+    /// Whole visual rows, with momentum settled onto the nearest row.
     Line,
-    /// Pixel offset with no row snapping (the pre-154 behaviour).
+    /// Pixel offset with no row snapping. The default.
+    #[default]
     Smooth,
 }
 
@@ -2145,13 +2145,13 @@ keep_command_bar_for_short_commands = false
     }
 
     #[test]
-    fn iteration_154_defaults_use_merino_and_line_scrolling() {
+    fn iteration_154_defaults_use_merino_and_smooth_scrolling() {
         let config = AppConfig::default();
         assert!(config.appearance.theme.is_empty());
         assert_eq!(config.appearance.appearance_mode, AppearanceMode::Dark);
         assert_eq!(config.appearance.dark_theme, "merino-dark");
         assert_eq!(config.appearance.light_theme, "merino-light");
-        assert_eq!(config.terminal.scroll_mode, ScrollMode::Line);
+        assert_eq!(config.terminal.scroll_mode, ScrollMode::Smooth);
         assert!(!config.appearance.sync_with_os);
         assert!(!config.appearance.vertical_tabs);
         assert!((config.appearance.vertical_tabs_width - 200.0).abs() < f32::EPSILON);

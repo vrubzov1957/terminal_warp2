@@ -22,6 +22,7 @@ members = [
   "crates/nexus-project-workspace",
   "crates/nexus-testkit",
   "crates/nexus-git-review",
+  "crates/nexus-macos-services",
   "crates/nexus-mascot",
   "crates/nexus-ai",
   "crates/nexus-policy",
@@ -44,9 +45,9 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.181"
+version = "0.1.182"
 edition = "2024"
-rust-version = "1.99.0"
+rust-version = "1.100"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -73,30 +74,32 @@ alacritty_terminal = "0.25.1"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.12.0"
 unicode-normalization = "0.1.25"
-# `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,
-# so the rename here is what keeps every `use gpui::…` in the workspace unchanged. The `gpui`
-# crate on crates.io is a one-off October 2025 snapshot that is no longer updated. Pinned
-# exactly: GPUI is pre-1.0 and breaks on minor bumps (ADR-0033).
-gpui = { package = "gpui-pre", version = "=0.3.9" }
+# Official GPUI, published on crates.io from zed-industries/gpui since 0.3.0 (ADR-0109). Its
+# library is named `gpui`, so every `use gpui::…` in the workspace is unchanged. Pinned exactly:
+# GPUI is pre-1.0 and breaks on minor bumps.
+gpui = "=0.3.0"
 # The platform constructor. GPUI 0.3.x no longer exposes `Application::new()`; an app is built by
 # `gpui_platform::application()`, which picks the host's windowing and text backends. `font-kit`
 # is the macOS text system, `x11`/`wayland` are the Linux backends (inert elsewhere), and both
 # Linux features are required because the backend panics on the first frame without one.
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = [
+gpui-platform = { package = "gpui_platform", version = "=0.3.0", features = [
     "font-kit",
     "x11",
     "wayland",
 ] }
-# 0.7.3 is the gpui-component release whose manifest pins `gpui-pre =0.3.9` exactly, so the graph
-# carries exactly one GPUI. A `gpui-component` outside the 0.7 line targets another GPUI snapshot
-# and would compile a second, unusable copy of the framework (ADR-0033).
-gpui-component = { version = "=0.7.3", default-features = false }
-# The editing engine behind gpui-component's inputs. From 0.6 on it is its own crate, and Nexus
-# names its state types directly: the composer is `TextareaState` (multi-line, auto-grow) while a
-# field is `InputState`, and the helpers they share are generic over `InputModeKind`.
-gpui-base = "=0.7.3"
+# 1.2.0 is the gpui-component release whose manifest pins official `gpui =0.3.0` exactly, so the
+# graph carries exactly one GPUI. A `gpui-component` outside the 1.2 line targets another GPUI
+# snapshot and would compile a second, unusable copy of the framework (ADR-0109). The default
+# feature `gpui-pre` is the crate's name for the `gpui` dependency wiring in this release line;
+# the workspace enables it explicitly because it disables default features.
+gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-pre"] }
+# The editing engine behind gpui-component's inputs. Nexus names its state types directly: the
+# composer is `TextareaState` (multi-line, auto-grow) while a field is `InputState`, and the
+# helpers they share are generic over `InputModeKind`.
+gpui-base = "=1.2.0"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSEvent", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSString", "NSURL"] }
 smallvec = { version = "1.15.1", features = ["serde"] }
 indexmap = { version = "2.12.0", features = ["serde"] }
 bitflags = { version = "2.10.0", features = ["serde"] }

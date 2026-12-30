@@ -8,8 +8,8 @@
 )]
 
 use gpui::{
-    App, AppContext, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowAppearance,
-    WindowBounds, WindowHandle, WindowOptions, actions, px, size,
+    App, AppContext, Menu, MenuItem, SystemMenuType, Task, TaskExt as _, TitlebarOptions,
+    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode, highlighter::HighlightTheme};
 use nexus_domain::AppConfig;
@@ -86,11 +86,14 @@ fn main() -> anyhow::Result<()> {
     // GPUI 0.3 has no `Application::new()`: a process picks its windowing and text backends
     // through `gpui_platform`, which is the only constructor the new line exposes.
     let application = gpui_platform::application();
+    // macOS Finder Services ("New Nexus Tab Here") forward the selected folder on the same
+    // launch-message channel the Windows launch feed uses, so the window opens an extra tab.
+    #[cfg(target_os = "macos")]
+    let launch_feed =
+        launch_feed.or_else(|| Some(nexus_macos_services::install_services_provider()));
     application.on_reopen(move |cx| {
-        if cx.windows().is_empty()
-            && let Err(error) = open_main_window(cx, &reopen_launch, None)
-        {
-            tracing::error!(%error, "failed to reopen Nexus Terminal window");
+        if cx.windows().is_empty() {
+            open_main_window(cx, &reopen_launch, None).detach_and_log_err(cx);
         }
         cx.activate(true);
     });
@@ -106,24 +109,23 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
             let tag = response.tag.to_string();
             if !nexus_ui::focus_notification_target(&tag, cx) && cx.windows().is_empty() {
-                match open_main_window(cx, &LaunchRequest::default(), None) {
+                let window = open_main_window(cx, &LaunchRequest::default(), None);
+                cx.spawn(async move |cx| match window.await {
                     Ok(_) => {
                         // The new workspace is built during the open; retry on the next tick so
                         // the click lands on the finished tab instead of the restored default.
-                        cx.spawn(async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(200))
-                                .await;
-                            cx.update(|cx| {
-                                nexus_ui::focus_notification_target(&tag, cx);
-                            });
-                        })
-                        .detach();
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(200))
+                            .await;
+                        cx.update(|cx| {
+                            nexus_ui::focus_notification_target(&tag, cx);
+                        });
                     }
                     Err(error) => {
                         tracing::warn!(%error, "failed to open a window for a notification click");
                     }
-                }
+                })
+                .detach();
             }
         });
         configure_native_application(cx);
@@ -148,8 +150,26 @@ fn main() -> anyhow::Result<()> {
             }
         })
         .detach();
-        let _window = open_main_window(cx, &launch, launch_feed)
-            .expect("failed to open Nexus Terminal window");
+        let window = open_main_window(cx, &launch, launch_feed);
+        cx.spawn(async move |cx| match window.await {
+            Ok(handle) => {
+                #[cfg(feature = "visual-test-capture")]
+                cx.update(|cx| {
+                    spawn_visual_test_close_window(handle, cx);
+                    install_visual_test_capture(handle, cx);
+                    install_visual_test_resize(handle, cx);
+                    install_visual_test_actions(handle, cx);
+                    install_visual_test_input(handle, cx);
+                });
+                #[cfg(not(feature = "visual-test-capture"))]
+                let _ = handle;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to open Nexus Terminal window");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 
     // `application.run` returns after the event loop quits. Flush the last <256-row capture
@@ -529,7 +549,7 @@ fn open_main_window(
     cx: &mut App,
     launch: &LaunchRequest,
     mut launch_feed: Option<flume::Receiver<nexus_process::launch_channel::LaunchMessage>>,
-) -> anyhow::Result<WindowHandle<Root>> {
+) -> Task<anyhow::Result<WindowHandle<Root>>> {
     let config = AppConfig::load_or_default().unwrap_or_else(|error| {
         tracing::warn!(%error, "using default configuration");
         AppConfig::default()
@@ -540,8 +560,8 @@ fn open_main_window(
     let _ = nexus_domain::theme::set_active_theme_key(config.appearance.resolved_theme_key(true));
     configure_theme(&config, cx);
 
-    let bounds = WindowBounds::centered(size(px(960.0), px(600.0)), cx);
-    let handle = cx.open_window(
+    let bounds = WindowBounds::centered(None, size(px(960.0), px(600.0)), cx);
+    cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: None,
@@ -595,18 +615,7 @@ fn open_main_window(
                 cx.new(|cx| Root::new(workspace, window, cx))
             }
         },
-    )?;
-    #[cfg(feature = "visual-test-capture")]
-    spawn_visual_test_close_window(handle, cx);
-    #[cfg(feature = "visual-test-capture")]
-    install_visual_test_capture(handle, cx);
-    #[cfg(feature = "visual-test-capture")]
-    install_visual_test_resize(handle, cx);
-    #[cfg(feature = "visual-test-capture")]
-    install_visual_test_actions(handle, cx);
-    #[cfg(feature = "visual-test-capture")]
-    install_visual_test_input(handle, cx);
-    Ok(handle)
+    )
 }
 
 /// Permission-free self-capture for `scripts/visual-test.sh`.
@@ -895,11 +904,11 @@ fn install_visual_test_input(handle: WindowHandle<Root>, cx: &mut App) {
 fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
     use gpui::{
         Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
-        ScrollDelta, ScrollWheelEvent, TouchPhase,
+        ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
     };
 
     match kind {
-        "key" => match Keystroke::parse(payload) {
+        "key" => match Keystroke::parse_with_os(payload, nexus_ui::host_os()) {
             Ok(keystroke) => {
                 window.dispatch_keystroke(keystroke, cx);
             }
@@ -1026,11 +1035,12 @@ fn dispatch_visual_input(kind: &str, payload: &str, window: &mut gpui::Window, c
                 ScrollDelta::Pixels(gpui::point(gpui::px(dx), gpui::px(dy)))
             };
             window.dispatch_event(
-                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                PlatformInput::Scroll(ScrollEvent {
                     position,
                     delta,
                     modifiers: Modifiers::none(),
                     touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
                 }),
                 cx,
             );

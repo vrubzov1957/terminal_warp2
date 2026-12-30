@@ -67,6 +67,10 @@ pub struct LayoutSession {
 pub struct LayoutTab {
     pub id: TabId,
     pub title: String,
+    /// User-assigned tab name. `None` means the tab strip derives the name from the focused
+    /// pane. Additive and optional so layouts written before this field load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default = "default_color")]
@@ -264,6 +268,13 @@ pub enum LayoutCommand {
         #[serde(default)]
         color: Option<String>,
     },
+    /// Set or clear the user-assigned tab name without touching panes or focus.
+    SetTabCustomTitle {
+        session_id: SessionId,
+        tab_id: TabId,
+        #[serde(default)]
+        title: Option<String>,
+    },
     /// Set or clear the presentation-only floating card without touching panes or focus.
     SetFloatingPane {
         session_id: SessionId,
@@ -424,6 +435,7 @@ impl WorkspaceLayout {
                 session.tabs.push(LayoutTab {
                     id,
                     title,
+                    custom_title: None,
                     pinned: false,
                     color: default_color(),
                     tab_lineage_id,
@@ -749,6 +761,19 @@ impl WorkspaceLayout {
                 if let Some(color) = color {
                     tab.color = color;
                 }
+                Ok(LayoutCreated {
+                    session_id: Some(session_id),
+                    tab_id: Some(tab_id),
+                    ..LayoutCreated::default()
+                })
+            }
+            LayoutCommand::SetTabCustomTitle {
+                session_id,
+                tab_id,
+                title,
+            } => {
+                let tab = self.tab_mut(session_id, tab_id)?;
+                tab.custom_title = title;
                 Ok(LayoutCreated {
                     session_id: Some(session_id),
                     tab_id: Some(tab_id),

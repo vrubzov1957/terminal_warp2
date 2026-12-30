@@ -13,7 +13,8 @@ use crate::{
         SelectSession8, ShowTerminal, SplitDown, SplitRight, StartBackgroundSessions,
         StopBackgroundSessions, ToggleClassicTerminal, ToggleFullScreen, ToggleMaximizePane,
         ToggleNotifications, TogglePinTab, TogglePrivateMode, ToggleSidePanel, ToggleVerticalTabs,
-        chord_from_keystroke, shortcut_display, validate_shortcut,
+        chord_from_keystroke, new_session_shortcut_label, new_tab_shortcut_label, shortcut_display,
+        validate_shortcut,
     },
     font_family_available,
     motion::{SpringValue, close_config, floating_config, focus_config, split_config},
@@ -28,10 +29,10 @@ use crate::{
 use gpui::{
     AnimationExt as _, AnyElement, AnyWindowHandle, App, BoxShadow, ClipboardItem, Context,
     DragMoveEvent, Entity, ExternalPaths, FocusHandle, Interpolate as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
-    ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, Task, TextRun, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, hsla,
-    point, prelude::*, px, size,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle,
+    SharedString, SpringAnimation, SpringConfig, Task, TextRun, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, hsla, point,
+    prelude::*, px, size,
 };
 use gpui_base::input::{InputBaseState, InputModeKind};
 use gpui_component::Root;
@@ -1621,6 +1622,9 @@ struct Tab {
     ssh_title: Option<String>,
     project_workspace_id: Option<ProjectWorkspaceId>,
     color: TabColor,
+    /// User-assigned name that overrides the pane-derived primary title while the faint path
+    /// stays visible. `None` keeps the automatic name.
+    custom_title: Option<String>,
     dormant: Option<PersistedTabState>,
     maximized: Option<PaneId>,
     /// Presentation-only floating card for this tab. The leaf stays in `group`, so focus and the
@@ -1636,6 +1640,12 @@ impl Tab {
 
     fn pane_count(&self) -> usize {
         self.group.leaf_count()
+    }
+
+    /// Override the pane-derived primary name with the user-assigned tab name; the faint path
+    /// stays unchanged so the directory remains visible next to a renamed tab.
+    fn apply_custom_title(&self, parts: TabTitleParts) -> TabTitleParts {
+        tab_title_parts_with_custom_title(parts, self.custom_title.as_deref())
     }
 
     #[cfg(feature = "mascot")]
@@ -1748,6 +1758,7 @@ enum ClosedTabKind {
 #[derive(Clone, Debug)]
 struct ClosedTab {
     title: String,
+    custom_title: Option<String>,
     session_id: SessionId,
     pinned: bool,
     color: TabColor,
@@ -1950,6 +1961,13 @@ pub struct WorkspaceView {
     /// Manual trackpad scrolling does not set it, so a user scroll is never snapped back.
     tab_scroll_target: Cell<Option<usize>>,
     tab_menu: Option<TabMenuState>,
+    /// Tab whose title is being edited inline in the strip/rail.
+    tab_rename_target: Option<TabId>,
+    tab_rename_input: Entity<InputState>,
+    /// Screen-space bounds of the inline rename field, recorded by its canvas. Used to tell a
+    /// press inside the field (caret placement, text selection) from a press on another item
+    /// (which commits the rename).
+    tab_rename_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     tab_drag: Option<TabDragState>,
     tab_drag_settle: Option<TabDragSettle>,
     /// Floating pane presentation per tab. The leaf stays in the split tree; this map only
@@ -3002,6 +3020,86 @@ impl WorkspaceView {
         true
     }
 
+    fn set_tab_custom_title(&mut self, tab_id: TabId, title: Option<&str>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let title = normalize_tab_custom_title(title);
+        if tab.custom_title == title {
+            return false;
+        }
+        tab.custom_title = title;
+        true
+    }
+
+    fn begin_tab_rename(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        // An already-renamed tab starts with its saved custom name as the initial text of the
+        // field; an automatic tab starts from an empty field with a blinking caret. Leaving
+        // the field empty on commit restores the automatic folder/program title. The editor
+        // is rendered inside the tab itself.
+        let Some(prefill) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab_rename_initial_value(tab.custom_title.as_deref()))
+        else {
+            return;
+        };
+        self.tab_rename_target = Some(tab_id);
+        self.tab_rename_bounds.set(None);
+        self.tab_menu = None;
+        self.session_context_menu = None;
+        self.tab_rename_input.update(cx, |input, cx| {
+            input.set_value(&prefill, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.tab_rename_target.take() else {
+            return;
+        };
+        self.tab_rename_bounds.set(None);
+        let raw = self.tab_rename_input.read(cx).value().trim().to_owned();
+        // Empty text clears the custom name so the tab shows its automatic title again.
+        self.set_tab_custom_title(tab_id, (!raw.is_empty()).then_some(raw.as_str()));
+        self.tab_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.screen == WorkspaceScreen::Terminal {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_rename_target.take().is_none() {
+            return;
+        }
+        self.tab_rename_bounds.set(None);
+        self.tab_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if self.screen == WorkspaceScreen::Terminal {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Drop an in-flight rename when its tab disappeared (closed, or replaced by a session
+    /// switch) so the keyboard is not left captured by a field that is no longer rendered.
+    fn prune_tab_rename_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.tab_rename_target else {
+            return;
+        };
+        if self.tabs.iter().any(|tab| tab.id == tab_id) {
+            return;
+        }
+        self.tab_rename_target = None;
+        self.tab_rename_bounds.set(None);
+        self.tab_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load_or_default().unwrap_or_else(|error| {
             tracing::warn!(%error, "using default configuration");
@@ -3184,6 +3282,7 @@ impl WorkspaceView {
                 ssh_title: ssh_host_id.map(|_| state.title.clone()),
                 project_workspace_id: None,
                 color: TabColor::from_storage(&state.color),
+                custom_title: state.custom_title.clone(),
                 dormant: Some(state),
             });
         }
@@ -3219,6 +3318,7 @@ impl WorkspaceView {
                 ssh_title: None,
                 project_workspace_id: None,
                 color: TabColor::Standard,
+                custom_title: None,
                 dormant: None,
             });
         }
@@ -3425,6 +3525,42 @@ impl WorkspaceView {
             }
         })
         .detach();
+        let tab_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(nexus_i18n::tr("Tab name")));
+        cx.subscribe_in(
+            &tab_rename_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } => this.commit_tab_rename(window, cx),
+                // Moving focus to another control commits, like Enter. A blur that leaves the
+                // window focused on this field (window deactivation, or a frame where the field
+                // is not registered yet) must not end the rename.
+                InputEvent::Blur => {
+                    if this.tab_rename_target.is_some() {
+                        let input_focus = this
+                            .tab_rename_input
+                            .read(cx)
+                            .presentation()
+                            .focus_handle()
+                            .clone();
+                        if window
+                            .focused(cx)
+                            .is_some_and(|focused| focused != input_focus)
+                        {
+                            this.commit_tab_rename(window, cx);
+                        }
+                    }
+                }
+                InputEvent::Change
+                | InputEvent::Focus
+                | InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {}
+            },
+        )
+        .detach();
         let archive_capacity = config.session_archive.max_archives;
         let initial_dark = matches!(
             window.appearance(),
@@ -3465,6 +3601,9 @@ impl WorkspaceView {
             tab_scroll_limit: Cell::new(0.0),
             tab_scroll_target: Cell::new(None),
             tab_menu: None,
+            tab_rename_target: None,
+            tab_rename_input,
+            tab_rename_bounds: Rc::new(Cell::new(None)),
             tab_drag: None,
             tab_drag_settle: None,
             floating_drag: None,
@@ -3627,7 +3766,7 @@ impl WorkspaceView {
                     );
                     tracing::info!(
                         target: "nexus_ui::key_trace",
-                        keystroke = %event.keystroke,
+                        keystroke = %event.keystroke.display(crate::host_os()),
                         action_dispatched = event.action.is_some(),
                         state = %pane_state
                     );
@@ -4756,6 +4895,7 @@ impl WorkspaceView {
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
             project_workspace_id,
             color: TabColor::from_storage(&tab_layout.color),
+            custom_title: tab_layout.custom_title.clone(),
             dormant: None,
         })
     }
@@ -4801,6 +4941,7 @@ impl WorkspaceView {
             ssh_title: ssh_host_id.map(|_| tab_layout.title.clone()),
             project_workspace_id,
             color: TabColor::from_storage(&tab_layout.color),
+            custom_title: tab_layout.custom_title.clone(),
             dormant: Some(state),
         }
     }
@@ -4851,6 +4992,7 @@ impl WorkspaceView {
                 {
                     preserved.pinned = tab.pinned;
                     tab.color.storage_name().clone_into(&mut preserved.color);
+                    preserved.custom_title.clone_from(&tab.custom_title);
                     layout_session.tabs.push(preserved);
                     continue;
                 }
@@ -4907,6 +5049,7 @@ impl WorkspaceView {
                 layout_session.tabs.push(LayoutTab {
                     id: tab.id,
                     title,
+                    custom_title: tab.custom_title.clone(),
                     pinned: tab.pinned,
                     color: tab.color.storage_name().to_owned(),
                     tab_lineage_id,
@@ -5149,6 +5292,7 @@ impl WorkspaceView {
                     state.tab_id = tab.id;
                     state.pinned = tab.pinned;
                     tab.color.storage_name().clone_into(&mut state.color);
+                    state.custom_title.clone_from(&tab.custom_title);
                     let pane = tab.active_pane().read(cx);
                     // Keep the daemon pane key and the split/lineage/type records intact so the
                     // next restart can match the archive to the daemon layout and restore every
@@ -5240,6 +5384,7 @@ impl WorkspaceView {
                     ),
                     pinned: tab.pinned,
                     color: tab.color.storage_name().to_owned(),
+                    custom_title: tab.custom_title.clone(),
                     pane_kind: primary.map_or_else(
                         || PersistedPaneKind::Local {
                             cwd: focused.current_cwd(),
@@ -5520,6 +5665,7 @@ impl WorkspaceView {
                 ssh_title: None,
                 project_workspace_id: None,
                 color: TabColor::Standard,
+                custom_title: None,
                 dormant: None,
             },
         );
@@ -6648,6 +6794,7 @@ impl WorkspaceView {
                 ssh_title: None,
                 project_workspace_id: Some(definition.id),
                 color: TabColor::from_storage(&pending.state.color),
+                custom_title: pending.state.custom_title.clone(),
                 dormant: None,
             };
             self.activate_tab_index(pending.index);
@@ -6665,6 +6812,9 @@ impl WorkspaceView {
                 color: restored
                     .as_ref()
                     .map_or(TabColor::Standard, |closed| closed.color),
+                custom_title: restored
+                    .as_ref()
+                    .and_then(|closed| closed.custom_title.clone()),
                 dormant: None,
             });
             self.activate_tab_index(self.tabs.len().saturating_sub(1));
@@ -6950,6 +7100,7 @@ impl WorkspaceView {
                 ssh_title: Some(ssh_title),
                 project_workspace_id: None,
                 color: TabColor::from_storage(&pending.state.color),
+                custom_title: pending.state.custom_title.clone(),
                 dormant: None,
             };
             self.active_tab = pending.index;
@@ -6967,6 +7118,9 @@ impl WorkspaceView {
                 color: restored
                     .as_ref()
                     .map_or(TabColor::Standard, |closed| closed.color),
+                custom_title: restored
+                    .as_ref()
+                    .and_then(|closed| closed.custom_title.clone()),
                 dormant: None,
             });
             self.active_tab = self.tabs.len().saturating_sub(1);
@@ -7303,6 +7457,7 @@ impl WorkspaceView {
                 ssh_title: Some(host.label.clone()),
                 project_workspace_id: None,
                 color: TabColor::Standard,
+                custom_title: None,
                 dormant: None,
             },
         );
@@ -7610,6 +7765,7 @@ impl WorkspaceView {
                             ssh_title: Some(host.label.clone()),
                             project_workspace_id: None,
                             color: closed.color,
+                            custom_title: closed.custom_title.clone(),
                             dormant: None,
                         });
                         this.active_tab = this.tabs.len().saturating_sub(1);
@@ -9520,6 +9676,7 @@ impl WorkspaceView {
             };
             self.recently_closed.push_front(ClosedTab {
                 title,
+                custom_title: tab.custom_title.clone(),
                 session_id: tab.session_id,
                 pinned: tab.pinned,
                 color: tab.color,
@@ -9615,6 +9772,7 @@ impl WorkspaceView {
                     ssh_title: None,
                     project_workspace_id: None,
                     color: closed.color,
+                    custom_title: closed.custom_title.clone(),
                     dormant: None,
                 });
                 self.active_tab = self.tabs.len().saturating_sub(1);
@@ -11035,24 +11193,7 @@ impl WorkspaceView {
         let view = cx.entity();
         let _ = window;
         cx.defer(move |cx| {
-            let result = open_settings_window(cx, &view);
-            view.update(cx, |workspace, cx| {
-                workspace.settings_window_opening = false;
-                if result.is_err() {
-                    // Leave the fallback screen reachable when the platform refuses a second
-                    // window; the user still gets Settings instead of a silent failure.
-                    workspace.screen = WorkspaceScreen::Settings;
-                    workspace.sync_tab_activity(cx);
-                }
-                cx.notify();
-            });
-            match result {
-                Ok(handle) => tracing::info!(
-                    window_id = ?handle.window_id(),
-                    "opened the Settings window"
-                ),
-                Err(error) => tracing::warn!(%error, "could not open the Settings window"),
-            }
+            open_settings_window(cx, &view);
         });
     }
 
@@ -14432,7 +14573,7 @@ impl WorkspaceView {
                     .h(px(34.0 * zoom))
                     .my(px(3.0 * zoom))
                     .overflow_hidden()
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         let delta = event.delta.pixel_delta(px(34.0));
                         let dx = if delta.x.abs() > px(0.0) {
                             delta.x
@@ -14627,7 +14768,7 @@ impl WorkspaceView {
                         // The label always names the tab after its focused pane: a split moves
                         // focus between panes without changing the tab, so a cached title would
                         // keep naming the pane that happened to be active when the tab opened.
-                        let title_parts = focused_pane_tab_title_with_review(
+                        let title_parts = tab.apply_custom_title(focused_pane_tab_title_with_review(
                             running_command,
                             remote,
                             remote_label,
@@ -14637,7 +14778,7 @@ impl WorkspaceView {
                             pane.tab_cwd_label(),
                             pane.agent_tab_title(),
                             pane.git_review_tab_title(),
-                        );
+                        ));
                         let (tab_activity, tab_running_panes, tab_agent_state) =
                             tab.activity_summary(cx);
                         let leading_status = tab_activity != TabActivity::Idle
@@ -14740,6 +14881,7 @@ impl WorkspaceView {
                             )
                         });
                         let tab_id = tab.id;
+                        let renaming_tab = self.tab_rename_target == Some(tab_id);
                         let dragging_source = self
                             .tab_drag
                             .as_ref()
@@ -14793,27 +14935,30 @@ impl WorkspaceView {
                             .opacity(*tab_opacities.get(&tab.id).unwrap_or(&1.0))
                             .when(dragging_source, |this| this.opacity(0.0))
                             .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.06)))
-                            .when(!tab_drag_active && self.tab_menu.is_none(), |this| {
-                                this.tooltip({
-                                    let cwd = tooltip_cwd.clone();
-                                    let command = tooltip_command.clone();
-                                    let agent = tooltip_agent.clone();
-                                    move |window, cx| {
-                                        let cwd = cwd.clone();
-                                        let command = command.clone();
-                                        let agent = agent.clone();
-                                        gpui_component::tooltip::Tooltip::element(move |_, _| {
-                                            tab_tooltip_content(
-                                                cwd.clone(),
-                                                command.clone(),
-                                                remote,
-                                                agent.clone(),
-                                            )
-                                        })
-                                        .build(window, cx)
-                                    }
-                                })
-                            })
+                            .when(
+                                !tab_drag_active && self.tab_menu.is_none() && !renaming_tab,
+                                |this| {
+                                    this.tooltip({
+                                        let cwd = tooltip_cwd.clone();
+                                        let command = tooltip_command.clone();
+                                        let agent = tooltip_agent.clone();
+                                        move |window, cx| {
+                                            let cwd = cwd.clone();
+                                            let command = command.clone();
+                                            let agent = agent.clone();
+                                            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                                tab_tooltip_content(
+                                                    cwd.clone(),
+                                                    command.clone(),
+                                                    remote,
+                                                    agent.clone(),
+                                                )
+                                            })
+                                            .build(window, cx)
+                                        }
+                                    })
+                                },
+                            )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -14882,10 +15027,18 @@ impl WorkspaceView {
                                     .pl(title_left)
                                     .pr(px(tab_gutter.1))
                                     .overflow_hidden()
-                                    .child(tab_title_row(
-                                        title,
-                                        px(title_font_size * 0.45),
-                                    )),
+                                    .when(renaming_tab, |this| {
+                                        this.child(self.render_tab_rename_field(
+                                            title_font_size,
+                                            cx,
+                                        ))
+                                    })
+                                    .when(!renaming_tab, |this| {
+                                        this.child(tab_title_row(
+                                            title,
+                                            px(title_font_size * 0.45),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -15020,7 +15173,7 @@ impl WorkspaceView {
                         {
                             let pane = tab.active_pane().read(cx);
                             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-                            let title_parts = focused_pane_tab_title_with_review(
+                            let title_parts = tab.apply_custom_title(focused_pane_tab_title_with_review(
                                 pane.active_command_name(),
                                 remote,
                                 remote_label,
@@ -15030,7 +15183,7 @@ impl WorkspaceView {
                                 pane.tab_cwd_label(),
                                 pane.agent_tab_title(),
                                 pane.git_review_tab_title(),
-                            );
+                            ));
                             let icon_kind = if remote {
                                 TabKindIcon::Ssh
                             } else if tab.project_workspace_id.is_some() {
@@ -15269,7 +15422,7 @@ impl WorkspaceView {
                 let running_command = pane.active_command_name();
                 let (remote, remote_label) = self.tab_remote_identity(tab, cx);
                 // Same contract as the horizontal strip: the rail row names the focused pane.
-                let title_parts = focused_pane_tab_title_with_review(
+                let title_parts = tab.apply_custom_title(focused_pane_tab_title_with_review(
                     running_command,
                     remote,
                     remote_label,
@@ -15279,7 +15432,7 @@ impl WorkspaceView {
                     pane.tab_cwd_label(),
                     pane.agent_tab_title(),
                     pane.git_review_tab_title(),
-                );
+                ));
                 let title = tab_title_layout(
                     &mut self.tab_title_layouts,
                     tab.id,
@@ -15563,6 +15716,7 @@ impl WorkspaceView {
                 || (self.config.appearance.tab_running_spinner && activity == TabActivity::Running);
             let spinner = spinner_visible
                 .then(|| tab_spinner_entity(&mut self.tab_spinners, tab_id, icon_color, zoom, cx));
+            let renaming_tab = self.tab_rename_target == Some(tab_id);
             let row = div()
                 .id(SharedString::from(format!("vertical-tab-{tab_id}")))
                 .group(format!("vertical-tab-group-{index}"))
@@ -15599,27 +15753,30 @@ impl WorkspaceView {
                 .opacity(presence)
                 .when(dragging_source, |this| this.opacity(0.0))
                 .hover(|this| this.bg(rgba_opacity(Palette::foreground(), 0.07)))
-                .when(!drag_active && self.tab_menu.is_none(), |this| {
-                    this.tooltip({
-                        let cwd = tooltip_cwd.clone();
-                        let command = tooltip_command.clone();
-                        let agent = tooltip_agent.clone();
-                        move |window, cx| {
-                            let cwd = cwd.clone();
-                            let command = command.clone();
-                            let agent = agent.clone();
-                            gpui_component::tooltip::Tooltip::element(move |_, _| {
-                                tab_tooltip_content(
-                                    cwd.clone(),
-                                    command.clone(),
-                                    remote,
-                                    agent.clone(),
-                                )
-                            })
-                            .build(window, cx)
-                        }
-                    })
-                })
+                .when(
+                    !drag_active && self.tab_menu.is_none() && !renaming_tab,
+                    |this| {
+                        this.tooltip({
+                            let cwd = tooltip_cwd.clone();
+                            let command = tooltip_command.clone();
+                            let agent = tooltip_agent.clone();
+                            move |window, cx| {
+                                let cwd = cwd.clone();
+                                let command = command.clone();
+                                let agent = agent.clone();
+                                gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                    tab_tooltip_content(
+                                        cwd.clone(),
+                                        command.clone(),
+                                        remote,
+                                        agent.clone(),
+                                    )
+                                })
+                                .build(window, cx)
+                            }
+                        })
+                    },
+                )
                 .child(
                     div()
                         .flex()
@@ -15643,7 +15800,12 @@ impl WorkspaceView {
                     gpui::ParentElement::child,
                 )
                 .when(pinned, |this| this.child("⌖"))
-                .child(tab_title_row(title.clone(), px(11.0 * zoom * 0.45)))
+                .when(renaming_tab, |this| {
+                    this.child(self.render_tab_rename_field(11.0 * zoom, cx))
+                })
+                .when(!renaming_tab, |this| {
+                    this.child(tab_title_row(title.clone(), px(11.0 * zoom * 0.45)))
+                })
                 .when(draft, |this| {
                     this.child(
                         div()
@@ -15760,7 +15922,7 @@ impl WorkspaceView {
         {
             let pane = tab.active_pane().read(cx);
             let (remote, remote_label) = self.tab_remote_identity(tab, cx);
-            let title_parts = focused_pane_tab_title_with_review(
+            let title_parts = tab.apply_custom_title(focused_pane_tab_title_with_review(
                 pane.active_command_name(),
                 remote,
                 remote_label,
@@ -15770,7 +15932,7 @@ impl WorkspaceView {
                 pane.tab_cwd_label(),
                 pane.agent_tab_title(),
                 pane.git_review_tab_title(),
-            );
+            ));
             let icon_kind = if remote {
                 TabKindIcon::Ssh
             } else if tab.project_workspace_id.is_some() {
@@ -18174,7 +18336,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("⌘N"),
+                            .child(new_session_shortcut_label()),
                     )
                     .into_any_element(),
             );
@@ -18453,7 +18615,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("⌘N"),
+                            .child(new_session_shortcut_label()),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -18738,7 +18900,7 @@ impl WorkspaceView {
                 "session-context-new-tab",
                 "New Tab in Session",
                 true,
-                Some("⌥⌘N"),
+                Some(new_tab_shortcut_label()),
                 cx,
                 move |this, window, cx| {
                     this.session_context_menu = None;
@@ -19358,6 +19520,52 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Inline single-line editor shown in place of the title of the tab being renamed.
+    /// Mouse-down/up events are stopped before they reach the tab pill so caret placement and
+    /// drag selection do not activate or drag the tab.
+    fn render_tab_rename_field(&self, font_size: f32, cx: &mut Context<Self>) -> AnyElement {
+        let bounds_sink = Rc::clone(&self.tab_rename_bounds);
+        div()
+            .id("tab-rename-field")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_sink.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.tab_rename_input)
+                        .appearance(false)
+                        .px(px(0.0))
+                        .py(px(0.0))
+                        .h(px(font_size * 1.5))
+                        .text_size(px(font_size)),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_tab_menu_overlay(
         &mut self,
         menu: TabMenuState,
@@ -19407,7 +19615,7 @@ impl WorkspaceView {
                         div()
                             .text_size(px(10.0))
                             .text_color(Palette::faint())
-                            .child("⌥⌘N"),
+                            .child(new_tab_shortcut_label()),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -19418,6 +19626,27 @@ impl WorkspaceView {
                             this.scroll_active_tab_into_view();
                         }),
                     ),
+            )
+            .child(
+                div()
+                    .id("tab-context-rename")
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(Palette::surface()))
+                    .child(nexus_i18n::tr("Rename Tab…"))
+                    // Activate on click (mouse up), not mouse down: otherwise the inline editor
+                    // is created and focused while the button is still held, and the release of
+                    // the same click lands on whatever sits behind the menu item and steals
+                    // focus straight back (immediately ending the rename).
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.tab_menu = None;
+                        this.begin_tab_rename(menu.tab_id, window, cx);
+                    })),
             )
             .child(self.administrator_tab_menu_item(tab_index, cx))
             .child(
@@ -24250,6 +24479,7 @@ fn persisted_tab_from_layout(session: &LayoutSession, tab: &LayoutTab) -> Persis
                 .first()
                 .map_or_default(|pane| pane.pane_key.clone()),
             title: tab.title.clone(),
+            custom_title: tab.custom_title.clone(),
             pinned: tab.pinned,
             color: tab.color.clone(),
             pane_kind: PersistedPaneKind::Local {
@@ -24605,6 +24835,7 @@ impl Render for WorkspaceView {
             self.focus_after_tab_close = false;
             self.focus_active(window, cx);
         }
+        self.prune_tab_rename_target(window, cx);
         #[cfg(feature = "mascot")]
         self.ensure_mascot_clock(window, cx);
         let zoom = self.config.appearance.zoom;
@@ -24641,7 +24872,19 @@ impl Render for WorkspaceView {
         div()
             .relative()
             .key_context("NexusWorkspace")
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // Clicking away (another tab, a pane, the strip) commits the inline rename even
+                // when the clicked control would not itself move keyboard focus. A press inside
+                // the field stays with the editor for caret placement and text selection.
+                if this.tab_rename_target.is_some() {
+                    let inside_field = this
+                        .tab_rename_bounds
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&event.position));
+                    if !inside_field {
+                        this.commit_tab_rename(window, cx);
+                    }
+                }
                 if event.button == MouseButton::Left
                     && let Some(tab) = this.tabs.get(this.active_tab)
                 {
@@ -24709,6 +24952,15 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::decrease_text_size))
             .on_action(cx.listener(Self::reset_text_size))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // The inline tab rename field owns the keyboard while it is open. Escape cancels;
+                // every other key (typing, Enter, Cmd/Ctrl+A/C/V) goes to the focused InputState.
+                if this.tab_rename_target.is_some() {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        cx.stop_propagation();
+                        this.cancel_tab_rename(window, cx);
+                    }
+                    return;
+                }
                 // Close confirmations are modal: no key reaches the terminal behind the scrim.
                 // Escape cancels, Enter confirms the destructive action, everything else is
                 // swallowed until the dialog is resolved.
@@ -25031,13 +25283,12 @@ impl Render for SettingsWindowRoot {
 /// Open the one Settings window and focus it.
 ///
 /// Must run outside an update of `WorkspaceView` (the caller defers it): opening a window draws
-/// its first frame synchronously, and that frame re-borrows the workspace view.
-fn open_settings_window(
-    cx: &mut App,
-    view: &Entity<WorkspaceView>,
-) -> anyhow::Result<AnyWindowHandle> {
-    let bounds = WindowBounds::centered(size(px(980.0), px(720.0)), cx);
-    let handle = cx.open_window(
+/// its first frame, and that frame re-borrows the workspace view. GPUI 0.3 makes `open_window`
+/// asynchronous, so completion state is applied on the foreground executor once the window
+/// exists (or the platform refuses it).
+fn open_settings_window(cx: &mut App, view: &Entity<WorkspaceView>) {
+    let bounds = WindowBounds::centered(None, size(px(980.0), px(720.0)), cx);
+    let task = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("Settings".into()),
@@ -25077,21 +25328,50 @@ fn open_settings_window(
                 cx.new(|cx| Root::new(root_view, window, cx))
             }
         },
-    )?;
-    let handle: AnyWindowHandle = handle.into();
-    view.update(cx, |workspace, cx| {
-        workspace.settings_window = Some(handle);
-        cx.notify();
-    });
-    // Focus the settings root, not the terminal pane the main window still holds: without this the
-    // first Cmd-W or Escape in the new window has no focused node to dispatch through.
-    let focus = view.read(cx).settings_window_focus.clone();
-    let _ = handle.update(cx, |_, window, cx| {
-        window.focus(&focus, cx);
-        window.activate_window();
-    });
-    cx.activate(true);
-    Ok(handle)
+    );
+    let weak = view.downgrade();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| match result {
+            Ok(handle) => {
+                let handle: AnyWindowHandle = handle.into();
+                let _ = weak.update(cx, |workspace, cx| {
+                    workspace.settings_window_opening = false;
+                    workspace.settings_window = Some(handle);
+                    cx.notify();
+                });
+                // Focus the settings root, not the terminal pane the main window still holds:
+                // without this the first Cmd-W or Escape in the new window has no focused node
+                // to dispatch through.
+                let focus = weak
+                    .upgrade()
+                    .map(|workspace| workspace.read(cx).settings_window_focus.clone());
+                if let Some(focus) = focus {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.focus(&focus, cx);
+                        window.activate_window();
+                    });
+                }
+                cx.activate(true);
+                tracing::info!(
+                    window_id = ?handle.window_id(),
+                    "opened the Settings window"
+                );
+            }
+            Err(error) => {
+                // Leave the fallback screen reachable when the platform refuses a second
+                // window; the user still gets Settings instead of a silent failure.
+                let _ = weak.update(cx, |workspace, cx| {
+                    workspace.settings_window_opening = false;
+                    workspace.screen = WorkspaceScreen::Settings;
+                    workspace.sync_tab_activity(cx);
+                    cx.notify();
+                });
+                tracing::warn!(%error, "could not open the Settings window");
+            }
+        });
+    })
+    .detach();
 }
 
 /// Whether Settings should open as a real OS window. The in-window screen stays available for
@@ -25339,6 +25619,35 @@ fn focused_pane_tab_title(
     )
 }
 
+/// Apply a user-assigned tab name over the automatic primary name. Whitespace-only values
+/// fall back to the automatic name; the path part is never changed.
+fn tab_title_parts_with_custom_title(
+    mut parts: TabTitleParts,
+    custom_title: Option<&str>,
+) -> TabTitleParts {
+    if let Some(title) = custom_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        title.clone_into(&mut parts.primary);
+    }
+    parts
+}
+
+/// Initial text of the inline rename field: an already-saved custom name is prefilled so it
+/// can be edited; a tab with an automatic title starts from an empty field.
+fn tab_rename_initial_value(custom_title: Option<&str>) -> String {
+    custom_title.unwrap_or_default().to_owned()
+}
+
+/// Normalize the rename field value: trimmed text, empty becomes `None` (restore automatic name).
+fn normalize_tab_custom_title(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Same resolver with the open Git Review pane name. When the focused pane shows the review,
 /// `review_title` (`Git`) wins over the agent title, running command and folder name; the path
 /// stays the pane's working directory.
@@ -25568,6 +25877,15 @@ fn tab_agent_color(state: AgentState) -> Option<gpui::Rgba> {
 const TAB_MAX_STATUS_DOTS: usize = 3;
 /// Horizontal advance between overlapping running dots (top-left offset of the next dot).
 const TAB_STATUS_DOT_STEP: f32 = 4.0;
+/// Outer diameter of the agent-state ring in tab status markers.
+const TAB_STATUS_RING_SIZE: f32 = 10.0;
+/// Diameter of the activity dot drawn concentrically inside that ring.
+const TAB_STATUS_INNER_DOT_SIZE: f32 = 4.5;
+
+/// Offset that places the activity dot exactly at the center of the outer ring.
+const fn tab_status_inner_dot_offset() -> f32 {
+    (TAB_STATUS_RING_SIZE - TAB_STATUS_INNER_DOT_SIZE) / 2.0
+}
 
 /// Number of overlapping dots drawn for a tab status marker.
 fn tab_status_dot_count(show_activity: bool, activity: TabActivity, running_panes: usize) -> usize {
@@ -25632,28 +25950,36 @@ fn tab_status_indicator(
     }
     let agent_color = agent_color?;
     let dots_f = f32::from(u16::try_from(dots).unwrap_or(u16::MAX));
-    let width = 10.0 + (dots_f - 1.0) * TAB_STATUS_DOT_STEP;
+    let width = TAB_STATUS_RING_SIZE + (dots_f - 1.0) * TAB_STATUS_DOT_STEP;
+    let ring_offset = tab_status_inner_dot_offset();
     let mut indicator = div()
         .relative()
         .flex_shrink_0()
         .w(px(width * zoom))
-        .h(px(10.0 * zoom))
+        .h(px(TAB_STATUS_RING_SIZE * zoom))
         .child(
             div()
                 .absolute()
                 .left(px(0.0))
                 .top(px(0.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(10.0 * zoom))
+                .size(px(TAB_STATUS_RING_SIZE * zoom))
                 .rounded_full()
                 .border_1()
-                .border_color(agent_color)
-                .when(show_activity, |this| {
-                    this.child(div().size(px(4.5 * zoom)).rounded_full().bg(activity_color))
-                }),
-        );
+                .border_color(agent_color),
+        )
+        .when(show_activity, |this| {
+            // Position the dot by explicit concentric offsets instead of flex centering inside
+            // the bordered ring: flex + 1px border rounding shifted the dot off-center.
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(ring_offset * zoom))
+                    .top(px(ring_offset * zoom))
+                    .size(px(TAB_STATUS_INNER_DOT_SIZE * zoom))
+                    .rounded_full()
+                    .bg(activity_color),
+            )
+        });
     for index in 1..dots {
         let index_f = f32::from(u16::try_from(index).unwrap_or(u16::MAX));
         let opacity = 1.0 - index_f * 0.18;
@@ -28405,22 +28731,24 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         AgentState, FloatingRect, Palette, PaletteEntry, PaneId, SettingsSection, SplitAxis,
-        SshTabPresence, TAB_MAX_STATUS_DOTS, TabActivity, TabColor, ai_provider_selection_label,
-        close_tab_selection, closing_divider_factor, command_palette_matches,
-        custom_action_matches, default_floating_rect, displayed_ssh_host_platform,
-        ellipsize_middle, ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
+        SshTabPresence, TAB_MAX_STATUS_DOTS, TAB_STATUS_INNER_DOT_SIZE, TAB_STATUS_RING_SIZE,
+        TabActivity, TabColor, ai_provider_selection_label, close_tab_selection,
+        closing_divider_factor, command_palette_matches, custom_action_matches,
+        default_floating_rect, displayed_ssh_host_platform, ellipsize_middle,
+        ellipsize_tab_title_with, floating_dock_target, floating_from_persisted,
         floating_moved_rect, floating_resized_rect, focused_pane_tab_title,
         focused_pane_tab_title_with_review, format_bytes, hosts_grid_card_width,
         hosts_grid_columns, human_bytes, inferred_ssh_host_platform, layout_batch_key,
-        lerp_floating_rect, maximize_transition_rects, openssh_version,
+        lerp_floating_rect, maximize_transition_rects, normalize_tab_custom_title, openssh_version,
         palette_reveal_scroll_delta, pane_header_fit, parse_ssh_tags,
         persisted_split_kind_conflict, persisted_tab_from_layout, px, remote_host_session_ids,
         remote_path_display, render_tab_title_parts, resolve_user_home, resolved_ssh_host_platform,
         settings_section_matches, settings_window_enabled_from,
         side_panel_visible_for_terminal_surface, split_axis_child_widths, split_grow_factors,
         ssh_host_matches_query, ssh_host_platform_from_remote, ssh_presence_status,
-        tab_agent_color, tab_drag_leading, tab_drag_target_index, tab_icon_color, tab_slot_width,
-        tab_status_dot_count, tail_tab_title,
+        tab_agent_color, tab_drag_leading, tab_drag_target_index, tab_icon_color,
+        tab_rename_initial_value, tab_slot_width, tab_status_dot_count,
+        tab_status_inner_dot_offset, tab_title_parts_with_custom_title, tail_tab_title,
     };
     #[cfg(feature = "mascot")]
     use super::{MASCOT_EFFECTIVE_MAX_FPS, mascot_frame_delay, mascot_state_needs_animation};
@@ -28554,6 +28882,7 @@ mod tests {
         let tab = LayoutTab {
             id: TabId::new(),
             title: "build".to_owned(),
+            custom_title: None,
             pinned: true,
             color: "standard".to_owned(),
             tab_lineage_id: Some(lineage),
@@ -29252,6 +29581,51 @@ mod tests {
     }
 
     #[test]
+    fn custom_tab_title_overrides_primary_and_keeps_the_path() {
+        let parts = focused_pane_tab_title_with_review(
+            Some("cargo test".to_owned()),
+            false,
+            None,
+            "repo".to_owned(),
+            Some("zsh".to_owned()),
+            false,
+            "~/Dev/repo".to_owned(),
+            None,
+            None,
+        );
+        assert_eq!(parts.primary, "cargo test");
+        let renamed = tab_title_parts_with_custom_title(parts.clone(), Some("  Build  "));
+        assert_eq!(renamed.primary, "Build");
+        assert_eq!(renamed.path, "~/Dev/repo");
+        let automatic = tab_title_parts_with_custom_title(parts, Some("   "));
+        assert_eq!(automatic.primary, "cargo test");
+        assert_eq!(automatic.path, "~/Dev/repo");
+        assert_eq!(
+            normalize_tab_custom_title(Some("  My tab ")),
+            Some("My tab".to_owned())
+        );
+        assert_eq!(normalize_tab_custom_title(Some("  ")), None);
+        assert_eq!(normalize_tab_custom_title(None), None);
+        assert_eq!(tab_rename_initial_value(Some("My tab")), "My tab");
+        assert_eq!(tab_rename_initial_value(None), "");
+    }
+
+    #[test]
+    fn agent_status_inner_dot_is_concentric_with_the_ring() {
+        let offset = tab_status_inner_dot_offset();
+        assert_eq!(offset, 2.75);
+        assert_eq!(
+            offset * 2.0 + TAB_STATUS_INNER_DOT_SIZE,
+            TAB_STATUS_RING_SIZE
+        );
+        for zoom in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ring_center = TAB_STATUS_RING_SIZE * zoom / 2.0;
+            let dot_center = (offset + TAB_STATUS_INNER_DOT_SIZE / 2.0) * zoom;
+            assert!((ring_center - dot_center).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
     fn agent_status_ring_has_a_colour_only_for_live_states() {
         assert_eq!(tab_agent_color(AgentState::Idle), None);
         assert!(tab_agent_color(AgentState::Working).is_some());
@@ -29504,6 +29878,7 @@ mod tests {
             pane_key: String::new(),
             tab_lineage_id: TabLineageId::new(),
             title: "archived".to_owned(),
+            custom_title: None,
             pinned: false,
             color: "standard".to_owned(),
             pane_kind: tab_kind,

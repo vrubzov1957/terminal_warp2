@@ -80,6 +80,15 @@ pub fn diff_layouts(base: &WorkspaceLayout, current: &WorkspaceLayout) -> Vec<La
                     color: color_changed.then(|| tab.color.clone()),
                 });
             }
+            let custom_title_changed =
+                previous.is_some_and(|previous| previous.custom_title != tab.custom_title);
+            if custom_title_changed {
+                commands.push(LayoutCommand::SetTabCustomTitle {
+                    session_id: session.id,
+                    tab_id: tab.id,
+                    title: tab.custom_title.clone(),
+                });
+            }
             let floating_changed = previous.map_or(tab.floating.is_some(), |previous| {
                 previous.floating != tab.floating
             });
@@ -552,6 +561,7 @@ mod tests {
             tabs: vec![LayoutTab {
                 id: tab,
                 title: "tab".to_owned(),
+                custom_title: None,
                 pinned: false,
                 color: "standard".to_owned(),
                 tab_lineage_id: None,

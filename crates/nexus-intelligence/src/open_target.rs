@@ -90,15 +90,52 @@ pub fn open_local_target_checked(path: &Path, location: TargetLocation) -> Resul
     open_with_platform_checked(&path)
 }
 
+/// Opens `file` as part of a Zed project rooted at `project_root`.
+///
+/// Zed's CLI accepts space-separated paths and resolves the outermost directory as the
+/// workspace root, so passing both the repository root and the changed file opens the project
+/// with that file active. Returns `Err` when Zed is not installed (or the paths are not a
+/// project folder plus a file) so callers can fall back to the default application. The check
+/// is just a few `is_file` probes (known Zed CLI locations and `PATH`), no subprocess probe.
+pub fn open_local_target_in_zed_project(project_root: &Path, file: &Path) -> Result<(), String> {
+    let project_root = canonical_local_target(project_root)?;
+    let file = canonical_local_target(file)?;
+    if !project_root.is_dir() || file.is_dir() {
+        return Err("Zed project opening needs a project folder and a file".to_owned());
+    }
+    let zed = resolve_zed_cli().ok_or_else(|| "Zed is not installed".to_owned())?;
+    spawn_detached(&zed, zed_project_args(&project_root, &file))
+}
+
+fn zed_project_args(project_root: &Path, file: &Path) -> [OsString; 2] {
+    [
+        project_root.as_os_str().to_owned(),
+        file.as_os_str().to_owned(),
+    ]
+}
+
 pub fn reveal_local_target(path: &Path) -> Result<(), String> {
     let path = canonical_local_target(path)?;
-    #[cfg(target_os = "macos")]
-    {
-        if path.is_file() {
+    if path.is_file() {
+        #[cfg(target_os = "macos")]
+        {
             return spawn_detached(
                 Path::new("/usr/bin/open"),
                 [OsString::from("-R"), path.into_os_string()],
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return spawn_detached(
+                Path::new("explorer"),
+                [OsString::from("/select,"), path.into_os_string()],
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(parent) = path.parent() {
+                return spawn_detached(Path::new("xdg-open"), [parent.as_os_str().to_owned()]);
+            }
         }
     }
     open_with_platform(&path)
@@ -111,6 +148,45 @@ enum EditorKind {
 }
 
 fn resolve_editor(kind: EditorKind) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("NEXUS_EDITOR") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    resolve_known_or_path_editor(kind)
+}
+
+/// Resolve the Zed CLI for project opening. An arbitrary `NEXUS_EDITOR` override is only
+/// accepted when it looks like Zed, because this path passes Zed's project+file arguments and
+/// must not hand them to a different editor.
+fn resolve_zed_cli() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("NEXUS_EDITOR") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() && is_zed_editor_path(&path) {
+            return Some(path);
+        }
+    }
+    resolve_known_or_path_editor(EditorKind::Zed)
+}
+
+fn is_zed_editor_path(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("zed"))
+    {
+        return true;
+    }
+    path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|part| {
+            let part = part.to_ascii_lowercase();
+            part == "zed" || part == "zed.app"
+        })
+    })
+}
+
+fn resolve_known_or_path_editor(kind: EditorKind) -> Option<PathBuf> {
     let (name, known): (&str, &[&str]) = match kind {
         EditorKind::Zed => (
             "zed",
@@ -129,13 +205,6 @@ fn resolve_editor(kind: EditorKind) -> Option<PathBuf> {
             ],
         ),
     };
-
-    if let Some(explicit) = std::env::var_os("NEXUS_EDITOR") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
     for candidate in known {
         let path = PathBuf::from(candidate);
         if path.is_file() {
@@ -281,6 +350,37 @@ mod tests {
             TargetLocation::default(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn zed_project_opening_rejects_missing_or_invalid_targets_before_launch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("file.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write file");
+        let missing = temp.path().join("missing.rs");
+        assert!(open_local_target_in_zed_project(temp.path(), &missing).is_err());
+        assert!(open_local_target_in_zed_project(&missing, &file).is_err());
+        assert!(open_local_target_in_zed_project(&file, &file).is_err());
+    }
+
+    #[test]
+    fn zed_project_arguments_pass_the_root_first_and_the_file_second() {
+        let root = Path::new("/repo");
+        let file = Path::new("/repo/src/lib.rs");
+        let args = zed_project_args(root, file);
+        assert_eq!(
+            args,
+            [OsString::from("/repo"), OsString::from("/repo/src/lib.rs")]
+        );
+    }
+
+    #[test]
+    fn only_zed_like_editor_names_are_accepted_for_project_opening() {
+        assert!(is_zed_editor_path(Path::new("/opt/zed/bin/zed")));
+        assert!(is_zed_editor_path(Path::new(
+            "/Applications/Zed.app/Contents/MacOS/cli"
+        )));
+        assert!(!is_zed_editor_path(Path::new("/usr/local/bin/code")));
     }
 
     #[test]

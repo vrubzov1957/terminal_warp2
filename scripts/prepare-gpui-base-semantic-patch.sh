@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage the exact gpui-base 0.7.3 source that carries Nexus' semantic composer seam.
+# Stage the exact gpui-base 1.2.0 source that carries Nexus' semantic composer seam.
 #
-# The seam used to live in gpui-component (0.5.1); from 0.6 on the editing engine — and therefore
-# `InputState`, its `LayoutMode` and the element that paints it — is the `gpui-base` crate that
-# gpui-component depends on. gpui-component itself is no longer patched, so this script stages one
-# crate, not two.
+# The seam lives in the editing engine — `InputState`, its `LayoutMode` and the element that
+# paints it — which is the `gpui-base` crate that gpui-component depends on. gpui-component itself
+# is not patched, so this script stages one crate, not two.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/toolchain.sh"
@@ -16,7 +15,7 @@ if [[ -z "$REAL_CARGO" ]]; then
   exit 127
 fi
 
-GPUI_BASE_VERSION="0.7.3"
+GPUI_BASE_VERSION="1.2.0"
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
 find_source() {
   local candidate
