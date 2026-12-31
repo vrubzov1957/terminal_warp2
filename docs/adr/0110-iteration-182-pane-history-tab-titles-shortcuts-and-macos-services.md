@@ -23,10 +23,18 @@ contract or an OS boundary:
 
 ## Decision
 
-1. **History identity is the stable daemon `pane_key`.** `nexus-history` adds a `pane_key` column
-   (plus cache/query/prefetch fields); local panes record and query history with their pane key,
-   so split panes of one tab no longer see each other's commands. Remote/SSH history keeps its
-   host/template scope. `Ctrl+R` remains the global history search.
+1. **History identity for the primary Up/Down layer is the stable daemon `pane_key`, with global
+   history as the next layer.** `nexus-history` adds a `pane_key` column (plus cache/query fields);
+   local panes record history with their pane key, so the primary Up/Down layer contains only the
+   pane's own commands (`pane_key` hot rows, the pane's blocks, persisted `pane_key` rows) and
+   sibling split panes never appear there. After the pane's own prefix matches, Up/Down continues
+   into global local history: `hot_candidates_global_local` (all local `Typed` entries across tabs,
+   including legacy `pane_key = NULL` rows and other tabs' commands) and the prefetched global shell
+   history files (`.zsh_history` / `.bash_history`), which are restored to `external_prompt_history`
+   for local panes as before iteration 180. When a pane or tab has no history of its own — for
+   example a freshly opened tab, or rows recorded before `pane_key` existed — Up immediately
+   returns global matches, both for an empty draft and for a typed prefix. Remote/SSH history keeps
+   its host/template scope. `Ctrl+R` remains the explicit global history search.
 2. **Custom tab title is additive.** `custom_title: Option<String>` (serde default) is added to
    layout/archive pane state and to the layout diff/activity commands. Old files load without the
    field and old readers ignore it. When present, the tab strip shows the custom name regardless
@@ -87,8 +95,8 @@ contract or an OS boundary:
 
 ## Consequences
 
-- History rows from old databases have an empty/default `pane_key` and remain readable; new local
-  panes get pane-scoped history.
+- History rows from old databases have `pane_key = NULL`: they stay out of the primary pane-scoped
+  layer and are reachable in the global fallback layer (and via `Ctrl+R`) instead of being lost.
 - Layout/archive files remain backward and forward compatible for the new optional field.
 - Shortcut overrides recorded for `new-tab`/`new-session` keep working by action id; only the
   default chords and hints changed.

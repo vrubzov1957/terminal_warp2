@@ -5560,8 +5560,12 @@ pub struct PaneView {
     paste_suppressed_until: Option<Instant>,
     history_incognito: bool,
     prompt_history_navigation: PromptHistoryNavigation,
-    /// Persistent history entries recorded for this tab's lineage, newest first.
+    /// External prompt history, newest first: for local panes the global shell history files
+    /// (`.zsh_history` / `.bash_history`), as before tab scoping; for remote panes the remote
+    /// session-template rows and remote shell history files.
     external_prompt_history: Vec<String>,
+    /// Persisted Nexus history recorded for this concrete pane (`pane_key`), newest first.
+    pane_prompt_history: Vec<String>,
     programmatic_history_change: bool,
     fallback_suggestion_hidden_generation: Option<u64>,
     next_command_last_triggered_block: Option<BlockId>,
@@ -6457,6 +6461,7 @@ impl PaneView {
             history_incognito: false,
             prompt_history_navigation: PromptHistoryNavigation::default(),
             external_prompt_history: Vec::new(),
+            pane_prompt_history: Vec::new(),
             programmatic_history_change: false,
             fallback_suggestion_hidden_generation: None,
             next_command_last_triggered_block: None,
@@ -10737,10 +10742,11 @@ impl PaneView {
             return;
         }
 
-        // Local panes prefetch only their own recorded history by stable pane key: split panes
-        // of one tab share a tab lineage but must not see each other's commands, and the global
-        // shell-history file is reserved for explicit search.
-        let receiver = self.services.history.search(HistorySearchRequest {
+        // Local panes prefetch two separate layers:
+        // - own-pane history by stable `pane_key` (split panes of one tab never mix);
+        // - global shell history files (as before iteration 180) for Up/Down fallback once the
+        //   pane's own history runs out and for a pane that has no history of its own yet.
+        let pane_receiver = self.services.history.search(HistorySearchRequest {
             request_generation: 0,
             query: String::new(),
             cwd: None,
@@ -10755,21 +10761,39 @@ impl PaneView {
             user_commands_only: true,
             limit: 500,
         });
+        let shell_receiver = self.services.shell_history.search(ShellHistoryRequest {
+            generation: 0,
+            query: String::new(),
+            limit: 500,
+        });
         let task = cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(result)) = receiver.recv_async().await {
-                let _ = this.update_in(cx, |this, _, cx| {
-                    let mut seen = HashSet::new();
-                    this.external_prompt_history = result
-                        .entries
-                        .into_iter()
-                        .map(|entry| history_draft_command(&entry.command))
-                        .filter(|command| !command.is_empty())
-                        .filter(|command| seen.insert(command.clone()))
-                        .take(500)
-                        .collect();
-                    cx.notify();
-                });
+            let mut pane_commands = Vec::new();
+            if let Ok(Ok(result)) = pane_receiver.recv_async().await {
+                pane_commands = result
+                    .entries
+                    .into_iter()
+                    .map(|entry| history_draft_command(&entry.command))
+                    .filter(|command| !command.is_empty())
+                    .collect();
             }
+            let mut global_commands = Vec::new();
+            if let Ok(receiver) = shell_receiver
+                && let Ok(Ok(result)) = receiver.recv_async().await
+            {
+                global_commands = result
+                    .entries
+                    .into_iter()
+                    .map(|entry| history_draft_command(&entry.command))
+                    .filter(|command| !command.is_empty())
+                    .collect();
+            }
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.pane_prompt_history = dedup_prompt_commands(pane_commands);
+                if !global_commands.is_empty() {
+                    this.external_prompt_history = dedup_prompt_commands(global_commands);
+                }
+                cx.notify();
+            });
         });
         self.tasks.push(task);
     }
@@ -15110,10 +15134,11 @@ impl PaneView {
                 let input = self.composer.read(cx);
                 (input.value().to_string(), input_cursor_byte(input))
             };
-            // Direct SSH and remote-daemon panes keep host/template history. Local Up/Down is
-            // scoped to this concrete pane's stable key: split panes of one tab share a lineage
-            // but keep separate histories, and the hot cache + prefetched rows cover daemon
-            // reattach and cold restarts. Global shell history stays in the explicit Ctrl+R search.
+            // Direct SSH and remote-daemon panes keep host/template history. Local Up/Down walks
+            // two priority layers: first this pane's own history (`pane_key` + blocks + persisted
+            // pane rows), then global local history (Nexus local commands across all tabs, plus
+            // global shell history files). A pane without its own history falls straight into the
+            // global layer, and sibling split panes never precede the pane's own commands.
             let remote = self.is_remote_session();
             let hot_host_history = match self.history_session_template_id() {
                 Some(session_template_id) if remote => self
@@ -15135,6 +15160,16 @@ impl PaneView {
                     .map(|entry| history_draft_command(&entry.command))
                     .collect::<Vec<_>>()
             };
+            let hot_global_local_history = if remote {
+                Vec::new()
+            } else {
+                self.services
+                    .history
+                    .hot_candidates_global_local("", 500)
+                    .into_iter()
+                    .map(|entry| history_draft_command(&entry.command))
+                    .collect::<Vec<_>>()
+            };
             let block_history = self
                 .snapshot
                 .blocks
@@ -15150,10 +15185,13 @@ impl PaneView {
                     &current,
                 )
             } else {
-                prompt_history_matches(
+                prompt_history_local_layered_matches(
                     hot_pane_history
                         .into_iter()
                         .chain(block_history)
+                        .chain(self.pane_prompt_history.iter().cloned()),
+                    hot_global_local_history
+                        .into_iter()
                         .chain(self.external_prompt_history.iter().cloned()),
                     &current,
                 )
@@ -28199,6 +28237,29 @@ fn pixels_min(left: Pixels, right: Pixels) -> Pixels {
     if left < right { left } else { right }
 }
 
+fn dedup_prompt_commands(commands: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    commands
+        .into_iter()
+        .filter(|command| !command.is_empty() && seen.insert(command.clone()))
+        .take(500)
+        .collect()
+}
+
+/// Layered Up/Down matches for a local pane: every own-pane prefix match (newest first) comes
+/// before every global prefix match, with duplicates removed while keeping the higher-priority
+/// occurrence. When own-pane is empty (or has no match for `prefix`), global entries come first.
+fn prompt_history_local_layered_matches(
+    own_newest_first: impl IntoIterator<Item = String>,
+    global_newest_first: impl IntoIterator<Item = String>,
+    prefix: &str,
+) -> Vec<String> {
+    prompt_history_matches(
+        own_newest_first.into_iter().chain(global_newest_first),
+        prefix,
+    )
+}
+
 fn prompt_history_matches(
     commands_newest_first: impl IntoIterator<Item = String>,
     prefix: &str,
@@ -32583,8 +32644,9 @@ mod tests {
         is_tab_key, is_up_key, merge_live_and_restored_blocks, move_picker_selection_by_wheel,
         normalize_foreground_paste, output_replacement_damage, pane_owned_reflow_candidates,
         pane_owned_reflow_geometry_settled, picker_is_composer_inverted, preferred_cwd,
-        prefers_native_console_interrupt, prompt_history_matches, pty_resize_is_material,
-        reflow_output_chunk_rows, reflow_visible_pane_owned_records, remap_timeline_row_index,
+        prefers_native_console_interrupt, prompt_history_local_layered_matches,
+        prompt_history_matches, pty_resize_is_material, reflow_output_chunk_rows,
+        reflow_visible_pane_owned_records, remap_timeline_row_index,
         remote_completion_request_bytes, remote_line_completion_available,
         remove_inserted_newline_before_cursor, replace_restored_blocks,
         restore_timeline_scroll_anchor, running_command_status, selected_timeline_block_ids_for,
@@ -34878,6 +34940,55 @@ mod tests {
             "uv",
         );
         assert_eq!(matches, vec!["uv sync", "uv list"]);
+    }
+
+    #[test]
+    fn prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global() {
+        let own = || {
+            [
+                "just package-macos".to_owned(),
+                "git status".to_owned(),
+                "just package-macos".to_owned(),
+            ]
+        };
+        let global = || {
+            [
+                "freebuff".to_owned(),
+                "just package-macos".to_owned(),
+                "git push".to_owned(),
+                "git status".to_owned(),
+            ]
+        };
+        // Empty prefix: all own-pane commands (newest first, deduped) come before global ones,
+        // including sibling-pane commands like `freebuff`.
+        assert_eq!(
+            prompt_history_local_layered_matches(own(), global(), ""),
+            vec!["just package-macos", "git status", "freebuff", "git push"]
+        );
+        // Non-empty prefix: own matches still lead, global extends and dedups them.
+        assert_eq!(
+            prompt_history_local_layered_matches(own(), global(), "git"),
+            vec!["git status", "git push"]
+        );
+        // A pane with no history of its own immediately uses global history.
+        assert_eq!(
+            prompt_history_local_layered_matches([], global(), ""),
+            vec!["freebuff", "just package-macos", "git push", "git status"]
+        );
+        assert_eq!(
+            prompt_history_local_layered_matches([], global(), "just"),
+            vec!["just package-macos"]
+        );
+        // When own history has no match for the typed prefix, global matches still appear.
+        assert_eq!(
+            prompt_history_local_layered_matches(own(), global(), "free"),
+            vec!["freebuff"]
+        );
+        // Only the typed prefix itself is excluded, as in shell Up-arrow behavior.
+        assert_eq!(
+            prompt_history_local_layered_matches([], ["just".to_owned()], "just"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

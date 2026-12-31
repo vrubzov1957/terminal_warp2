@@ -690,6 +690,19 @@ impl HistoryService {
             })
     }
 
+    /// Returns bounded in-memory local user-typed candidates across all tabs and panes.
+    ///
+    /// Used as the lower-priority fallback layer after a pane's own Up/Down history, and for
+    /// panes that have no history of their own yet. Legacy rows recorded before `pane_key` was
+    /// introduced (`pane_key = NULL`) are included, and remote commands are excluded.
+    #[must_use]
+    pub fn hot_candidates_global_local(&self, prefix: &str, limit: usize) -> Vec<HistoryEntry> {
+        self.inner
+            .cache
+            .read()
+            .search_filtered(&global_local_history_request(prefix, limit))
+    }
+
     #[must_use]
     pub fn command_is_safe_for_context(&self, command: &str) -> bool {
         !command.trim().is_empty()
@@ -2273,6 +2286,24 @@ impl TransitionCache {
     }
 }
 
+fn global_local_history_request(prefix: &str, limit: usize) -> HistorySearchRequest {
+    HistorySearchRequest {
+        request_generation: 0,
+        query: prefix.to_owned(),
+        cwd: None,
+        git_root: None,
+        project_workspace_id: None,
+        session_template_id: None,
+        session_id: None,
+        tab_lineage_id: None,
+        pane_key: None,
+        remote_context: Some(false),
+        failures_only: false,
+        user_commands_only: true,
+        limit: limit.min(500),
+    }
+}
+
 fn collect_contextual_transitions(
     entries: &VecDeque<HistoryEntry>,
     request: &HistoryTransitionRequest,
@@ -3028,6 +3059,68 @@ mod tests {
         )
         .expect("tab search");
         assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn global_local_history_request_includes_other_panes_and_legacy_rows_only() {
+        let mut cache = HotCache::new(100, 1_000_000);
+        let mut own = draft("git status");
+        own.pane_key = Some("pane-left".to_owned());
+        let mut sibling = draft("cargo test");
+        sibling.pane_key = Some("pane-right".to_owned());
+        let mut legacy = draft("just package-macos");
+        legacy.pane_key = None;
+        let mut remote = draft("git push origin main");
+        remote.remote_context = true;
+        remote.pane_key = Some("pane-remote".to_owned());
+        let mut bootstrap = draft("cd /repo");
+        bootstrap.source = CommandSource::WorkspaceBootstrap;
+        bootstrap.pane_key = Some("pane-left".to_owned());
+        for value in [own, sibling, legacy, remote, bootstrap] {
+            cache.push(HistoryEntry {
+                id: HistoryEntryId::new(),
+                command: value.command.clone(),
+                normalized_command: normalize_command(&value.command),
+                shell_family: value.shell_family,
+                profile_id: None,
+                session_id: Some(value.session_id),
+                tab_lineage_id: Some(value.tab_lineage_id),
+                pane_key: value.pane_key,
+                block_id: Some(value.block_id),
+                source: value.source,
+                cwd: value.cwd,
+                git_root: None,
+                git_branch: None,
+                project_workspace_id: None,
+                session_template_id: None,
+                workspace_generation: None,
+                remote_context: value.remote_context,
+                started_at: value.started_at,
+                duration_ms: None,
+                exit_code: Some(0),
+                signal: None,
+                repeated_count: 1,
+                first_seen_at: value.started_at,
+                last_seen_at: value.started_at,
+                privacy_class: HistoryPrivacyClass::Normal,
+            });
+        }
+        let all = cache.search_filtered(&global_local_history_request("", 500));
+        let mut commands = all
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect::<Vec<_>>();
+        commands.sort();
+        assert_eq!(
+            commands,
+            vec!["cargo test", "git status", "just package-macos"]
+        );
+        let pane_only = cache.search_filtered(&HistorySearchRequest {
+            pane_key: Some("pane-left".to_owned()),
+            ..global_local_history_request("", 500)
+        });
+        assert_eq!(pane_only.len(), 1);
+        assert_eq!(pane_only[0].command, "git status");
     }
 
     #[test]

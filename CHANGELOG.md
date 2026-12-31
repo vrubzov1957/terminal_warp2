@@ -24,9 +24,12 @@
   persists through layout/archive round trips.
 - **Untracked files count as additions.** The Git change badge now adds the line count of new
   untracked files (binary files skipped, large files capped) instead of showing `1 +0 -0`.
-- **Pane-scoped command history.** Up/Down history in split panes is keyed by the stable daemon
-  `pane_key`, so a pane no longer suggests commands typed in a sibling pane of the same tab;
-  `Ctrl+R` stays the global history search.
+- **Pane-first command history with global fallback.** Up/Down in a local pane walks its own
+  history first (keyed by the stable daemon `pane_key` plus the pane's blocks), so it does not
+  suggest commands typed in a sibling split pane before its own. Once own matches run out — or
+  when the tab/pane has no history of its own yet, or only global/older `pane_key = NULL` rows
+  exist — Up/Down continues into global history (Nexus local history across tabs and the global
+  shell history files), for both an empty draft and a typed prefix. `Ctrl+R` stays global search.
 - **New-tab and new-session shortcuts.** `Cmd+N` (`Ctrl+N` off macOS) now creates a new tab, the
   same as the `+` button; `Cmd+Option+N` (`Ctrl+Alt+N`) opens a new session; `Cmd+T` stays Quick
   Open. Hints and the shortcut settings table follow the same platform mapping.

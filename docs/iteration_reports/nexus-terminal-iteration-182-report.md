@@ -8,7 +8,7 @@
 
 All ten requested items and the iteration documents are implemented and the full canonical gate
 passes on the pinned Rust 1.100.0 toolchain (`./scripts/check.sh` exit 0: static validation, i18n,
-intent evaluation, fmt, check, clippy `-D warnings`, 1146 tests passed in 89 suites, 0 failed).
+intent evaluation, fmt, check, clippy `-D warnings`, 1148 tests passed in 89 suites, 0 failed).
 Live GUI and Finder-menu checks (sticky pill, scrollbar drag, smooth scroll feel, agent ring
 visual centering, the packaged `.app` Services entry) were not performed in this environment
 and are listed under Not done and limitations. Inline tab rename (activation without closing on
@@ -75,11 +75,22 @@ by unit tests.
    bounded file count) and adds them to `added_lines`, so a new file with N lines shows
    `1 +N -0`. Evidence: `crates/nexus-intelligence/src/git.rs`; test
    `git::tests::untracked_files_contribute_their_line_count` passed in the gate.
-6. **Pane-specific history — done.** `nexus-history` schema v6 adds the `pane_key` column, cache
-   field, index and pane-scoped query/prefetch (`hot_candidates_for_pane`); local panes record
-   and query history with their stable daemon pane key so split panes of one tab no longer share
-   Up/Down entries. Evidence: `crates/nexus-history/src/lib.rs`, `crates/nexus-ui/src/pane.rs`;
-   test `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache` passed in the gate.
+6. **Pane-first history with restored global fallback — done (follow-up fix included; live UI
+   check of the merged layers pending).** `nexus-history` schema v6 adds the `pane_key` column,
+   cache field, index and pane-scoped query (`hot_candidates_for_pane`); local panes record
+   history with their stable daemon pane key. Local Up/Down (`navigate_prompt_history`) now builds
+   two priority layers via `prompt_history_local_layered_matches`: first own-pane history
+   (`hot_candidates_for_pane` + this pane's non-private blocks + persisted `pane_prompt_history`
+   prefetched by `pane_key`), then global history (`hot_candidates_global_local` for all local
+   `Typed` rows across tabs, including legacy `pane_key = NULL` rows, plus `external_prompt_history`
+   restored for local panes to the pre-iteration-180 global shell-history file prefetch via
+   `services.shell_history.search`). Thus a pane without its own history (new tab, pre-migration
+   DB rows) immediately recalls global commands for empty or prefix drafts, own commands still
+   precede sibling split-pane commands, and sibling panes never mix into the primary layer.
+   Evidence: `crates/nexus-history/src/lib.rs`, `crates/nexus-ui/src/pane.rs`; tests
+   `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache`,
+   `global_local_history_request_includes_other_panes_and_legacy_rows_only` and
+   `prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global` passed.
 7. **New-tab and new-session shortcuts — done.** `cmd-n`/`ctrl-n` binds `NewTab` (same action as
    the `+` button), `cmd-alt-n`/`ctrl-alt-n` binds `NewSession`, `cmd-t` stays Quick Open; hints
    and the Settings shortcut table follow the same platform mapping. Evidence:
@@ -133,7 +144,7 @@ by unit tests.
 | `crates/nexus-domain/src/config.rs` | modified | default `ScrollMode::Smooth` + test rename/update |
 | `crates/nexus-domain/src/layout.rs`, `layout_diff.rs` | modified | additive `custom_title` field/diff |
 | `crates/nexus-activity/src/lib.rs`, `layout_store.rs` | modified | persist/apply tab `custom_title` |
-| `crates/nexus-history/src/lib.rs` | modified | schema v6 `pane_key` column/index, cache/query/prefetch and test |
+| `crates/nexus-history/src/lib.rs` | modified | schema v6 `pane_key` column/index, cache/query/prefetch, `hot_candidates_global_local` fallback query and tests |
 | `crates/nexus-intelligence/src/git.rs` | modified | untracked file line counts in `added_lines` + test |
 | `crates/nexus-i18n/assets/locales/ru.json` | modified | rename-tab strings |
 | `crates/nexus-app/src/main.rs`, `Cargo.toml` | modified | async `open_window` handling, macOS services provider wiring, GPUI 0.3.0 scroll input |
@@ -170,11 +181,11 @@ by unit tests.
 
 | Command | Result | Reason or details |
 |---|---|---|
-| `./scripts/check.sh` (pinned Rust 1.100.0 first on PATH) | passed | exit 0 after the sticky-pill, scrollbar and inline tab rename follow-ups; static validation, i18n (986 ids), current validation, completion dictionaries, intent eval, fmt check, `check --workspace --all-targets --all-features`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace --all-features` 1146 passed / 0 failed / 0 ignored in 89 suites; log `/tmp/it182-gate7.log` |
+| `./scripts/check.sh` (pinned Rust 1.100.0 first on PATH) | passed | exit 0 after the sticky-pill, scrollbar, inline tab rename and history global-fallback follow-ups; static validation, i18n (986 ids), current validation, completion dictionaries, intent eval, fmt check, `check --workspace --all-targets --all-features`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace --all-features` 1148 passed / 0 failed / 0 ignored in 89 suites; log `/tmp/it182-gate8.log` |
 | `./scripts/verify-gpui-base-resolution.sh` | passed | verified `gpui-base 1.2.0` resolves to `target/nexus-third-party/gpui-base-1.2.0` path source |
 | `plutil -lint packaging/macos/Info.plist` | passed | plist syntax OK |
 | `./scripts/cargo-nexus.sh check --workspace --all-targets` | passed | exit 0 on the first GPUI 0.3.0 port; later pinned `check --all-features` in `./scripts/check.sh` also passed |
-| Targeted iteration tests in `test --workspace --all-features` | passed | `git_review_sticky_pill_tracks_the_top_visible_file`, `custom_tab_title_overrides_primary_and_keeps_the_path`, `untracked_files_contribute_their_line_count`, `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache`, `iteration_182_tab_and_session_shortcuts_are_swapped`, `agent_status_inner_dot_is_concentric_with_the_ring`, `select_folder_picks_the_first_existing_directory`, `parse_file_url_decodes_a_folder_url` |
+| Targeted iteration tests in `test --workspace --all-features` | passed | `git_review_sticky_pill_tracks_the_top_visible_file`, `custom_tab_title_overrides_primary_and_keeps_the_path`, `untracked_files_contribute_their_line_count`, `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache`, `global_local_history_request_includes_other_panes_and_legacy_rows_only`, `prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global`, `iteration_182_tab_and_session_shortcuts_are_swapped`, `agent_status_inner_dot_is_concentric_with_the_ring`, `select_folder_picks_the_first_existing_directory`, `parse_file_url_decodes_a_folder_url` |
 | Live GUI / Finder menu / packaged `.app` check | not run | no interactive display session or packaged app run in this environment |
 
 **Pre-existing errors** (existed before the iteration, verified on the base commit):
@@ -182,6 +193,13 @@ by unit tests.
   a manifest warning, not a gate failure, and was left untouched.
 
 **Fixed errors and their regression tests**:
+- Scoping local Up/Down to `pane_key` alone removed global history: freshly opened tabs and panes
+  with no `pane_key` rows returned nothing on Up, and every row recorded before schema v6 has
+  `pane_key = NULL`, so prior history was invisible to Up/Down too. Fixed with the layered chain
+  (own pane first, then global local Nexus rows via `hot_candidates_global_local` and restored
+  global shell-history prefetch in `external_prompt_history`); regression tests
+  `global_local_history_request_includes_other_panes_and_legacy_rows_only` and
+  `prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global`.
 - Inline tab rename closed immediately on the click's mouse release: the context menu item
   started rename on `on_mouse_down` and focused the new field while the button was still held;
   releasing then landed on the control behind the closed menu and moved focus away, blurring
@@ -235,8 +253,11 @@ just run
    custom name with the faint cwd path on the right, including after restarting the app.
    Escape must cancel without changing the current name; committing an empty field must
    restore the automatic folder/program name.
-3. In a split tab, run a distinct command in each pane and press Up in each pane: each pane must
-   show only its own history; `Cmd+R` (Ctrl+R) must still open global history search.
+3. In a split tab, run a distinct command in each pane and press Up in each pane: each pane's own
+   commands must come first (no sibling command ahead of them). Then open a brand-new tab and press
+   Up with an empty draft and with a typed prefix: global history must be recalled. After own
+   commands run out, further Up presses must continue into global history; `Cmd+R` (Ctrl+R) must
+   still open global history search.
 4. Press `Cmd+N` and `Cmd+Option+N` on macOS (Ctrl+N / Ctrl+Alt+N elsewhere): they must create a
    new tab and a new session respectively; `Cmd+T` must still open Quick Open.
 5. Scroll the terminal with a trackpad/wheel on a fresh config: scrolling must be pixel-smooth by
