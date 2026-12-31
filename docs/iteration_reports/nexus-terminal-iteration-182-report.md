@@ -8,7 +8,7 @@
 
 All ten requested items and the iteration documents are implemented and the full canonical gate
 passes on the pinned Rust 1.100.0 toolchain (`./scripts/check.sh` exit 0: static validation, i18n,
-intent evaluation, fmt, check, clippy `-D warnings`, 1148 tests passed in 89 suites, 0 failed).
+intent evaluation, fmt, check, clippy `-D warnings`, 1149 tests passed in 89 suites, 0 failed).
 Live GUI and Finder-menu checks (sticky pill, scrollbar drag, smooth scroll feel, agent ring
 visual centering, the packaged `.app` Services entry) were not performed in this environment
 and are listed under Not done and limitations. Inline tab rename (activation without closing on
@@ -131,6 +131,25 @@ by unit tests.
     41 workspace entries in `Cargo.lock`; ADR-0109 (GPUI 0.3.0 migration, supersedes ADR-0033)
     and ADR-0110 (iteration-182 product/data decisions) written; CHANGELOG Iteration 182 entry,
     this report and the working document updated; `MANIFEST.sha256` refreshed.
+12. **SSH default Enhanced mode and Classic SSH keyboard input — done (unit-tested; user verified
+    the root-cause split between Enhanced and Classic host tabs before the fix).** Follow-up after
+    user testing of SSH host tabs: on a Classic host tab no injection ran (expected for stored
+    `remote_mode = "classic"`; the working host had `"enhanced"` in its `.host.toml`), and Classic
+    mode accepted **zero** keystrokes. Root cause of dead Classic input: `PaneKind::Ssh` with
+    `RemoteInteractionMode::Classic` projects `InteractionMode::ClassicTerminalFallback`, and
+    `foreground_input_active_for` rejected non-`Enhanced` SSH before its `ClassicTerminalFallback`
+    branch, while `composer_draft_editable_for` rejects non-`NativePrompt` modes — so neither the
+    terminal surface nor the composer installed working key forwarding. Fixed in `pane.rs` by
+    letting `ClassicTerminalFallback` own the keyboard for every pane kind (unless inline capture
+    is expanded) and admitting all `PaneKind::Ssh` variants in terminal-driven modes. Defaults
+    changed so Enhanced is preselected where supported: `SshConfig::default().default_remote_mode`
+    is `"enhanced"` (`config/nexus.example.toml` updated), `SshHostDraft::default()` uses
+    `RemoteMode::Enhanced` (also covers `ssh_config` imports), and the Add Host form/`save_ssh_host`
+    turn Enhanced off for Windows. Existing saved hosts keep their stored mode. Evidence:
+    `crates/nexus-ui/src/pane.rs`, `crates/nexus-ui/src/workspace.rs`,
+    `crates/nexus-ssh/src/model.rs`, `crates/nexus-domain/src/config.rs`; tests
+    `pane::tests::classic_fallback_owns_keyboard_for_local_and_classic_ssh_panes`,
+    `nexus_ssh::model::tests::new_host_draft_defaults_to_enhanced_mode`.
 
 ## Changed and new files
 
@@ -181,11 +200,11 @@ by unit tests.
 
 | Command | Result | Reason or details |
 |---|---|---|
-| `./scripts/check.sh` (pinned Rust 1.100.0 first on PATH) | passed | exit 0 after the sticky-pill, scrollbar, inline tab rename and history global-fallback follow-ups; static validation, i18n (986 ids), current validation, completion dictionaries, intent eval, fmt check, `check --workspace --all-targets --all-features`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace --all-features` 1148 passed / 0 failed / 0 ignored in 89 suites; log `/tmp/it182-gate8.log` |
+| `./scripts/check.sh` (pinned Rust 1.100.0 first on PATH) | passed | exit 0 after the sticky-pill, scrollbar, inline tab rename and history global-fallback follow-ups; static validation, i18n (986 ids), current validation, completion dictionaries, intent eval, fmt check, `check --workspace --all-targets --all-features`, `clippy --workspace --all-targets --all-features -- -D warnings`, `test --workspace --all-features` 1149 passed / 0 failed / 0 ignored in 89 suites; log `/tmp/it182-gate9.log` |
 | `./scripts/verify-gpui-base-resolution.sh` | passed | verified `gpui-base 1.2.0` resolves to `target/nexus-third-party/gpui-base-1.2.0` path source |
 | `plutil -lint packaging/macos/Info.plist` | passed | plist syntax OK |
 | `./scripts/cargo-nexus.sh check --workspace --all-targets` | passed | exit 0 on the first GPUI 0.3.0 port; later pinned `check --all-features` in `./scripts/check.sh` also passed |
-| Targeted iteration tests in `test --workspace --all-features` | passed | `git_review_sticky_pill_tracks_the_top_visible_file`, `custom_tab_title_overrides_primary_and_keeps_the_path`, `untracked_files_contribute_their_line_count`, `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache`, `global_local_history_request_includes_other_panes_and_legacy_rows_only`, `prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global`, `iteration_182_tab_and_session_shortcuts_are_swapped`, `agent_status_inner_dot_is_concentric_with_the_ring`, `select_folder_picks_the_first_existing_directory`, `parse_file_url_decodes_a_folder_url` |
+| Targeted iteration tests in `test --workspace --all-features` | passed | `git_review_sticky_pill_tracks_the_top_visible_file`, `custom_tab_title_overrides_primary_and_keeps_the_path`, `untracked_files_contribute_their_line_count`, `pane_key_scopes_split_pane_history_in_sqlite_and_hot_cache`, `global_local_history_request_includes_other_panes_and_legacy_rows_only`, `prompt_history_local_layers_prefer_own_pane_then_fall_back_to_global`, `classic_fallback_owns_keyboard_for_local_and_classic_ssh_panes`, `new_host_draft_defaults_to_enhanced_mode`, `iteration_182_tab_and_session_shortcuts_are_swapped`, `agent_status_inner_dot_is_concentric_with_the_ring`, `select_folder_picks_the_first_existing_directory`, `parse_file_url_decodes_a_folder_url` |
 | Live GUI / Finder menu / packaged `.app` check | not run | no interactive display session or packaged app run in this environment |
 
 **Pre-existing errors** (existed before the iteration, verified on the base commit):
@@ -264,14 +283,18 @@ just run
    default.
 6. Package the macOS app (`just package-macos`), right-click a folder in Finder → Services →
    "New Nexus Tab Here": a new tab must open at that folder in the running window.
-7. While an agent is working, inspect the tab strip ring/dot: the inner dot must be centered in
+7. In SSH host manager, open Add Host: "Enhanced Bash blocks" must be preselected. Connect a Linux
+   host in Enhanced mode and confirm blocks and the composer work. Then edit the host to uncheck
+   Enhanced Bash blocks (or pick an existing Classic host) and reconnect as a tab-host: the Classic
+   terminal must accept typed commands, Enter, Backspace, arrows, Ctrl+C and Cmd+V directly.
+8. While an agent is working, inspect the tab strip ring/dot: the inner dot must be centered in
    the ring.
 
 ## Not done and limitations
 
 | Item | Reason | Evidence |
 |---|---|---|
-| Live visual check of sticky pill, scrollbar drag, smooth scrolling and agent-ring centering; re-check of saved-name prefill in tab rename | No interactive GUI session was driven by the agent in this environment; inline rename itself was verified manually by the user, the later prefill refinement is unit-tested | `docs/working/nexus-terminal-iteration-182-working.md` verification log; items 1/2/4/9 evidence above |
+| Live visual check of sticky pill, scrollbar drag, smooth scrolling and agent-ring centering; re-check of saved-name prefill in tab rename; live typing check in a fixed Classic SSH host tab | No interactive GUI session was driven by the agent in this environment; inline rename and the Enhanced/Classic SSH behavior split were verified manually by the user, the later refinements are unit-tested | `docs/working/nexus-terminal-iteration-182-working.md` verification log; items 1/2/4/9/12 evidence above |
 | Finder Services menu entry and packaged `.app` behavior | Requires packaging and running the macOS app bundle with the updated `Info.plist` | `packaging/macos/Info.plist`; `crates/nexus-macos-services` tests passed |
 | Windows/Linux build of the GPUI 0.3.0 port and macOS-only services crate | Only the macOS host gate was run; non-macOS code is cfg-gated | `crates/nexus-macos-services/src/lib.rs`, `.github/workflows/ci.yml` |
 

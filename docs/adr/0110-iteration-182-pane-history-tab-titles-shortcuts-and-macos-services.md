@@ -81,6 +81,20 @@ contract or an OS boundary:
    (`reveal_local_target` on the file, extended to select the file in Finder/Explorer and open
    its folder with `xdg-open` on Linux). The same Zed-first open is used by the Git Review
    file-header links.
+8. **SSH hosts default to Enhanced blocks (with Classic fallback); Classic SSH owns the
+   keyboard.** `SshConfig::default_remote_mode` is `"enhanced"` and `SshHostDraft::default()` uses
+   `RemoteMode::Enhanced` (so both manual Add Host and `ssh_config` imports preselect blocks where
+   supported); the Add Host platform picker turns the toggle off for Windows and `save_ssh_host`
+   refuses `RemoteMode::Enhanced` on `SshHostPlatform::Windows`. Saved hosts keep their stored
+   `remote_mode`, and `terminal_spec_for` still falls back to Classic when the Bash probe fails.
+   Classic SSH renders in `InteractionMode::ClassicTerminalFallback`, where it previously had
+   **no working input surface**: `foreground_input_active_for` returned `false` via the
+   `native_foreground_supported` gate (which only listed `LocalShell` and Enhanced SSH) before
+   reaching the `ClassicTerminalFallback` early return, while `composer_draft_editable_for` also
+   returned `false` outside `NativePrompt`. `foreground_input_active_for` now checks
+   `inline_capture_expanded` first, then returns `true` for `ClassicTerminalFallback` for every
+   pane kind and recognizes all `PaneKind::Ssh` variants in terminal-driven modes. Existing saved
+   hosts with `remote_mode = "classic"` keep their setting and are now fully usable as raw terminals.
 
 ## Alternatives
 

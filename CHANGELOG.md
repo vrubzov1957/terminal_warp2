@@ -22,6 +22,12 @@
   the field empty restores the automatic folder/program name. A custom name is shown regardless
   of the running program or path, with the cwd path still shown faintly on the right, and it
   persists through layout/archive round trips.
+- **SSH hosts default to Enhanced blocks; Classic SSH accepts keyboard input.** Newly added
+  hosts (and `ssh_config` imports) preselect Enhanced Bash blocks by default (Windows hosts still
+  use Classic, and any failed Bash probe falls back to Classic). Classic SSH host tabs previously
+  accepted no keyboard input at all — neither terminal nor composer owned input in Classic mode —
+  and now route keystrokes, Ctrl+C, Tab and paste directly to the SSH PTY. Existing saved hosts
+  keep their stored mode.
 - **Untracked files count as additions.** The Git change badge now adds the line count of new
   untracked files (binary files skipped, large files capped) instead of showing `1 +0 -0`.
 - **Pane-first command history with global fallback.** Up/Down in a local pane walks its own

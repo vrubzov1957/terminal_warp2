@@ -32413,33 +32413,29 @@ fn stabilized_bootstrap_phase(
     }
 }
 
-/// Whether a foreground program currently owns stdin for a pane. An alternate-screen
-/// program owns it exactly like a running foreground command (keystrokes and Ctrl+C must
-/// reach the PTY); classic fallback stays UI-owned because its output is untrusted capture.
+/// Whether a foreground program (or a raw classic shell without a block composer) currently owns
+/// stdin for a pane. Fullscreen and inline foreground programs own stdin; a settled classic
+/// session of any kind (local or Classic SSH) is a raw terminal stream and owns it too.
 fn foreground_input_active_for(
     mode: InteractionMode,
     pane_kind: &PaneKind,
     inline_capture_expanded: bool,
     active_block_running: bool,
 ) -> bool {
-    let native_foreground_supported = matches!(
-        pane_kind,
-        PaneKind::LocalShell
-            | PaneKind::Ssh {
-                remote_mode: RemoteInteractionMode::Enhanced,
-                ..
-            }
-    );
-    if inline_capture_expanded || !native_foreground_supported {
+    if inline_capture_expanded {
         return false;
     }
     if matches!(mode, InteractionMode::ClassicTerminalFallback) {
         // A settled classic session is a raw terminal: it must own the keyboard exactly like
-        // a foreground program. The capture surface only installs key handling, focus
-        // tracking and the paste/tab bindings while this flag is set, so excluding classic
-        // here made every keystroke a no-op on Windows shells (no OSC 633 integration) and
-        // left the "Open terminal" view unable to type at all.
+        // a foreground program. Classic SSH (`PaneKind::Ssh` with `Classic` mode) always renders
+        // in this mode and has no interactive block composer, so excluding it here left both
+        // the terminal surface and the composer without keyboard input.
         return true;
+    }
+    let native_foreground_supported =
+        matches!(pane_kind, PaneKind::LocalShell | PaneKind::Ssh { .. });
+    if !native_foreground_supported {
+        return false;
     }
     matches!(
         mode,
@@ -35189,35 +35185,38 @@ mod tests {
     }
 
     #[test]
-    fn classic_fallback_owns_local_keyboard_while_ssh_classic_stays_ui_owned() {
+    fn classic_fallback_owns_keyboard_for_local_and_classic_ssh_panes() {
         let classic = PaneKind::Ssh {
             host_id: "host".to_owned(),
             connection_id: "connection".to_owned(),
             remote_mode: RemoteInteractionMode::Classic,
         };
-        // A settled local classic session is a raw terminal and must own the keyboard so
-        // keystrokes reach the PTY. Windows shells never emit OSC 633 markers and always
-        // settle in this mode; without ownership the capture surface installs no key
-        // handling and "Open terminal" cannot type at all.
-        assert!(foreground_input_active_for(
-            InteractionMode::ClassicTerminalFallback,
-            &PaneKind::LocalShell,
-            false,
-            false
-        ));
-        // Classic SSH keeps the historical contract: it never got native foreground support.
-        assert!(!foreground_input_active_for(
-            InteractionMode::ClassicTerminalFallback,
-            &classic,
-            false,
-            false
-        ));
-        assert!(!foreground_input_active_for(
-            InteractionMode::AlternateScreenCapture,
-            &classic,
-            false,
-            false
-        ));
+        // Both local classic fallback and Classic SSH render in `ClassicTerminalFallback`
+        // without an interactive block composer. The capture surface only installs key
+        // handling, focus tracking and paste/tab bindings while foreground input is active,
+        // so both must own the keyboard here for typing and Ctrl+C to reach the PTY.
+        for pane_kind in [PaneKind::LocalShell, classic.clone()] {
+            assert!(foreground_input_active_for(
+                InteractionMode::ClassicTerminalFallback,
+                &pane_kind,
+                false,
+                false
+            ));
+            // Expanding the inline capture keeps the semantic surface interactive.
+            assert!(!foreground_input_active_for(
+                InteractionMode::ClassicTerminalFallback,
+                &pane_kind,
+                true,
+                false
+            ));
+            // Fullscreen programs (vim/htop) in a Classic SSH pane own the PTY too.
+            assert!(foreground_input_active_for(
+                InteractionMode::AlternateScreenCapture,
+                &pane_kind,
+                false,
+                false
+            ));
+        }
     }
 
     #[test]

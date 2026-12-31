@@ -207,9 +207,10 @@ max_connections = 32
 max_transfers = 4
 max_transfers_per_host = 2
 transfer_chunk_bytes = 65536
-# Existing hosts remain explicit. Set to "enhanced" only to preselect the
-# host-editor toggle for newly created hosts; every saved host stores its own mode.
-default_remote_mode = "classic"
+# Preselects Enhanced Bash blocks in the Add Host editor (set to "classic" to opt out).
+# Existing hosts remain explicit; every saved host stores its own mode, and Enhanced hosts
+# fall back to Classic SSH automatically when the remote Bash probe is unavailable.
+default_remote_mode = "enhanced"
 accept_new_hosts = false
 
 [omnibox]

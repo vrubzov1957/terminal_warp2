@@ -1383,6 +1383,8 @@ pub struct SshConfig {
     pub max_transfers: usize,
     pub max_transfers_per_host: usize,
     pub transfer_chunk_bytes: usize,
+    /// Preselected mode for newly added SSH hosts (`"enhanced"` or `"classic"`).
+    /// Enhanced hosts automatically fall back to Classic when the Bash probe fails.
     pub default_remote_mode: String,
     pub accept_new_hosts: bool,
     /// Replay the captured SSH login banner/MOTD as a forced welcome block at
@@ -1405,7 +1407,7 @@ impl Default for SshConfig {
             max_transfers: 4,
             max_transfers_per_host: 2,
             transfer_chunk_bytes: 64 * 1024,
-            default_remote_mode: "classic".to_owned(),
+            default_remote_mode: "enhanced".to_owned(),
             accept_new_hosts: false,
             restore_welcome_blocks: false,
         }

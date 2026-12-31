@@ -8658,11 +8658,12 @@ impl WorkspaceView {
         draft.tags = tags;
         draft.platform = self.ssh_platform;
         draft.favorite = self.ssh_favorite;
-        draft.remote_mode = if self.ssh_enhanced_integration {
-            RemoteMode::Enhanced
-        } else {
-            RemoteMode::Classic
-        };
+        draft.remote_mode =
+            if self.ssh_enhanced_integration && self.ssh_platform != SshHostPlatform::Windows {
+                RemoteMode::Enhanced
+            } else {
+                RemoteMode::Classic
+            };
         draft.remote_shell = None;
         let receiver = match self.services.ssh.save_host(draft) {
             Ok(receiver) => receiver,
@@ -12449,6 +12450,10 @@ impl WorkspaceView {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ssh_platform = next_ssh_host_platform(this.ssh_platform);
+                                    if this.ssh_editing_host.is_none() {
+                                        this.ssh_enhanced_integration =
+                                            this.ssh_platform != SshHostPlatform::Windows;
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -20566,6 +20571,10 @@ impl WorkspaceView {
                                                     .child(ssh_host_platform_editor_label(option))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.ssh_platform = option;
+                                                        if this.ssh_editing_host.is_none() {
+                                                            this.ssh_enhanced_integration = option
+                                                                != SshHostPlatform::Windows;
+                                                        }
                                                         cx.notify();
                                                     }))
                                             }),

@@ -190,7 +190,9 @@ impl Default for SshHostDraft {
             proxy_jump: None,
             initial_remote_path: None,
             remote_shell: None,
-            remote_mode: RemoteMode::Classic,
+            // Default new drafts to Enhanced Bash blocks; non-Bash/Windows/unreachable hosts
+            // fall back to a Classic shell automatically in `terminal_spec_for`.
+            remote_mode: RemoteMode::Enhanced,
             host_key_policy: HostKeyPolicy::Ask,
             color: None,
         }
@@ -529,4 +531,14 @@ pub fn local_file_name(path: &Path) -> String {
         || "transfer".to_owned(),
         |value| value.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_host_draft_defaults_to_enhanced_mode() {
+        assert_eq!(SshHostDraft::default().remote_mode, RemoteMode::Enhanced);
+    }
 }
